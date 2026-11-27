@@ -155,11 +155,23 @@ BOOL WINAPI hkUnhookWindowsHookEx(HHOOK hhk)
 // 显示计数器是按线程存的（调用方线程），所以只能在调用线程里动它。
 // 拦的时候顺手拉回非负：注入常常发生在广播开始之后，计数器可能早就被压成
 // 负数，那之后它不再调用，光标就一直看不见 —— 光「挡掉这一次」救不回来。
+// 上限给大一点：宿主进全屏前挨个窗口 ShowCursor(FALSE) 是常见写法，压到
+// -20 以下不稀奇，32 次拉不回来。
 static void VBalanceShowCursor(fnShowCursor p)
 {
 	if (!p) return;
-	for (int i = 0; i < 32; ++i)
+	for (int i = 0; i < 256; ++i)
 		if (p(TRUE) >= 0) break;
+}
+
+// 藏光标还有一条路：SetCursor(NULL) 把形状清掉。清掉之后宿主往往不再调
+// SetCursor —— 它只在自己那套 WM_SETCURSOR 里补，而那时轮次已经过去了。
+// 所以「挡掉」还不够，得在同一个线程里把箭头塞回去。
+static void VRestoreArrowCursor()
+{
+	if (!faSetCursor) return;
+	HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
+	if (arrow) faSetCursor(arrow);
 }
 
 int WINAPI hkShowCursor(BOOL bShow)
@@ -213,7 +225,14 @@ HCURSOR WINAPI hkSetCursor(HCURSOR hCursor)
 	if (!keepCursorVisible || !loaded) return faSetCursor(hCursor);
 	if (!hCursor) {
 		VRecordBlock(L"SetCursor", L"null blocked");
-		return NULL;
+		// 只挡不补等于什么都没做：指针在注入前可能已经是 NULL 了，这次挡掉
+		// 之后屏幕上照旧没有光标。顺手换回箭头，返回值仍然按「原光标」给。
+		HCURSOR previous = hCursor;
+		if (faSetCursor) {
+			HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
+			if (arrow) previous = faSetCursor(arrow);
+		}
+		return previous;
 	}
 	return faSetCursor(hCursor);
 }
@@ -270,7 +289,12 @@ HCURSOR WINAPI hkNtUserSetCursor(HCURSOR hCursor)
 	if (!keepCursorVisible || !loaded) return faNtUserSetCursor(hCursor);
 	if (!hCursor) {
 		VRecordBlock(L"NtUserSetCursor", L"null blocked");
-		return NULL;
+		HCURSOR previous = hCursor;
+		if (faNtUserSetCursor) {
+			HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
+			if (arrow) previous = faNtUserSetCursor(arrow);
+		}
+		return previous;
 	}
 	return faNtUserSetCursor(hCursor);
 }
@@ -293,6 +317,37 @@ void VRestoreInputState()
 static VOID CALLBACK VShowCursorApc(ULONG_PTR)
 {
 	VBalanceShowCursor(faShowCursor);
+	// 计数器拉回来只是「允许显示」，形状要是 NULL 照样画不出来。
+	VRestoreArrowCursor();
+}
+
+// 有的产品不调 ShowCursor，也不调 SetCursor(NULL)，而是换成一个全透明的光标
+// （CreateCursor 出来的空掩码）。这时计数器正常、CURSOR_SHOWING 也是 1，
+// 只能去看掩码是不是全 0。掩码是单色位图，高度是光标的两倍（AND + XOR）。
+static bool VCursorIsBlank(HCURSOR hcur)
+{
+	if (!hcur) return true;
+	ICONINFO ii = {};
+	if (!GetIconInfo(hcur, &ii)) return false;
+	bool blank = false;
+	if (ii.hbmMask) {
+		BITMAP bm = {};
+		if (GetObjectW(ii.hbmMask, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
+			const int stride = ((bm.bmWidth + 31) / 32) * 4;
+			const int total = stride * bm.bmHeight;
+			if (total > 0 && total <= 8192) {
+				BYTE buf[8192];
+				if (GetBitmapBits(ii.hbmMask, total, buf) == total) {
+					blank = true;
+					for (int i = 0; i < total; ++i)
+						if (buf[i]) { blank = false; break; }
+				}
+			}
+		}
+	}
+	if (ii.hbmMask) DeleteObject(ii.hbmMask);
+	if (ii.hbmColor) DeleteObject(ii.hbmColor);
+	return blank;
 }
 
 void VEnsureCursorVisible()
@@ -301,7 +356,8 @@ void VEnsureCursorVisible()
 
 	CURSORINFO ci = { sizeof(ci) };
 	if (!GetCursorInfo(&ci)) return;
-	if (ci.flags & CURSOR_SHOWING) return;
+	const bool blank = (ci.flags & CURSOR_SHOWING) && VCursorIsBlank(ci.hCursor);
+	if ((ci.flags & CURSOR_SHOWING) && !blank) return;
 
 	// 定时器 1.2 秒一趟，别把 APC 队列灌满。
 	static volatile LONG lastTick = 0;
@@ -310,10 +366,25 @@ void VEnsureCursorVisible()
 	if (last != 0 && now - static_cast<DWORD>(last) < 3000) return;
 	lastTick = static_cast<LONG>(now);
 
-	// 前台窗口的线程才是决定光标显不显示的那个。
-	HWND fg = GetForegroundWindow();
-	if (!fg) return;
-	const DWORD tid = GetWindowThreadProcessId(fg, NULL);
+	// 该复位的是**指针底下那个窗口**的线程：光标显不显示由它说了算。
+	// 前台窗口经常是训练器自己，拿它复位等于对着空气使劲。只管本进程的窗口，
+	// 指针压在别人家窗口上时不用管 —— 那边的计数器本来就没被动过。
+	const DWORD selfPid = GetCurrentProcessId();
+	DWORD tid = 0;
+	HWND under = WindowFromPoint(ci.ptScreenPos);
+	if (under) {
+		DWORD pid = 0;
+		const DWORD t = GetWindowThreadProcessId(under, &pid);
+		if (pid == selfPid) tid = t;
+	}
+	if (!tid) {
+		HWND fg = GetForegroundWindow();
+		if (fg) {
+			DWORD pid = 0;
+			const DWORD t = GetWindowThreadProcessId(fg, &pid);
+			if (pid == selfPid) tid = t;
+		}
+	}
 	if (!tid) return;
 
 	HANDLE hThread = OpenThread(THREAD_SET_CONTEXT, FALSE, tid);
@@ -323,5 +394,6 @@ void VEnsureCursorVisible()
 	}
 	QueueUserAPC(reinterpret_cast<PAPCFUNC>(VShowCursorApc), hThread, 0);
 	CloseHandle(hThread);
-	VRecordBlock(L"cursor", L"hidden, apc queued tid=%lu", tid);
+	VRecordBlock(L"cursor", L"hidden flags=%X hcur=%p blank=%d apc tid=%lu",
+		ci.flags, ci.hCursor, blank ? 1 : 0, tid);
 }

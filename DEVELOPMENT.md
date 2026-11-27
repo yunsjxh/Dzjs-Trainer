@@ -206,9 +206,11 @@ AES 那半边的拆分明文（partA / partB 异或还原）**硬编码在三处
 - `hk53..hk62` 分两刀。光标可见性（`ShowCursor` / `SetCursor`）只看 `[JTSettings] KeepCursorVisible`，**默认开** —— 教师控制的是键鼠输入，不是让指针消失；输入封锁（`ClipCursor` / `SetCursorPos` / `BlockInput`）跟着 `AllowControl` 走。`AllowControl` 出厂是 TRUE，所以早期版本里这几条实际上全在放行，用户看到的就是「广播一开始光标就没了」。
 - Win10 起 `user32` 的这五个入口都是 `jmp win32u!NtUser*` 的转发壳，直接拿 win32u 地址（或者 Win7 上 `user32` 的未文档化 `NtUser*` 导出）调用就绕过去了，所以 `hk58..hk62` 在底层再钩一遍，同一套判据。导出不存在时那一项跳过。
 - 显示计数器**按线程**存，光挡掉当前这一次不够：注入常常发生在广播开始之后，计数器早被压成负数，之后它不再调用，光标就一直看不见。所以拦到隐藏请求时顺手把计数拉回非负；返回值给 -1 而不是 0 —— `while (ShowCursor(FALSE) >= 0);` 是隐藏光标的常见写法，返回 0 会把宿主卡死在这个循环里。
-- 还有一路：计数在宿主的线程里，我们的定时器线程拉不动。`VEnsureCursorVisible()` 每 1.2 秒看一次 `GetCursorInfo`，`CURSOR_SHOWING` 不在就 `QueueUserAPC` 到前台窗口的线程，借它的手复位（APC 在它 `GetMessage` 的可警报等待里执行），按 3 秒节流。
+- 还有一路：计数在宿主的线程里，我们的定时器线程拉不动。`VEnsureCursorVisible()` 每 1.2 秒看一次 `GetCursorInfo`，`CURSOR_SHOWING` 不在就 `QueueUserAPC` 到**指针底下那个本进程窗口**的线程，借它的手复位（APC 在它 `GetMessage` 的可警报等待里执行），按 3 秒节流。拿前台窗口复位是错的 —— 前台经常是训练器自己，APC 排到那边等于对着空气使劲。
+- 只挡新调用救不回已经藏掉的状态。注入发生在广播开始之后的话，`SetCursor(NULL)` 早就执行完了，宿主之后只在它自己的 `WM_SETCURSOR` 里补，不一定会再调。所以 `hkSetCursor(NULL)` 挡下来之后顺手换回箭头（返回值仍按「原光标」给），APC 里也一样：计数器拉回非负只是「允许显示」，形状是 NULL 照样画不出来。
+- 第三种藏法：不调 `ShowCursor` 也不调 `SetCursor(NULL)`，换一个 `CreateCursor` 出来的空掩码光标。计数器正常、`CURSOR_SHOWING` 也是 1，只能去读掩码位（`GetIconInfo` + `GetBitmapBits`，全 0 就是透明光标）。
 - 卸载时 `VRestoreInputState()` 把裁剪区、BlockInput、光标计数一起复位。极域锁过之后是不会自己解的。
-- 日志里 `BLOCK ShowCursor` / `BLOCK NtUserShowCursor` 是确实拦下来的记录；`RECORD ...(未拦截)` 是只看见没动手。
+- 日志里 `BLOCK ShowCursor` / `BLOCK NtUserShowCursor` 是确实拦下来的记录；`RECORD ...(未拦截)` 是只看见没动手。`BLOCK cursor hidden flags=... hcur=... blank=...` 是巡查补刀，出现这一行说明注入时光标已经是藏着的 —— 别处找不到 `BLOCK ShowCursor` 不代表没事。
 
 
 **几套产品同时装、同时跑是常态，所以一轮把所有命中的目标都注进去**，不是每轮注一个。每轮注一个的话，第二套要等 10 秒才受控，这中间它对教师端完全透明。单轮上限 6 个：64 位目标要起注入助手并等它返回，一轮全注会占住界面线程。

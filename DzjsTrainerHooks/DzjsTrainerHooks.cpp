@@ -697,7 +697,7 @@ void VRunMain() {
 		mainIniPath, allowMonitor, whitePreviewOnly, allowAllRunOp, g_VideoProps.m_EnableModifyVideoStream);
 	// 构建标记：日志里有这一行才说明跑的是本次构建的 DLL。
 	// 排查"改了没生效"时先看它，省得在部署问题上兜圈子。
-	VDebugLog(L"hooks build=20261128-0045-topmost");
+	VDebugLog(L"hooks build=20261128-0110-cursor2");
 	// 走 minimal 还是全量集，由上面两个标志决定；全量集会接管极域的窗口/进程/网络接口，
 	// 把它记下来，出问题时一眼能看出走的是哪条分支。
 	VDebugLog(L"hooks mode=%s", (whitePreviewOnly || g_VideoProps.m_EnableModifyVideoStream) ? L"minimal" : L"full");
@@ -3325,6 +3325,9 @@ INT_PTR CALLBACK MainWndProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
 		SetTimer(hDlg, TIMER_AUTO_HIDE, 2600, NULL);
 		SetTimer(hDlg, TIMER_UI_HEARTBEAT, 10000, NULL);
 		SetTimer(hDlg, TIMER_WINDOWED_SAMPLE, 1200, NULL);
+		// 注入往往发生在广播开始之后，那时宿主早就把光标藏好了，钩子只挡新调用
+		// 救不回来。启动时先试着复位一次，别等用户先动一下鼠标。
+		VEnsureCursorVisible();
 		// 状态窗口在任何宿主里都不显示，避免在用户指定的进程里凭空冒出一个窗口。
 		// 假桌面不同：它在 (-screenWidth, -screenHeight) 的屏幕外，用户看不到，
 		// 但 hk26/27/33 需要一个真窗口的 DC 才能给出空白画面 —— 电子教室宿主
