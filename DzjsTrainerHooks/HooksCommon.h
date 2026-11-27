@@ -118,7 +118,9 @@ extern bool blockShutdown;
 // 整屏时，把请求改写成工作区内的一块窗口再放行，而不是吞掉 —— 吞掉会让宿主
 // 以为自己是全屏，底下的绘制层照旧铺满，屏幕上只剩一片黑。
 //   WindowedPercent  窗口占工作区的百分比（25..95，默认 70）
-//   BlockTopmost     摘掉 WS_EX_TOPMOST / HWND_TOPMOST（默认开）
+//   BlockTopmost     摘掉 WS_EX_TOPMOST / HWND_TOPMOST。默认**关**：窗口化之后
+//                    小窗保持普通置顶，压得住底下的黑底和别的窗口；界面上关掉
+//                    「允许广播窗口置顶」才写 TRUE。询问期间临时摘，保住问句框。
 //   AskFullScreen    全屏请求先弹框问一次；答「是」放行，答「否」才改成窗口。
 //                    默认开。关掉就是「直接改窗口」，不打扰。
 extern bool forceWindowed, blockTopmost, askFullScreen;
@@ -128,6 +130,9 @@ void VEduSampleTrackedWindows();
 // 巡查：本进程里「创建时就铺满整屏」的窗口不经过 SetWindowPos，钩子看不见，
 // 只能靠这一趟枚举把它们也改成窗口。判据见 GuardWindow.cpp。
 void VEduSweepFullScreenWindows();
+// 窗口已经是整屏尺寸、这会儿才让它出现（ShowWindow）时，同一套判据同步补一刀，
+// 免得屏幕上先铺满一整块、等 1.2 秒后的巡查才改小。
+void VEduWindowIfFullScreen(HWND hWnd);
 // 卸载时清掉跟踪表，避免把旧 hwnd 带到下一次注入。
 void VEduResetWindowedState();
 // 卸载/退出前把光标、裁剪区、BlockInput 恢复原状 —— 极域锁过之后没解，

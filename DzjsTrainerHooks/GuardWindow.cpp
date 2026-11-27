@@ -29,6 +29,9 @@ static SRWLOCK g_eduWinLock = SRWLOCK_INIT;
 static VEduClassSize g_eduClassSizes[8] = {};
 static VEduTrackedWindow g_eduTracked[12] = {};
 
+// 拖动代理（定义在下面）。清理跟踪表时要先把子类过程摘掉。
+static void VEduRemoveDragProxy(HWND hWnd);
+
 static void VEduClassNameOf(HWND hWnd, WCHAR* out, int cch)
 {
 	if (!out || cch <= 0) return;
@@ -111,6 +114,12 @@ static void VEduResetAnswers();
 
 void VEduResetWindowedState()
 {
+	// 卸载前必须把子类过程摘掉：DLL 一卸，窗口过程里那一跳就指向不存在的代码，
+	// 宿主下次收到鼠标消息直接崩。
+	AcquireSRWLockShared(&g_eduWinLock);
+	for (int i = 0; i < _countof(g_eduTracked); ++i)
+		if (g_eduTracked[i].hwnd) VEduRemoveDragProxy(g_eduTracked[i].hwnd);
+	ReleaseSRWLockShared(&g_eduWinLock);
 	AcquireSRWLockExclusive(&g_eduWinLock);
 	SecureZeroMemory(g_eduTracked, sizeof(g_eduTracked));
 	SecureZeroMemory(g_eduClassSizes, sizeof(g_eduClassSizes));
@@ -127,7 +136,8 @@ static bool VEduCoversMonitor(HWND hWnd, int cx, int cy);
 //
 // 框是从**调用线程**弹的，也就是宿主自己的 UI 线程 —— 它本来就是要抢屏幕，
 // 停下来等一句话不影响它。但在框里 pumping 消息会让同一路径重入，所以用
-// g_eduAsking 挡住：正在问的时候别的请求一律放行，免得叠出第二层框。
+// g_eduAsking 挡住重入：正在问的时候不叠第二层框，也不放行宿主的新请求 ——
+// 只让框自己的窗口操作过去，其余照常改小、摘置顶，免得广播层把框盖住。
 struct VEduAnswer {
 	HWND      hwnd;
 	bool      allow;
@@ -143,14 +153,33 @@ static const WCHAR kEduAskTitle[] = L"极宇训练器 - 全屏请求";
 // 框要是没人答，宿主就一直停在那儿。30 秒后自己关掉，按「否」处理。
 static const int kEduAskTimeoutSec = 30;
 
-// 框开着的时候窗口钩子一律放行，这个框也是窗口，摘掉它的置顶就会藏到广播层
-// 后面去 —— 用户看不见框、宿主又在等那句回答，两边一起卡住。
+// 询问框自己的窗口：#32770 加我们起的标题。询问期间只有它原样放行 —— 宿主这时
+// 候还会把广播窗口再撑满、再置顶，全都放行的话框就被压在后面，用户只看到屏幕
+// 铺满，根本不知道有东西在等他回答。
+static bool VEduIsAskBox(HWND hWnd)
+{
+	if (!hWnd) return false;
+	WCHAR cls[16] = {};
+	if (!GetClassNameW(hWnd, cls, _countof(cls)) || wcscmp(cls, L"#32770") != 0) return false;
+	WCHAR title[64] = {};
+	GetWindowTextW(hWnd, title, _countof(title));
+	return wcscmp(title, kEduAskTitle) == 0;
+}
+
+// 框开着的时候窗口钩子只给框自己放行：这个框也是窗口，摘掉它的置顶就会藏到
+// 广播层后面去 —— 用户看不见框、宿主又在等那句回答，两边一起卡住。
 static DWORD WINAPI VEduAskTimeoutThread(LPVOID param)
 {
 	// 等框真出来再开始计时：CreateWindow 之前的那点时间不算。
 	for (int i = 0; i < 50; ++i) {
 		Sleep(100);
-		if (FindWindowW(L"#32770", kEduAskTitle)) break;
+		HWND box = FindWindowW(L"#32770", kEduAskTitle);
+		if (!box) continue;
+		// 框刚建出来的时候宿主的广播层可能已经是 TOPMOST，框被压在后面。
+		// 这里主动抬一次，抬完再开始计时。
+		SetWindowPos(box, HWND_TOPMOST, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+		break;
 	}
 	Sleep(static_cast<DWORD>(kEduAskTimeoutSec) * 1000);
 	HWND box = FindWindowW(L"#32770", kEduAskTitle);
@@ -260,6 +289,9 @@ static bool VEduShouldWindow(HWND hWnd, int cx, int cy)
 	// 出来已经是小窗了。以前这里直接放行，广播画面刚好是在隐藏状态下摆尺寸的，
 	// 于是屏幕上照样铺满一整块 —— 钩子「拦了」，只是拦成了放行。
 	if (!IsWindowVisible(hWnd)) return true;
+	// 已经在问：别叠第二层框，也别放行 —— 宿主这时候还会把广播窗口撑满、置顶，
+	// 放行就等于让广播层盖到框上面。直接按窗口摆好，等这一轮答完再说。
+	if (g_eduAsking) return true;
 	if (askFullScreen && VEduAskFullScreen(hWnd, cx, cy)) return false;
 	return true;
 }
@@ -315,22 +347,151 @@ static void VEduWindowedRect(HWND hWnd, int& x, int& y, int& cx, int& cy)
 	cy = nh;
 }
 
+// ===== 拖动代理 ==============================================================
+// 广播窗口是自绘/分层窗口：补了 WS_CAPTION 之后边框能长出来，但窗口过程的命中
+// 测试把整块都当客户区（分层窗口按像素 alpha 判断），点在标题栏上不会进系统的
+// 移动循环 —— 用户看到的就是「窗口能缩小，但拖不动」。
+//
+// 这里在窗口过程前面挂一层：左键按在窗口顶部就自己移动窗口，不指望宿主处理
+// WM_NCHITTEST / WM_NCLBUTTONDOWN。子类过程跑在窗口自己的线程里，移动用未经
+// 钩子的 raSetWindowPos，免得被自己的窗口化判据再拦一次。
+typedef LRESULT (CALLBACK *VEduSubclassProc)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+typedef BOOL (WINAPI *fnSetWindowSubclass)(HWND, VEduSubclassProc, UINT_PTR, DWORD_PTR);
+typedef BOOL (WINAPI *fnRemoveWindowSubclass)(HWND, VEduSubclassProc, UINT_PTR);
+typedef LRESULT (WINAPI *fnDefSubclassProc)(HWND, UINT, WPARAM, LPARAM);
+
+static fnSetWindowSubclass    pSetWindowSubclass = NULL;
+static fnRemoveWindowSubclass pRemoveWindowSubclass = NULL;
+static fnDefSubclassProc      pDefSubclassProc = NULL;
+static bool g_dragProxyReady = false;
+static bool g_dragProxyTried = false;
+
+static const UINT_PTR kEduDragSubclassId = 0x4A54;  // 'JT'
+
+static HWND  g_dragHwnd = NULL;
+static POINT g_dragCursor = {};   // 按下时的屏幕坐标
+static RECT  g_dragRect = {};     // 按下时的窗口矩形
+
+static int VEduDragBandHeight(HWND hWnd)
+{
+	int h = GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYSIZEFRAME) * 2;
+	RECT rc = {};
+	if (GetWindowRect(hWnd, &rc)) {
+		const int maxH = (rc.bottom - rc.top) / 3;
+		if (maxH > 8 && h > maxH) h = maxH;
+	}
+	return h;
+}
+
+static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
+	UINT_PTR id, DWORD_PTR ref)
+{
+	UNREFERENCED_PARAMETER(wParam);
+	UNREFERENCED_PARAMETER(ref);
+	switch (msg) {
+	case WM_LBUTTONDOWN: {
+		if (!forceWindowed) break;
+		POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+		RECT rc = {};
+		if (!GetWindowRect(hWnd, &rc)) break;
+		POINT screen = pt;
+		ClientToScreen(hWnd, &screen);
+		if (screen.y - rc.top >= VEduDragBandHeight(hWnd)) break;
+		g_dragHwnd = hWnd;
+		g_dragCursor = screen;
+		g_dragRect = rc;
+		SetCapture(hWnd);
+		return 0;
+	}
+	case WM_MOUSEMOVE:
+		if (g_dragHwnd == hWnd) {
+			if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
+				g_dragHwnd = NULL;
+				ReleaseCapture();
+				break;
+			}
+			POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+			ClientToScreen(hWnd, &pt);
+			const int dx = pt.x - g_dragCursor.x;
+			const int dy = pt.y - g_dragCursor.y;
+			if (dx || dy) {
+				if (raSetWindowPos)
+					raSetWindowPos(hWnd, NULL, g_dragRect.left + dx, g_dragRect.top + dy, 0, 0,
+						SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+			}
+			return 0;
+		}
+		break;
+	case WM_LBUTTONUP:
+		if (g_dragHwnd == hWnd) {
+			g_dragHwnd = NULL;
+			ReleaseCapture();
+			return 0;
+		}
+		break;
+	case WM_CAPTURECHANGED:
+		if (g_dragHwnd == hWnd) g_dragHwnd = NULL;
+		break;
+	case WM_NCDESTROY:
+		if (g_dragHwnd == hWnd) g_dragHwnd = NULL;
+		if (pRemoveWindowSubclass) pRemoveWindowSubclass(hWnd, VEduDragSubclassProc, id);
+		break;
+	}
+	return pDefSubclassProc ? pDefSubclassProc(hWnd, msg, wParam, lParam)
+		: DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+static void VEduLoadDragProxy()
+{
+	if (g_dragProxyTried) return;
+	g_dragProxyTried = true;
+	HMODULE h = LoadLibraryW(L"comctl32.dll");
+	if (!h) return;
+	pSetWindowSubclass = (fnSetWindowSubclass)GetProcAddress(h, "SetWindowSubclass");
+	pRemoveWindowSubclass = (fnRemoveWindowSubclass)GetProcAddress(h, "RemoveWindowSubclass");
+	pDefSubclassProc = (fnDefSubclassProc)GetProcAddress(h, "DefSubclassProc");
+	g_dragProxyReady = pSetWindowSubclass && pRemoveWindowSubclass && pDefSubclassProc;
+	if (!g_dragProxyReady) VDebugLog(L"drag proxy unavailable (comctl32 exports missing)");
+}
+
+static void VEduInstallDragProxy(HWND hWnd)
+{
+	if (!hWnd) return;
+	VEduLoadDragProxy();
+	if (!g_dragProxyReady) return;
+	if (!pSetWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId, 0)) {
+		// 同一个 id 已经装过：先摘掉再装，保证过程是最新的。
+		pRemoveWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId);
+		pSetWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId, 0);
+	}
+}
+
+static void VEduRemoveDragProxy(HWND hWnd)
+{
+	if (!hWnd || !g_dragProxyReady) return;
+	pRemoveWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId);
+}
+
 // 补上标题栏和可缩放的边框。全屏窗口多半是 WS_POPUP，没有边框的话即使改小了
 // 也没法拖 —— 等于把用户困在一个小窗口里。
 //
 // 扩展样式也得动：广播窗口基本都是 WS_EX_TOOLWINDOW，工具窗口的标题栏是小号的，
 // 只有一颗关闭按钮，没有最小化/最大化、标题栏上也没有图标，任务栏和 Alt+Tab 都
 // 看不见它。换成 WS_EX_APPWINDOW 之后才是一颗能最小化、能右键出系统菜单的普通窗口。
+//
+// WS_EX_TRANSPARENT 必须摘掉：分层窗口带这个位时鼠标整个穿透过去，点在标题栏上
+// 消息落到后面那个黑窗口，用户看到的就是「改小了但拖不动」。
 static void VEduEnsureResizable(HWND hWnd)
 {
 	const LONG style = GetWindowLongW(hWnd, GWL_STYLE);
 	if (style & WS_CHILD) return;
+	VEduInstallDragProxy(hWnd);
 	// WS_MAXIMIZE 一并摘掉：窗口原来要是最大化的，改小之后标题栏会一直显示
 	// 「还原」按钮，状态对不上 —— 点一下还会跳回一个奇怪的尺寸。
 	const LONG want = (style | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
 		& ~WS_MAXIMIZE;
 	const LONG exStyle = GetWindowLongW(hWnd, GWL_EXSTYLE);
-	const LONG exWant = (exStyle & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+	const LONG exWant = ((exStyle & ~(WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) | WS_EX_APPWINDOW);
 	const bool styleChanged = (want != style);
 	const bool exChanged = (exWant != exStyle);
 	if (!styleChanged && !exChanged) return;
@@ -353,6 +514,16 @@ static void VEduDropTopmost(HWND hWnd)
 	if ((GetWindowLongW(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) return;
 	if (raSetWindowPos)
 		raSetWindowPos(hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+// 窗口化之后默认普通置顶：只有**广播窗口**保留 WS_EX_TOPMOST，小窗压得住底下
+// 的黑底和别的窗口。黑底/遮罩层反而要摘 —— 它们也置顶的话会盖到小窗上面。
+// 用户关掉「允许广播窗口置顶」（blockTopmost）时全部摘；询问框开着的那几秒也
+// 全部摘，否则宿主趁这段时间再置顶一次，框就被压到广播层后面去了。
+static bool VEduWindowedDropTopmost(HWND hWnd)
+{
+	if (g_eduAsking || blockTopmost) return true;
+	return !VIsWindowGb(hWnd);
 }
 
 // 窗口化日志节流：同一窗口 2 秒内只报一次，广播时宿主会连着请求好几次。
@@ -381,6 +552,39 @@ static bool VEduShouldLogWindowed(HWND hWnd)
 	return allow;
 }
 
+// 定位「窗口化之后后面还有一层黑色窗口」这类问题：把本进程所有顶层窗口的
+// 类名 / 样式 / 尺寸打一次到 debug 日志。只打一次，不刷屏。
+static BOOL CALLBACK VEduDumpProc(HWND hWnd, LPARAM lp)
+{
+	UNREFERENCED_PARAMETER(lp);
+	DWORD pid = 0;
+	GetWindowThreadProcessId(hWnd, &pid);
+	if (pid != GetCurrentProcessId()) return TRUE;
+	WCHAR cls[64] = {};
+	GetClassNameW(hWnd, cls, _countof(cls));
+	WCHAR title[64] = {};
+	GetWindowTextW(hWnd, title, _countof(title));
+	RECT rc = {};
+	GetWindowRect(hWnd, &rc);
+	const LONG st = GetWindowLongW(hWnd, GWL_STYLE);
+	const LONG ex = GetWindowLongW(hWnd, GWL_EXSTYLE);
+	VDebugLog(L"dump hwnd=%p parent=%p owner=%p class=%s style=%08X ex=%08X rect=%d,%d %dx%d vis=%d top=%d title=%s",
+		hWnd, GetParent(hWnd), GetWindow(hWnd, GW_OWNER), cls[0] ? cls : L"-",
+		st, ex, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+		IsWindowVisible(hWnd) ? 1 : 0, (ex & WS_EX_TOPMOST) ? 1 : 0,
+		title[0] ? title : L"-");
+	return TRUE;
+}
+
+static void VEduDumpWindowTree()
+{
+	static LONG dumped = 0;
+	if (InterlockedExchange(&dumped, 1) != 0) return;
+	VDebugLog(L"dump window tree begin pid=%lu", GetCurrentProcessId());
+	EnumWindows(VEduDumpProc, 0);
+	VDebugLog(L"dump window tree end");
+}
+
 // 把一次全屏请求改写成窗口化请求。返回 true 表示已改写，调用方直接把新参数
 // 交给原函数即可。fakeFull（用户主动开的「假全屏」）由调用方先行放行。
 static bool VEduForceWindowed(HWND hWnd, int& x, int& y, int& cx, int& cy)
@@ -389,7 +593,8 @@ static bool VEduForceWindowed(HWND hWnd, int& x, int& y, int& cx, int& cy)
 	const int fromW = cx;
 	const int fromH = cy;
 	VEduEnsureResizable(hWnd);
-	if (blockTopmost) VEduDropTopmost(hWnd);
+	const bool dropTop = VEduWindowedDropTopmost(hWnd);
+	if (dropTop) VEduDropTopmost(hWnd);
 	VEduWindowedRect(hWnd, x, y, cx, cy);
 	VEduTrackWindow(hWnd, cx, cy);
 
@@ -397,9 +602,10 @@ static bool VEduForceWindowed(HWND hWnd, int& x, int& y, int& cx, int& cy)
 		WCHAR cls[48];
 		VEduClassNameOf(hWnd, cls, _countof(cls));
 		VDebugLog(L"windowed hwnd=%p class=%s %dx%d -> %dx%d (+caption/thickframe, topmost=%d)",
-			hWnd, cls[0] ? cls : L"-", fromW, fromH, cx, cy, blockTopmost ? 0 : 1);
+			hWnd, cls[0] ? cls : L"-", fromW, fromH, cx, cy, dropTop ? 0 : 1);
 		VNotifyWindowed(hWnd, cls, fromW, fromH, cx, cy);
 	}
+	VEduDumpWindowTree();
 	return true;
 }
 
@@ -407,7 +613,9 @@ static bool VEduForceWindowed(HWND hWnd, int& x, int& y, int& cx, int& cy)
 // 置顶、隔一会儿再改尺寸，只拦后一步的话中间那段时间窗口已经盖上去了。
 static bool VEduNormalizeTopmost(HWND hWnd)
 {
-	if (!blockTopmost || !hWnd) return false;
+	if (!hWnd) return false;
+	// 广播窗口默认保留置顶；询问期间和关掉开关时才摘。
+	if (!VEduWindowedDropTopmost(hWnd)) return false;
 	const LONG ex = GetWindowLongW(hWnd, GWL_EXSTYLE);
 	if ((ex & WS_EX_TOPMOST) == 0) return false;
 	VEduDropTopmost(hWnd);
@@ -430,16 +638,17 @@ static bool VEduShrinkFullScreenWindow(HWND hWnd, bool allowAsk)
 	const int fromW = static_cast<int>(rc.right - rc.left);
 	const int fromH = static_cast<int>(rc.bottom - rc.top);
 	if (!VEduCoversMonitor(hWnd, fromW, fromH)) return false;
-	if (allowAsk && askFullScreen && IsWindowVisible(hWnd)
+	if (allowAsk && !g_eduAsking && askFullScreen && IsWindowVisible(hWnd)
 		&& VEduAskFullScreen(hWnd, fromW, fromH)) return false;
 
 	int x = 0, y = 0, cx = 0, cy = 0;
 	VEduWindowedRect(hWnd, x, y, cx, cy);
 	VEduEnsureResizable(hWnd);
-	if (blockTopmost) VEduDropTopmost(hWnd);
+	const bool dropTop = VEduWindowedDropTopmost(hWnd);
+	if (dropTop) VEduDropTopmost(hWnd);
 	if (raSetWindowPos)
-		raSetWindowPos(hWnd, blockTopmost ? HWND_NOTOPMOST : NULL, x, y, cx, cy,
-			SWP_NOZORDER | SWP_NOACTIVATE);
+		raSetWindowPos(hWnd, dropTop ? HWND_NOTOPMOST : HWND_TOPMOST, x, y, cx, cy,
+			SWP_NOACTIVATE);
 	VEduTrackWindow(hWnd, cx, cy);
 
 	if (VEduShouldLogWindowed(hWnd)) {
@@ -461,8 +670,10 @@ void VEduWindowIfFullScreen(HWND hWnd)
 // CreateWindowEx(WS_POPUP, 0, 0, 屏宽, 屏高)，或者用 SetWindowPlacement —— 钩子
 // 看不见这种请求，只能定时枚举一遍本进程的顶层窗口补刀。
 //
-// 认人规则：我们自己改过的窗口必须继续管（改过之后它有标题栏了，「有标题栏就不碰」
-// 会把宿主后来又撑开的窗口一直放过）；用户自己的普通窗口、自己最大化的窗口不碰。
+// 认人规则：本进程就是电子教室本身，铺满显示器的窗口都是它的广播层/遮罩层，
+// 不存在「用户自己的普通窗口」—— 以前这里按「有标题栏就不碰」跳过一次，结果
+// 宿主那个带标题栏的全屏黑底窗口一直留在原地，小窗后面那块黑就是它。工作区大小
+// 的窗口（最大化的普通窗口）进不来，判据在 VEduCoversMonitor 只认监视器。
 struct VEduSweepCtx {
 	int fixedCount;
 };
@@ -478,11 +689,6 @@ static BOOL CALLBACK VEduSweepProc(HWND hWnd, LPARAM lp)
 	const LONG style = GetWindowLongW(hWnd, GWL_STYLE);
 	if (style & WS_CHILD) return TRUE;
 	if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return TRUE;
-
-	const bool topmost = (GetWindowLongW(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-	const bool captioned = (style & WS_CAPTION) == WS_CAPTION;
-	const bool managed = VEduIsTracked(hWnd);
-	if (!managed && !topmost && captioned) return TRUE;
 	// 用户刚刚在框里答应了「照它说的全屏」：巡查别马上又给改回去。
 	if (VEduFullScreenAllowed(hWnd)) return TRUE;
 
@@ -592,9 +798,9 @@ BOOL WINAPI hkSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx
 	VTraceHook(L"hkSetWindowPos");
 	if (loaded)
 	{
-		// 正在弹「全屏请求」的框：这段时间原样放行。框自己也要走 SetWindowPos，
-		// 被摘掉置顶就藏到广播层后面去了。
-		if (g_eduAsking) return raSetWindowPos(hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
+		// 正在弹「全屏请求」的框：只有框自己的操作原样放行。宿主这时会把广播
+		// 窗口再撑满、再置顶，放行的话框就被压在后面，用户根本看不见它在等回答。
+		if (g_eduAsking && VEduIsAskBox(hWnd)) return raSetWindowPos(hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
 		const bool fakeAllowed = fakeFull && VIsWindowGbOrHp(hWnd);
 		// 全屏请求：吞掉它只能让宿主以为自己是全屏，底下的绘制层照旧铺满，
 		// 屏幕上就剩一片黑。改成工作区里的窗口再放行，宿主会跟着重排画面。
@@ -603,10 +809,13 @@ BOOL WINAPI hkSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx
 			&& VEduShouldWindow(hWnd, cx, cy)) {
 			VEduForceWindowed(hWnd, x, y, cx, cy);
 			// 位置一起重设：请求里可能带 SWP_NOMOVE，那样窗口会卡在旧角落。
-			return raSetWindowPos(hWnd, blockTopmost ? HWND_NOTOPMOST : hWndInsertAfter,
-				x, y, cx, cy, uFlags & ~(SWP_NOSIZE | SWP_NOMOVE));
+			// 窗口化之后默认普通置顶；要摘置顶时（用户关掉开关，或正在弹框）
+			// 才用 NOTOPMOST，并把 SWP_NOZORDER 去掉让 z 序真的生效。
+			const bool dropTop = VEduWindowedDropTopmost(hWnd);
+			return raSetWindowPos(hWnd, dropTop ? HWND_NOTOPMOST : HWND_TOPMOST,
+				x, y, cx, cy, uFlags & ~(SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER));
 		}
-		if (!fakeAllowed && blockTopmost && !VEduFullScreenAllowed(hWnd)) {
+		if (!fakeAllowed && VEduWindowedDropTopmost(hWnd) && !VEduFullScreenAllowed(hWnd)) {
 			if (hWndInsertAfter == HWND_TOPMOST) hWndInsertAfter = HWND_NOTOPMOST;
 			// 样式可能是别处加的（SetWindowLongPtr / 系统还原），顺手摘掉。
 			VEduNormalizeTopmost(hWnd);
@@ -656,15 +865,16 @@ HDWP WINAPI hkDeferWindowPos(HDWP hWinPosInfo, HWND hWnd, HWND hWndInsertAfter, 
 	VTraceHook(L"hkDeferWindowPos");
 	if (loaded)
 	{
-		if (g_eduAsking) return faDeferWindowPos(hWinPosInfo, hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
+		if (g_eduAsking && VEduIsAskBox(hWnd)) return faDeferWindowPos(hWinPosInfo, hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
 		const bool fakeAllowed = fakeFull && VIsWindowGbOrHp(hWnd);
 		if (!fakeAllowed && windowedMode && (uFlags & SWP_NOSIZE) == 0
 			&& VEduShouldWindow(hWnd, cx, cy)) {
 			VEduForceWindowed(hWnd, x, y, cx, cy);
-			return faDeferWindowPos(hWinPosInfo, hWnd, blockTopmost ? HWND_NOTOPMOST : hWndInsertAfter,
-				x, y, cx, cy, uFlags & ~(SWP_NOSIZE | SWP_NOMOVE));
+			const bool dropTop = VEduWindowedDropTopmost(hWnd);
+			return faDeferWindowPos(hWinPosInfo, hWnd, dropTop ? HWND_NOTOPMOST : HWND_TOPMOST,
+				x, y, cx, cy, uFlags & ~(SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER));
 		}
-		if (!fakeAllowed && blockTopmost && !VEduFullScreenAllowed(hWnd)) {
+		if (!fakeAllowed && VEduWindowedDropTopmost(hWnd) && !VEduFullScreenAllowed(hWnd)) {
 			if (hWndInsertAfter == HWND_TOPMOST) hWndInsertAfter = HWND_NOTOPMOST;
 			VEduNormalizeTopmost(hWnd);
 		}
@@ -711,13 +921,18 @@ BOOL WINAPI hkMoveWindow(HWND hWnd, int x, int y, int cx, int cy, BOOL bRepaint)
 	VTraceHook(L"hkMoveWindow");
 	if (loaded)
 	{
-		if (g_eduAsking) return raMoveWindow(hWnd, x, y, cx, cy, bRepaint);
+		if (g_eduAsking && VEduIsAskBox(hWnd)) return raMoveWindow(hWnd, x, y, cx, cy, bRepaint);
 		const bool fakeAllowed = fakeFull && VIsWindowGbOrHp(hWnd);
 		if (!fakeAllowed && windowedMode && VEduShouldWindow(hWnd, cx, cy)) {
 			VEduForceWindowed(hWnd, x, y, cx, cy);
-			return raMoveWindow(hWnd, x, y, cx, cy, bRepaint);
+			const BOOL moved = raMoveWindow(hWnd, x, y, cx, cy, bRepaint);
+			// MoveWindow 不带 z 序，窗口化之后自己补一次普通置顶。
+			if (!VEduWindowedDropTopmost(hWnd) && raSetWindowPos)
+				raSetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0,
+					SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+			return moved;
 		}
-		if (!fakeAllowed && blockTopmost && !VEduFullScreenAllowed(hWnd)) VEduNormalizeTopmost(hWnd);
+		if (!fakeAllowed && VEduWindowedDropTopmost(hWnd) && !VEduFullScreenAllowed(hWnd)) VEduNormalizeTopmost(hWnd);
 
 		if (guardWindowOps && x == 0 && y == 0 && cx == screenWidth && cy == screenHeight) {
 			VSwitchLockState(hWnd, TRUE);
@@ -758,15 +973,16 @@ BOOL WINAPI hkBringWindowToTop(HWND hWnd)
 LONG WINAPI hkSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong)
 {
 	const bool guardWindowOps = loaded && blockWindowOps;
-	const bool topGuard = loaded && blockTopmost;
+	// 只放广播窗口的置顶过去；黑底/遮罩层、询问期间、关掉开关时都掩掉。
+	const bool topGuard = loaded && VEduWindowedDropTopmost(hWnd);
 	if (!guardWindowOps && !topGuard) {
 		VRecordHook(L"SetWindowLongA", L"hwnd=%p index=%d value=0x%X", hWnd, nIndex, dwNewLong);
 		return faSetWindowLongA(hWnd, nIndex, dwNewLong);
 	}
 	VTraceHook(L"hkSetWindowLongA");
 	if (loaded) {
-		// 弹框期间放行：框要给自己加 WS_EX_TOPMOST。
-		if (g_eduAsking) return faSetWindowLongA(hWnd, nIndex, dwNewLong);
+		// 弹框期间只为框自己放行：它要给自己加 WS_EX_TOPMOST。
+		if (g_eduAsking && VEduIsAskBox(hWnd)) return faSetWindowLongA(hWnd, nIndex, dwNewLong);
 		const bool fakeAllowed = fakeFull && VIsWindowGbOrHp(hWnd);
 		// 置顶样式在这里就被掩掉：宿主用 SetWindowLong(GWL_EXSTYLE) 加 TOPMOST
 		// 是最常见的写法之一，等下一次 SetWindowPos 再摘就已经晚了一帧。
@@ -785,14 +1001,14 @@ LONG WINAPI hkSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong)
 LONG WINAPI hkSetWindowLongW(HWND hWnd, int nIndex, LONG dwNewLong)
 {
 	const bool guardWindowOps = loaded && blockWindowOps;
-	const bool topGuard = loaded && blockTopmost;
+	const bool topGuard = loaded && VEduWindowedDropTopmost(hWnd);
 	if (!guardWindowOps && !topGuard) {
 		VRecordHook(L"SetWindowLongW", L"hwnd=%p index=%d value=0x%X", hWnd, nIndex, dwNewLong);
 		return faSetWindowLongW(hWnd, nIndex, dwNewLong);
 	}
 	VTraceHook(L"hkSetWindowLongW");
 	if (loaded) {
-		if (g_eduAsking) return faSetWindowLongW(hWnd, nIndex, dwNewLong);
+		if (g_eduAsking && VEduIsAskBox(hWnd)) return faSetWindowLongW(hWnd, nIndex, dwNewLong);
 		const bool fakeAllowed = fakeFull && VIsWindowGbOrHp(hWnd);
 		if (topGuard && !fakeAllowed && nIndex == GWL_EXSTYLE && (dwNewLong & WS_EX_TOPMOST))
 			dwNewLong &= ~WS_EX_TOPMOST;
@@ -809,7 +1025,7 @@ LONG WINAPI hkSetWindowLongW(HWND hWnd, int nIndex, LONG dwNewLong)
 BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow)
 {
 	VTraceHook(L"hkShowWindow");
-	if (loaded && g_eduAsking) return faShowWindow(hWnd, nCmdShow);
+	if (loaded && g_eduAsking && VEduIsAskBox(hWnd)) return faShowWindow(hWnd, nCmdShow);
 	// 宿主用 ShowWindow(SW_MAXIMIZE) 进全屏是另一条路：它不走 SetWindowPos 的
 	// 参数，系统内部直接摆窗口。这里先按窗口化尺寸摆好，再以普通方式显示。
 	const bool fakeAllowed = fakeFull && VIsWindowGbOrHp(hWnd);
@@ -819,11 +1035,12 @@ BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow)
 		int x = 0, y = 0, cx = 0, cy = 0;
 		VEduWindowedRect(hWnd, x, y, cx, cy);
 		VEduEnsureResizable(hWnd);
-		if (blockTopmost) VEduDropTopmost(hWnd);
+		const bool dropTop = VEduWindowedDropTopmost(hWnd);
+		if (dropTop) VEduDropTopmost(hWnd);
 		VEduTrackWindow(hWnd, cx, cy);
 		if (raSetWindowPos)
-			raSetWindowPos(hWnd, blockTopmost ? HWND_NOTOPMOST : NULL, x, y, cx, cy,
-				SWP_NOZORDER | SWP_NOACTIVATE);
+			raSetWindowPos(hWnd, dropTop ? HWND_NOTOPMOST : HWND_TOPMOST, x, y, cx, cy,
+				SWP_NOACTIVATE);
 		if (faShowWindow) return faShowWindow(hWnd, SW_SHOWNORMAL);
 		return ShowWindow(hWnd, SW_SHOWNORMAL);
 	}

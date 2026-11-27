@@ -11387,7 +11387,16 @@ void MainWindow::LoadSettings()
 	// 默认值必须和注入端 VInitSettings 的默认值一致，否则界面显示"已拦截"、
 	// 钩子那边其实是放行，两边对不上。2026-11-14 起全部默认只记录。
 	setAllowControl = settings->GetSettingBool(L"AllowControl", true);
-	setAllowGbTop = settings->GetSettingBool(L"AllowGbTop", false);
+	setAllowGbTop = settings->GetSettingBool(L"AllowGbTop", true);
+	// 设置版本 1 = 旧版：窗口化必然摘置顶（BlockTopmost 跟着 ForceWindowed 写）。
+	// 升到 2 时把「允许广播窗口置顶」打开一次 —— 旧 ini 里存的是 FALSE，
+	// 不迁移的话新默认永远不会生效。
+	if (settings->GetSettingInt(L"SettingsRev", 1) < 2) {
+		setAllowGbTop = true;
+		settings->SetSettingBool(L"AllowGbTop", true);
+		settings->SetSettingBool(L"BlockTopmost", false);
+		settings->SetSettingInt(L"SettingsRev", 2);
+	}
 	setProhibitKillProcess = settings->GetSettingBool(L"ProhibitKillProcess", false);
 	setProhibitCloseWindow = settings->GetSettingBool(L"ProhibitCloseWindow", false);
 	setBandAllRunOp = settings->GetSettingBool(L"BandAllRunOp", false);
@@ -11444,7 +11453,9 @@ void MainWindow::SaveSettings()
 	settings->SetSettingBool(L"BlockWindowOps", setBlockWindowOps);
 	settings->SetSettingBool(L"BlockDriverAccess", setBlockDriverAccess);
 	settings->SetSettingBool(L"ForceWindowed", setForceWindowed);
-	settings->SetSettingBool(L"BlockTopmost", setForceWindowed);
+	// 置顶跟着「允许广播窗口置顶」：默认允许，也就是小窗保持普通置顶。
+	settings->SetSettingBool(L"BlockTopmost", !setAllowGbTop);
+	settings->SetSettingInt(L"SettingsRev", 2);
 	settings->SetSettingInt(L"WindowedPercent", setWindowedPercent);
 	settings->SetSettingBool(L"AskFullScreen", setAskFullScreen);
 	settings->SetSettingBool(L"AllowMonitor", setAllowMonitor);

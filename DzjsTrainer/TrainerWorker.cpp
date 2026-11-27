@@ -75,7 +75,7 @@ void TrainerWorkerInternal::InitSettings()
 	SettingHlp*settings = currentApp->GetSettings();
 	setAutoIncludeFullWindow = settings->GetSettingBool(L"AutoIncludeFullWindow");
 	setCkInterval = currentApp->GetSettings()->GetSettingInt(L"CKInterval", 3100);
-	setAllowGbTop = settings->GetSettingBool(L"AllowGbTop", false);
+	setAllowGbTop = settings->GetSettingBool(L"AllowGbTop", true);
 	if (setCkInterval < 1000 || setCkInterval > 10000) setCkInterval = 3000;
 
 	if (_StudentMainControlled) {

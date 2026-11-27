@@ -697,7 +697,7 @@ void VRunMain() {
 		mainIniPath, allowMonitor, whitePreviewOnly, allowAllRunOp, g_VideoProps.m_EnableModifyVideoStream);
 	// 构建标记：日志里有这一行才说明跑的是本次构建的 DLL。
 	// 排查"改了没生效"时先看它，省得在部署问题上兜圈子。
-	VDebugLog(L"hooks build=20261127-2145-cursor");
+	VDebugLog(L"hooks build=20261128-0045-topmost");
 	// 走 minimal 还是全量集，由上面两个标志决定；全量集会接管极域的窗口/进程/网络接口，
 	// 把它记下来，出问题时一眼能看出走的是哪条分支。
 	VDebugLog(L"hooks mode=%s", (whitePreviewOnly || g_VideoProps.m_EnableModifyVideoStream) ? L"minimal" : L"full");
@@ -930,9 +930,14 @@ void VInitSettings()
 	GetPrivateProfileString(L"JTSettings", L"ForceWindowed", L"TRUE", w, 32, mainIniPath);
 	if (StrEqual(w, L"FALSE") || StrEqual(w, L"false") || StrEqual(w, L"0")) forceWindowed = false;
 	else forceWindowed = true;
-	GetPrivateProfileString(L"JTSettings", L"BlockTopmost", L"TRUE", w, 32, mainIniPath);
+	// 置顶拦截：默认**不摘**。窗口化之后的小窗要压得住底下的黑底和别的窗口，
+	// 也就是「普通置顶」；用户在界面上关掉「允许广播窗口置顶」才写 TRUE。
+	GetPrivateProfileString(L"JTSettings", L"BlockTopmost", L"FALSE", w, 32, mainIniPath);
 	if (StrEqual(w, L"FALSE") || StrEqual(w, L"false") || StrEqual(w, L"0")) blockTopmost = false;
 	else blockTopmost = true;
+	// 旧 ini 的 BlockTopmost 是跟着强制窗口化写的 TRUE（设置版本 1）。主程序启动时
+	// 会把配置迁到版本 2；迁移之前钩子可能先读到旧值，这里按版本再兜一次。
+	if (GetPrivateProfileIntW(L"JTSettings", L"SettingsRev", 1, mainIniPath) < 2) blockTopmost = false;
 	windowedPercent = GetPrivateProfileIntW(L"JTSettings", L"WindowedPercent", 70, mainIniPath);
 	if (windowedPercent < 25) windowedPercent = 25;
 	if (windowedPercent > 95) windowedPercent = 95;
