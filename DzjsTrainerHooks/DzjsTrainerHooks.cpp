@@ -151,6 +151,7 @@ const UINT WM_STATUS_APPEND = WM_APP + 2;
 DWORD WINAPI VHookInitializeThread(LPVOID lpThreadParameter);
 DWORD WINAPI VWatchdogThread(LPVOID lpThreadParameter);
 DWORD WINAPI VSendMessageBackThread(LPVOID lpThreadParameter);
+static void VNotifyLine(const WCHAR* format, ...);
 DWORD WINAPI VHandleMsgThread(LPVOID lpThreadParameter);
 DWORD WINAPI VHandshakeRetryThread(LPVOID lpThreadParameter);
 BOOL VInjectHookIntoProcess(HANDLE process);
@@ -162,6 +163,8 @@ HWND hWndOpConformNoBtn = NULL;
 bool bandAllRunOp = false, allowNextRunOp = false, allowAllRunOp  = false, ProhibitKillProcess = false, ProhibitCloseWindow = false;
 bool allowMonitor = false, allowControl = false, allowGbTop = false, fakeFull = false, gbFullManual = false,
 doNotShowVirusWindow = true, forceDisableWatchDog = false;
+// 光标可见性，默认开。与 allowControl 无关：教师控制的是输入，不是让指针消失。
+bool keepCursorVisible = true;
 // 「是否动手」开关，默认全 0 = 只记录（见 HooksCommon.h 的说明）。
 bool blockWindowOps = false, blockDriverAccess = false;
 // 关机拦截默认开。理由见 HooksCommon.h —— 它不是「防护策略」里的可选项，
@@ -218,6 +221,16 @@ fnTDDeskCreateInstance faTDDeskCreateInstance = NULL;
 fnSetWindowLongA faSetWindowLongA = NULL;
 fnSetWindowLongW faSetWindowLongW = NULL;
 fnShowWindow faShowWindow = NULL;
+fnShowCursor faShowCursor = NULL;
+fnClipCursor faClipCursor = NULL;
+fnSetCursorPos faSetCursorPos = NULL;
+fnBlockInput faBlockInput = NULL;
+fnSetCursor faSetCursor = NULL;
+fnNtUserShowCursor faNtUserShowCursor = NULL;
+fnNtUserClipCursor faNtUserClipCursor = NULL;
+fnNtUserSetCursorPos faNtUserSetCursorPos = NULL;
+fnNtUserBlockInput faNtUserBlockInput = NULL;
+fnNtUserSetCursor faNtUserSetCursor = NULL;
 fnExitWindowsEx faExitWindowsEx = NULL;
 fnInitiateSystemShutdownExW faInitiateSystemShutdownExW = NULL;
 fnInitiateSystemShutdownExA faInitiateSystemShutdownExA = NULL;
@@ -408,6 +421,10 @@ hk41 = 0;
 BOOL hk42 = 0, hk43 = 0, hk44 = 0, hk45 = 0;
 // hk46..hk52：关机拦截（ExitWindowsEx 是 hk19，老的，跟着 ProhibitKillProcess 走）。
 BOOL hk46 = 0, hk47 = 0, hk48 = 0, hk49 = 0, hk50 = 0, hk51 = 0, hk52 = 0;
+// hk53..hk57：光标与输入封锁。
+BOOL hk53 = 0, hk54 = 0, hk55 = 0, hk56 = 0, hk57 = 0;
+// hk58..hk62：同一批判据的底层导出（win32u / Win7 的 user32 NtUser*）。
+BOOL hk58 = 0, hk59 = 0, hk60 = 0, hk61 = 0, hk62 = 0;
 
 volatile LONG jpegHookAttempted = 0;
 volatile LONG jpegHookLogPending = 0;
@@ -515,6 +532,9 @@ void VUnloadAll() {
 
 	if (loaded)
 	{
+		// 极域锁过键鼠之后不会自己解：光标计数器可能停在负数、裁剪区可能还钉着。
+		// 卸载前先把这三样复位，不然「训练器退出了鼠标还是看不见」。
+		VRestoreInputState();
 		VCloseMsgCenter();
 		VCloseFuckDrivers();
 		{ VWndListGuard guard; jiYuWnds.clear(); }
@@ -539,6 +559,7 @@ void VLoad()
 	int lastQ = path.find_last_of(L'\\');
 	std::wstring name = path.substr(lastQ + 1, path.length() - lastQ - 1);
 	VDebugLog(L"VLoad host=%s", name.c_str());
+	VNotifyLine(L"hkb:diag:load-begin:%s", name.c_str());
 	captureHelperForwarding = name == L"StudentMain.exe";
 
 	if (name == L"StudentMain.exe") {
@@ -610,9 +631,11 @@ void VLoad()
 
 	loaded = true;
 	VDebugLog(L"VLoad end loaded=1");
+	VNotifyLine(L"hkb:diag:load-end:%s", name.c_str());
 }
 void VRunMain() {
 	VDebugLog(L"VRunMain begin");
+	VNotifyLine(L"hkb:diag:runmain-begin");
 	desktopWindow = GetDesktopWindow();
 
 	GetModuleFileNameW(hInst, mainIniPath, MAX_PATH);
@@ -674,7 +697,7 @@ void VRunMain() {
 		mainIniPath, allowMonitor, whitePreviewOnly, allowAllRunOp, g_VideoProps.m_EnableModifyVideoStream);
 	// 构建标记：日志里有这一行才说明跑的是本次构建的 DLL。
 	// 排查"改了没生效"时先看它，省得在部署问题上兜圈子。
-	VDebugLog(L"hooks build=20261122-1205-ctl");
+	VDebugLog(L"hooks build=20261127-2145-cursor");
 	// 走 minimal 还是全量集，由上面两个标志决定；全量集会接管极域的窗口/进程/网络接口，
 	// 把它记下来，出问题时一眼能看出走的是哪条分支。
 	VDebugLog(L"hooks mode=%s", (whitePreviewOnly || g_VideoProps.m_EnableModifyVideoStream) ? L"minimal" : L"full");
@@ -682,6 +705,7 @@ void VRunMain() {
 	VCreateMsgCenter();
 	VDebugLog(L"VRunMain message center requested");
 	VDebugLog(L"VRunMain end");
+	VNotifyLine(L"hkb:diag:runmain-end");
 }
 void VLoadRealVirus() {
 	if (_waccess_s(L"LibTDAjust.dll.bak.dll", 0) == 0)
@@ -997,6 +1021,11 @@ void VInitSettings()
 	GetPrivateProfileString(L"JTSettings", L"AllowControl", L"TRUE", w, 32, mainIniPath);
 	if (StrEqual(w, L"TRUE") || StrEqual(w, L"true") || StrEqual(w, L"1")) allowControl = true;
 	else allowControl = false;
+	// 光标可见性单独一刀：教师控制的是键鼠输入，不该把指针本身藏掉。
+	// 默认开，ini 里写 KeepCursorVisible=FALSE 才回到「广播时看不见光标」。
+	GetPrivateProfileString(L"JTSettings", L"KeepCursorVisible", L"TRUE", w, 32, mainIniPath);
+	if (StrEqual(w, L"FALSE") || StrEqual(w, L"false") || StrEqual(w, L"0")) keepCursorVisible = false;
+	else keepCursorVisible = true;
 }
 void VLaterInit()
 {
@@ -1497,6 +1526,11 @@ static void VNotifyLine(const WCHAR* format, ...)
 	HANDLE thread = CreateThread(NULL, 0, VNotifyLineThread, line, 0, NULL);
 	if (thread) CloseHandle(thread);
 	else free(line);
+}
+
+void VNotifyDiag(const WCHAR* text)
+{
+	VNotifyLine(L"hkb:diag:%s", text ? text : L"-");
 }
 
 void VNotifyWindowed(HWND hWnd, const WCHAR* cls, int fromW, int fromH, int toW, int toH)
@@ -2661,6 +2695,24 @@ void VRecordHook(const wchar_t* name, const wchar_t* fmt, ...)
 		detail[0] ? L" " : L"", L"(未拦截)");
 }
 
+// 真正挡下来的记录。与 VRecordHook 的差别只在措辞：那个是「看到了但没管」。
+void VRecordBlock(const wchar_t* name, const wchar_t* fmt, ...)
+{
+	static volatile LONG total = 0;
+	const LONG n = InterlockedIncrement(&total);
+	if (n > 20000) return;
+	if (n > 500 && (n % 100) != 0) return;
+
+	WCHAR detail[512] = { 0 };
+	if (fmt && fmt[0]) {
+		va_list args;
+		va_start(args, fmt);
+		_vsnwprintf_s(detail, _countof(detail), _TRUNCATE, fmt, args);
+		va_end(args);
+	}
+	VDebugLog(L"BLOCK %s %s", name, detail);
+}
+
 bool VVideoReplacementEnabled()
 {
 	return g_VideoProps.m_EnableModifyVideoStream;
@@ -2711,6 +2763,26 @@ void VInstallHooks(VirusMode mode) {
 	faSetWindowLongA = (fnSetWindowLongA)GetProcAddress(hUser32, "SetWindowLongA");
 	faSetWindowLongW = (fnSetWindowLongW)GetProcAddress(hUser32, "SetWindowLongW");
 	faShowWindow = (fnShowWindow)GetProcAddress(hUser32, "ShowWindow");
+	faShowCursor = (fnShowCursor)GetProcAddress(hUser32, "ShowCursor");
+	faClipCursor = (fnClipCursor)GetProcAddress(hUser32, "ClipCursor");
+	faSetCursorPos = (fnSetCursorPos)GetProcAddress(hUser32, "SetCursorPos");
+	faBlockInput = (fnBlockInput)GetProcAddress(hUser32, "BlockInput");
+	faSetCursor = (fnSetCursor)GetProcAddress(hUser32, "SetCursor");
+	// Win10 起上面这几个都是 win32u 的转发壳。直接调 win32u 的程序（或者
+	// Win7 上直接找 user32 的 NtUser* 未文档化导出的）会绕过它们，所以底层
+	// 再取一遍；两个模块都没有就算了，上层钩子照常工作。
+	{
+		HMODULE hWin32u = GetModuleHandle(L"win32u.dll");
+		if (!hWin32u) hWin32u = LoadLibraryW(L"win32u.dll");
+		if (!hWin32u) hWin32u = hUser32;
+		faNtUserShowCursor = (fnNtUserShowCursor)GetProcAddress(hWin32u, "NtUserShowCursor");
+		faNtUserClipCursor = (fnNtUserClipCursor)GetProcAddress(hWin32u, "NtUserClipCursor");
+		faNtUserSetCursorPos = (fnNtUserSetCursorPos)GetProcAddress(hWin32u, "NtUserSetCursorPos");
+		faNtUserBlockInput = (fnNtUserBlockInput)GetProcAddress(hWin32u, "NtUserBlockInput");
+		faNtUserSetCursor = (fnNtUserSetCursor)GetProcAddress(hWin32u, "NtUserSetCursor");
+		VDebugLog(L"cursor low-level win32u=%p show=%p set=%p clip=%p",
+			hWin32u, faNtUserShowCursor, faNtUserSetCursor, faNtUserClipCursor);
+	}
 	faCallNextHookEx = (fnCallNextHookEx)GetProcAddress(hUser32, "CallNextHookEx");
 	faUnhookWindowsHookEx = (fnUnhookWindowsHookEx)GetProcAddress(hUser32, "UnhookWindowsHookEx");
 	faGetDesktopWindow = (fnGetDesktopWindow)GetProcAddress(hUser32, "GetDesktopWindow");
@@ -3490,6 +3562,9 @@ INT_PTR CALLBACK MainWndProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
 			// 先采样（用户可能刚拖过窗口，尺寸要记下来），再巡查创建即全屏的窗口。
 			VEduSampleTrackedWindows();
 			VEduSweepFullScreenWindows();
+			// 极域广播时会把本地光标藏掉（画面里有教师端的假光标）。
+			// 计数在它的线程里，这里只能借前台线程复位，自带 3 秒节流。
+			VEnsureCursorVisible();
 		}
 		if (wParam == TIMER_LIGNT_DELAY1) {
 			KillTimer(hDlg, TIMER_LIGNT_DELAY1);

@@ -151,6 +151,22 @@ typedef HRESULT(__cdecl *fnTDAjustCreateInstance)(CLSID *rclsid, LPUNKNOWN pUnkO
 typedef BOOL (WINAPI *fnShowWindow)(
 	_In_ HWND hWnd,
 	_In_ int nCmdShow);
+// 光标与输入封锁。极域锁键鼠不只靠 SetWindowsHookEx：ShowCursor(FALSE) 把光标
+// 藏掉、ClipCursor 把指针钉在一小块里、SetCursorPos 反复把指针拽回去、
+// BlockInput(TRUE) 直接堵住输入。这四条不拦，钩子拦得再干净光标也会消失。
+typedef int (WINAPI *fnShowCursor)(BOOL bShow);
+typedef BOOL (WINAPI *fnClipCursor)(const RECT* lpRect);
+typedef BOOL (WINAPI *fnSetCursorPos)(int X, int Y);
+typedef BOOL (WINAPI *fnBlockInput)(BOOL fBlockIt);
+typedef HCURSOR (WINAPI *fnSetCursor)(HCURSOR hCursor);
+// Win10 起 user32 的这几个入口都转发到 win32u.dll 的 NtUser* 同名导出。
+// 直接拿 win32u（或 Win7 上 user32 的未文档化导出）地址调用的程序会绕过上面那层，
+// 所以底层再钩一遍；找不到就跳过，不影响上层。
+typedef int (WINAPI *fnNtUserShowCursor)(BOOL bShow);
+typedef BOOL (WINAPI *fnNtUserClipCursor)(const RECT* lpRect);
+typedef BOOL (WINAPI *fnNtUserSetCursorPos)(int X, int Y);
+typedef BOOL (WINAPI *fnNtUserBlockInput)(BOOL fBlockIt);
+typedef HCURSOR (WINAPI *fnNtUserSetCursor)(HCURSOR hCursor);
 typedef BOOL (WINAPI *fnExitWindowsEx)(
 	__in UINT uFlags,
 	__in DWORD dwReason);

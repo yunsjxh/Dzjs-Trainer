@@ -10,6 +10,17 @@ HHOOK WINAPI hkSetWindowsHookExA(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWOR
 HHOOK WINAPI hkSetWindowsHookExW(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWORD dwThreadId);
 LRESULT WINAPI hkCallNextHookEx(HHOOK hhk, int nCode, WPARAM wParam, LPARAM lParam);
 BOOL WINAPI hkUnhookWindowsHookEx(HHOOK hhk);
+int WINAPI hkShowCursor(BOOL bShow);
+BOOL WINAPI hkClipCursor(const RECT* lpRect);
+BOOL WINAPI hkSetCursorPos(int X, int Y);
+BOOL WINAPI hkBlockInput(BOOL fBlockIt);
+HCURSOR WINAPI hkSetCursor(HCURSOR hCursor);
+// 底层同名导出（win32u / Win7 的 user32 NtUser*）。导出不存在时不会安装。
+int WINAPI hkNtUserShowCursor(BOOL bShow);
+BOOL WINAPI hkNtUserClipCursor(const RECT* lpRect);
+BOOL WINAPI hkNtUserSetCursorPos(int X, int Y);
+BOOL WINAPI hkNtUserBlockInput(BOOL fBlockIt);
+HCURSOR WINAPI hkNtUserSetCursor(HCURSOR hCursor);
 
 namespace GuardInput {
     constexpr HookDomain Domain = HookDomain::Input;

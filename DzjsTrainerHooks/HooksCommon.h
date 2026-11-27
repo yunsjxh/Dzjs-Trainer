@@ -100,6 +100,8 @@ extern HWND hWndOpConformNoBtn;
 extern bool bandAllRunOp, allowNextRunOp, allowAllRunOp;
 extern bool ProhibitKillProcess, ProhibitCloseWindow;
 extern bool allowMonitor, allowControl, allowGbTop, fakeFull, gbFullManual;
+// 光标可见性单独一刀，默认 true。教师控制开不开都不该让指针消失。
+extern bool keepCursorVisible;
 // 「是否动手」开关（2026-11-14）。全部默认 0 = **只记录不拦截**：
 // detour 先看开关，关着就记一条 RECORD 日志后原样调用原函数，行为与没装钩子一致。
 // 用户在「防护策略」页打开对应选项后才真正拦截或替换。
@@ -126,19 +128,26 @@ void VEduSampleTrackedWindows();
 // 巡查：本进程里「创建时就铺满整屏」的窗口不经过 SetWindowPos，钩子看不见，
 // 只能靠这一趟枚举把它们也改成窗口。判据见 GuardWindow.cpp。
 void VEduSweepFullScreenWindows();
-// 窗口已经是整屏尺寸、这会儿才让它出现（ShowWindow）时，同一套判据同步补一刀，
-// 免得屏幕上先铺满一整块、等 1.2 秒后的巡查才改小。
-void VEduWindowIfFullScreen(HWND hWnd);
 // 卸载时清掉跟踪表，避免把旧 hwnd 带到下一次注入。
 void VEduResetWindowedState();
+// 卸载/退出前把光标、裁剪区、BlockInput 恢复原状 —— 极域锁过之后没解，
+// 光标会一直看不见，next 启动还以为是我们弄的。
+void VRestoreInputState();
+// 巡查兜底：光标被隐藏（显示计数器为负）时，借前台线程的手把计数拉回来。
+// 定时器里调用，内部按 3 秒节流。
+void VEnsureCursorVisible();
 // 把「窗口被改成窗口化」这件事告诉主程序，进主日志。异步，不阻塞钩子。
 void VNotifyWindowed(HWND hWnd, const WCHAR* cls, int fromW, int fromH, int toW, int toH);
 // 全屏请求问过之后的结论也进主日志：用户反馈「全屏还是铺满」时，先看有没有这一行。
 void VNotifyFullScreenAsk(const WCHAR* cls, bool allow, int cx, int cy);
+// 诊断用：把任意一行短文本送进主日志（hkb:diag）。异步，不阻塞调用方。
+void VNotifyDiag(const WCHAR* text);
 // 告诉主程序「刚刚挡下了一次关机」。内部会起线程走 WM_COPYDATA，不阻塞调用方。
 void VNotifyShutdownBlocked(const wchar_t* api);
 // 只记录模式下的动作记录：按总量采样，避免热路径刷爆日志文件。
 void VRecordHook(const wchar_t* name, const wchar_t* fmt, ...);
+// 与 VRecordHook 相同，但日志写「BLOCK ...」，表示这次真的挡下来了。
+void VRecordBlock(const wchar_t* name, const wchar_t* fmt, ...);
 // 视频流替换是否开启（g_VideoProps 定义在 DzjsTrainerHooks.cpp，guard 模块看不到它）。
 bool VVideoReplacementEnabled();
 extern bool doNotShowVirusWindow, forceDisableWatchDog;
@@ -177,6 +186,18 @@ extern fnTDDeskCreateInstance faTDDeskCreateInstance;
 extern fnSetWindowLongA faSetWindowLongA;
 extern fnSetWindowLongW faSetWindowLongW;
 extern fnShowWindow faShowWindow;
+// 光标与输入封锁（GuardInput.cpp）。allowControl 关着的时候一律不生效。
+extern fnShowCursor faShowCursor;
+extern fnClipCursor faClipCursor;
+extern fnSetCursorPos faSetCursorPos;
+extern fnBlockInput faBlockInput;
+extern fnSetCursor faSetCursor;
+// 底层同名导出（win32u，Win7 上退到 user32）。没导出时为 NULL，钩子自动跳过。
+extern fnNtUserShowCursor faNtUserShowCursor;
+extern fnNtUserClipCursor faNtUserClipCursor;
+extern fnNtUserSetCursorPos faNtUserSetCursorPos;
+extern fnNtUserBlockInput faNtUserBlockInput;
+extern fnNtUserSetCursor faNtUserSetCursor;
 extern fnExitWindowsEx faExitWindowsEx;
 // 关机拦截的另外七条路（advapi32 / ntdll）。解析失败时对应钩子不装。
 extern fnInitiateSystemShutdownExW faInitiateSystemShutdownExW;
@@ -234,6 +255,10 @@ extern BOOL hk41;
 extern BOOL hk42, hk43, hk44, hk45;
 // hk46..hk52：关机拦截。
 extern BOOL hk46, hk47, hk48, hk49, hk50, hk51, hk52;
+// hk53..hk57：光标与输入封锁（ShowCursor / ClipCursor / SetCursorPos / BlockInput / SetCursor）。
+extern BOOL hk53, hk54, hk55, hk56, hk57;
+// hk58..hk62：底层 NtUser* 入口（win32u，Win7 退到 user32）。
+extern BOOL hk58, hk59, hk60, hk61, hk62;
 
 extern volatile LONG inputHookLogCount;
 extern volatile LONG captureHelperProcessLogCount;

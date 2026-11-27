@@ -95,6 +95,24 @@ const HookSpec kFullSet[] = {
 	HOOK_IF_ORIGINAL(50, Process, "NtShutdownSystem",       faNtShutdownSystem,     hkNtShutdownSystem,     hk50),
 	HOOK_IF_ORIGINAL(51, Process, "NtSetSystemPowerState",  faNtSetSystemPowerState, hkNtSetSystemPowerState, hk51),
 	HOOK_IF_ORIGINAL(52, Process, "NtInitiatePowerAction",  faNtInitiatePowerAction, hkNtInitiatePowerAction, hk52),
+	// ---- hk53..hk57：光标与输入封锁 ------------------------------------------
+	// 把极域的键鼠钩子拒掉之后，光标还是可能消失：ShowCursor(FALSE)、
+	// ClipCursor 钉住指针、SetCursorPos 反复拽回、BlockInput 堵输入、SetCursor(NULL)
+	// 藏形状，这五条都不经过 SetWindowsHookEx。allowControl 关（默认）时一律不生效，
+	// 卸载时由 VRestoreInputState 复位。
+	HOOK_ITEM(53, Input,   "ShowCursor",                faShowCursor,                hkShowCursor,                hk53),
+	HOOK_ITEM(54, Input,   "ClipCursor",                faClipCursor,                hkClipCursor,                hk54),
+	HOOK_ITEM(55, Input,   "SetCursorPos",              faSetCursorPos,              hkSetCursorPos,              hk55),
+	HOOK_ITEM(56, Input,   "BlockInput",                faBlockInput,                hkBlockInput,                hk56),
+	HOOK_ITEM(57, Input,   "SetCursor",                 faSetCursor,                 hkSetCursor,                 hk57),
+	// ---- hk58..hk62：同一套判据的底层入口（win32u，Win7 退到 user32） ----------
+	// user32 那五个在 Win10 上只是转发壳，直接调 NtUser* 的照样能藏光标。
+	// 任一导出缺失时对应项跳过，HooksLimit 序号仍然按表消耗，行为一致。
+	HOOK_IF_ORIGINAL(58, Input, "NtUserShowCursor",     faNtUserShowCursor,     hkNtUserShowCursor,     hk58),
+	HOOK_IF_ORIGINAL(59, Input, "NtUserClipCursor",     faNtUserClipCursor,     hkNtUserClipCursor,     hk59),
+	HOOK_IF_ORIGINAL(60, Input, "NtUserSetCursorPos",   faNtUserSetCursorPos,   hkNtUserSetCursorPos,   hk60),
+	HOOK_IF_ORIGINAL(61, Input, "NtUserBlockInput",     faNtUserBlockInput,     hkNtUserBlockInput,     hk61),
+	HOOK_IF_ORIGINAL(62, Input, "NtUserSetCursor",      faNtUserSetCursor,      hkNtUserSetCursor,      hk62),
 };
 
 const size_t kFullSetCount = sizeof(kFullSet) / sizeof(kFullSet[0]);

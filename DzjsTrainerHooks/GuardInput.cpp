@@ -71,7 +71,7 @@ static HHOOK SetWindowsHookExImpl(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWO
 			SetLastError(ERROR_ACCESS_DENIED);
 			return FALSE;
 		}
-		if (idHook == WH_MOUSE_LL || idHook == WH_MOUSE || idHook == WH_KEYBOARD_LL) {
+		if (idHook == WH_MOUSE_LL || idHook == WH_MOUSE || idHook == WH_KEYBOARD_LL || idHook == WH_KEYBOARD) {
 			if (hmod == hLibTDMaster) {
 				switch (idHook)
 				{
@@ -95,7 +95,7 @@ static HHOOK SetWindowsHookExImpl(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWO
 					return (HHOOK)INVALID_HHOOK_KEYBOARD;
 				}
 			}
-			if (logIndex <= 20) VDebugLog(L"%s rejected reason=input-hook-module-mismatch", name);
+			if (logIndex <= 20) VDebugLog(L"%s rejected reason=input-hook-blocked", name);
 			return FALSE;
 		}
 	}
@@ -132,9 +132,196 @@ BOOL WINAPI hkUnhookWindowsHookEx(HHOOK hhk)
 	}
 	if (hhk == (HHOOK)INVALID_HHOOK_KEYBOARD) {
 		BOOL rs = faUnhookWindowsHookEx(hKeyboardHook);
-		hMouseHook = hKeyboardHook;
+		hKeyboardHook = NULL;
 		VOutPutStatus(L"[K] hKeyboardHook Unkooked !");
 		return rs;
 	}
 	return faUnhookWindowsHookEx(hhk);
+}
+
+// ===== 光标与输入封锁 ========================================================
+// 光拦 SetWindowsHookEx 不够。极域锁键鼠还有四条路不经过钩子表：
+//   ShowCursor(FALSE)  把光标藏掉 —— 用户看到的「鼠标不见了」就是这条
+//   ClipCursor         把指针钉在一小块矩形里
+//   SetCursorPos       反复把指针拽回原点
+//   BlockInput(TRUE)   直接堵住输入
+// SetCursor(NULL) 是最后一招：形状清空，指针根本画不出来。
+//
+// 分两刀：光标可见性（ShowCursor / SetCursor）只看 keepCursorVisible，
+// 默认开 —— 允许教师控制不等于让指针消失；输入封锁（ClipCursor /
+// SetCursorPos / BlockInput）跟着 allowControl 走，那个开关的语义就是「让不让
+// 极域锁键鼠」。
+
+// 显示计数器是按线程存的（调用方线程），所以只能在调用线程里动它。
+// 拦的时候顺手拉回非负：注入常常发生在广播开始之后，计数器可能早就被压成
+// 负数，那之后它不再调用，光标就一直看不见 —— 光「挡掉这一次」救不回来。
+static void VBalanceShowCursor(fnShowCursor p)
+{
+	if (!p) return;
+	for (int i = 0; i < 32; ++i)
+		if (p(TRUE) >= 0) break;
+}
+
+int WINAPI hkShowCursor(BOOL bShow)
+{
+	VTraceHook(L"hkShowCursor");
+	if (!keepCursorVisible || !loaded) return faShowCursor(bShow);
+	if (!bShow) {
+		VBalanceShowCursor(faShowCursor);
+		VRecordBlock(L"ShowCursor", L"hide blocked");
+		// 返回 -1 而不是 0：`while (ShowCursor(FALSE) >= 0);` 是隐藏光标的
+		// 常见写法，返回 0 会让宿主卡死在这个循环里。
+		return -1;
+	}
+	return faShowCursor(TRUE);
+}
+
+BOOL WINAPI hkClipCursor(const RECT* lpRect)
+{
+	VTraceHook(L"hkClipCursor");
+	if (allowControl || !loaded) return faClipCursor(lpRect);
+	if (!lpRect) return faClipCursor(NULL);
+	// 之前被限过就顺手解开，别让旧矩形一直留着。
+	faClipCursor(NULL);
+	VRecordBlock(L"ClipCursor", L"clip blocked");
+	return TRUE;
+}
+
+BOOL WINAPI hkSetCursorPos(int X, int Y)
+{
+	VTraceHook(L"hkSetCursorPos");
+	if (allowControl || !loaded) return faSetCursorPos(X, Y);
+	// 物理移动鼠标不经过这里，拦掉只影响「程序替用户挪指针」。
+	VRecordBlock(L"SetCursorPos", L"x=%d y=%d blocked", X, Y);
+	return TRUE;
+}
+
+BOOL WINAPI hkBlockInput(BOOL fBlockIt)
+{
+	VTraceHook(L"hkBlockInput");
+	if (allowControl || !loaded) return faBlockInput(fBlockIt);
+	if (fBlockIt) {
+		faBlockInput(FALSE);
+		VRecordBlock(L"BlockInput", L"block blocked");
+	}
+	return TRUE;
+}
+
+HCURSOR WINAPI hkSetCursor(HCURSOR hCursor)
+{
+	VTraceHook(L"hkSetCursor");
+	if (!keepCursorVisible || !loaded) return faSetCursor(hCursor);
+	if (!hCursor) {
+		VRecordBlock(L"SetCursor", L"null blocked");
+		return NULL;
+	}
+	return faSetCursor(hCursor);
+}
+
+// ===== 底层同名导出 ==========================================================
+// user32 的五个入口在 Win10 上都是 `jmp win32u!NtUser*`。直接拿 win32u 的地址
+// （或者 Win7 上 user32 的未文档化 NtUser* 导出）调用就绕过了上面那层，
+// 所以同一套判据在底层再走一遍。两边都装时是嵌套调用，各用各的原始指针，
+// 不会互相递归。
+int WINAPI hkNtUserShowCursor(BOOL bShow)
+{
+	VTraceHook(L"hkNtUserShowCursor");
+	if (!keepCursorVisible || !loaded) return faNtUserShowCursor(bShow);
+	if (!bShow) {
+		VBalanceShowCursor(faNtUserShowCursor);
+		VRecordBlock(L"NtUserShowCursor", L"hide blocked");
+		return -1;
+	}
+	return faNtUserShowCursor(TRUE);
+}
+
+BOOL WINAPI hkNtUserClipCursor(const RECT* lpRect)
+{
+	VTraceHook(L"hkNtUserClipCursor");
+	if (allowControl || !loaded) return faNtUserClipCursor(lpRect);
+	if (!lpRect) return faNtUserClipCursor(NULL);
+	faNtUserClipCursor(NULL);
+	VRecordBlock(L"NtUserClipCursor", L"clip blocked");
+	return TRUE;
+}
+
+BOOL WINAPI hkNtUserSetCursorPos(int X, int Y)
+{
+	VTraceHook(L"hkNtUserSetCursorPos");
+	if (allowControl || !loaded) return faNtUserSetCursorPos(X, Y);
+	VRecordBlock(L"NtUserSetCursorPos", L"x=%d y=%d blocked", X, Y);
+	return TRUE;
+}
+
+BOOL WINAPI hkNtUserBlockInput(BOOL fBlockIt)
+{
+	VTraceHook(L"hkNtUserBlockInput");
+	if (allowControl || !loaded) return faNtUserBlockInput(fBlockIt);
+	if (fBlockIt) {
+		faNtUserBlockInput(FALSE);
+		VRecordBlock(L"NtUserBlockInput", L"block blocked");
+	}
+	return TRUE;
+}
+
+HCURSOR WINAPI hkNtUserSetCursor(HCURSOR hCursor)
+{
+	VTraceHook(L"hkNtUserSetCursor");
+	if (!keepCursorVisible || !loaded) return faNtUserSetCursor(hCursor);
+	if (!hCursor) {
+		VRecordBlock(L"NtUserSetCursor", L"null blocked");
+		return NULL;
+	}
+	return faNtUserSetCursor(hCursor);
+}
+
+void VRestoreInputState()
+{
+	// 只在这批钩子真的装过之后动：没装说明这些调用本来也没被拦，不用管。
+	if (!loaded) return;
+	if (faClipCursor) faClipCursor(NULL);
+	if (faBlockInput) faBlockInput(FALSE);
+	if (faShowCursor) {
+		// 显示计数器按线程存，可能早被压成负数；加到非负为止。
+		for (int i = 0; i < 32 && faShowCursor(TRUE) < 0; ++i) {}
+	}
+}
+
+// ===== 光标兜底巡查 ==========================================================
+// 计数器在别人的线程里，我们的定时器线程拉不动它。QueueUserAPC 的例程会在
+// 目标线程进入可警报等待（UI 线程的 GetMessage 就是）时执行，等于借它的手复位。
+static VOID CALLBACK VShowCursorApc(ULONG_PTR)
+{
+	VBalanceShowCursor(faShowCursor);
+}
+
+void VEnsureCursorVisible()
+{
+	if (!keepCursorVisible || !loaded || !faShowCursor) return;
+
+	CURSORINFO ci = { sizeof(ci) };
+	if (!GetCursorInfo(&ci)) return;
+	if (ci.flags & CURSOR_SHOWING) return;
+
+	// 定时器 1.2 秒一趟，别把 APC 队列灌满。
+	static volatile LONG lastTick = 0;
+	const DWORD now = GetTickCount();
+	const LONG last = lastTick;
+	if (last != 0 && now - static_cast<DWORD>(last) < 3000) return;
+	lastTick = static_cast<LONG>(now);
+
+	// 前台窗口的线程才是决定光标显不显示的那个。
+	HWND fg = GetForegroundWindow();
+	if (!fg) return;
+	const DWORD tid = GetWindowThreadProcessId(fg, NULL);
+	if (!tid) return;
+
+	HANDLE hThread = OpenThread(THREAD_SET_CONTEXT, FALSE, tid);
+	if (!hThread) {
+		VRecordBlock(L"cursor", L"hidden tid=%lu open failed error=%lu", tid, GetLastError());
+		return;
+	}
+	QueueUserAPC(reinterpret_cast<PAPCFUNC>(VShowCursorApc), hThread, 0);
+	CloseHandle(hThread);
+	VRecordBlock(L"cursor", L"hidden, apc queued tid=%lu", tid);
 }

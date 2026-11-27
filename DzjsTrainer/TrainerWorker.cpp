@@ -111,6 +111,25 @@ void TrainerWorkerInternal::Start()
 		SetTimer(hWndMain, TIMER_CK, setCkInterval, TimerProc);
 		SetTimer(hWndMain, TIMER_RESET_PID, 2000, TimerProc);
 
+		// 诊断：UI 线程卡住时，主日志会停在最后一条，看不出卡在哪个调用里。
+		// 另起一条线程每 3 秒 ping 一次窗口，超时就记一行 —— 至少能确定是
+		// UI 线程死了、还是只有日志不动。正式版要删。
+		currentLogger->LogInfo(L"[diag] ui thread=%lu hwnd=%p", GetCurrentThreadId(), hWndMain);
+		CreateThread(NULL, 0, [](LPVOID parameter) -> DWORD {
+			TrainerWorkerInternal* worker = static_cast<TrainerWorkerInternal*>(parameter);
+			for (;;) {
+				Sleep(3000);
+				DWORD_PTR response = 0;
+				SetLastError(ERROR_SUCCESS);
+				if (!SendMessageTimeoutW(worker->hWndMain, WM_NULL, 0, 0,
+						SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &response)) {
+					currentLogger->LogWarn(L"[diag] ui unresponsive hwnd=%p error=%lu",
+						worker->hWndMain, GetLastError());
+				}
+			}
+			return 0;
+		}, this, 0, NULL);
+
 		// 其他电子教室产品的自动适配，默认开。自动往第三方进程里装钩子毕竟
 		// 是个有副作用的事，留一个 ini 开关给不想用的人关掉。
 		if (currentApp && currentApp->GetSettings())
@@ -217,6 +236,12 @@ void TrainerWorkerInternal::HandleMessageFromVirus(LPCWSTR buf)
 					arr.size() >= 3 ? arr[2].c_str() : L"?",
 					arr.size() >= 4 ? arr[3].c_str() : L"?",
 					arr.size() >= 5 ? arr[4].c_str() : L"?");
+			}
+			else if (arr[1] == L"diag") {
+				// 诊断行：钩子在宿主里走到哪一步、询问框进没进。排查卡死用。
+				wstring text = arr.size() >= 3 ? arr[2] : L"-";
+				for (size_t i = 3; i < arr.size(); ++i) text += L":" + arr[i];
+				currentLogger->LogInfo(L"[diag] host %s", text.c_str());
 			}
 			else if (arr[1] == L"wtf") {
 				//插入了错误的目标，现在重置状态
@@ -437,8 +462,11 @@ void TrainerWorkerInternal::RunResetPid()
 
 			currentLogger->Log(L"已锁定 StudentMain.exe [%d]", newPid);
 
+			currentLogger->LogInfo(L"[diag] before UpdateState");
 			UpdateState();
+			currentLogger->LogInfo(L"[diag] after UpdateState");
 			UpdateStudentMainInfo(false);
+			currentLogger->LogInfo(L"[diag] after UpdateStudentMainInfo");
 		}
 		if (_VirusInstalled && !_StudentMainControlled && _ControlHandshakeAttempts < 60) {
 			++_ControlHandshakeAttempts;
@@ -1002,17 +1030,21 @@ bool TrainerWorkerInternal::InstallVirusForMaster()
 }
 bool TrainerWorkerInternal::InjectDll(DWORD pid, LPCWSTR dllPath)
 {
+	currentLogger->LogInfo(L"[diag] inject begin pid=%lu tid=%lu", pid, GetCurrentThreadId());
 	// 目标里已经挂着同名钩子时，LoadLibrary 只会加引用计数，新 DLL 根本不进
 	// 进程。先把旧的清掉，否则「换了 exe 却没变化」会反复出现。
 	if (!ClearStaleHookModule(pid, dllPath)) return FALSE;
+	currentLogger->LogInfo(L"[diag] stale check done pid=%lu", pid);
 	HANDLE hRemoteProcess;
 	NTSTATUS ntStatus = MOpenProcessNt(pid, &hRemoteProcess);
 	if (!NT_SUCCESS(ntStatus)) {
 		currentLogger->LogError2(L"注入病毒失败！打开进程失败：0x%08X", ntStatus);
 		return FALSE;
 	}
+	currentLogger->LogInfo(L"[diag] remote process opened pid=%lu", pid);
 	const dll_injector::Result result = dll_injector::InjectDll(hRemoteProcess, dllPath);
 	CloseHandle(hRemoteProcess);
+	currentLogger->LogInfo(L"[diag] loader returned pid=%lu success=%d", pid, result.success);
 	currentLogger->LogInfo(L"Injection result pid=%lu path=%s success=%d error=%lu remoteModule=0x%08X",
 		pid, dllPath, result.success, result.error, result.remote_exit_code);
 	if (!result) {
