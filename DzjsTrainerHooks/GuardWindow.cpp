@@ -1381,8 +1381,36 @@ static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH,
 	const bool barTop = (GetWindowLongW(bar, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
 	if (show && visible && ownerTop == barTop && GetWindowRect(bar, &now)
 		&& now.left == rcWin.left && now.top == rcWin.top
-		&& now.right - now.left == w && now.bottom - now.top == h)
+		&& now.right - now.left == w && now.bottom - now.top == h) {
+		// 几何和 z 序段都对，还要确认它没被压在下面：宿主每次把自己提到 topmost
+		// 最前，同段里的标题条就被顶到画面底下 —— 用户看到的是「点一下窗口，
+		// 标题栏没了」。几何没变就 return 的那一版，正是走到这里就再也不回来了。
+		//
+		// 只在广播窗口本身置顶时做这件事：不置顶的窗口被别人的窗口盖住是正常的，
+		// 每 3 秒去抢一次最前会打断用户在别的程序里的操作。
+		if (!ownerTop) return;
+		POINT pt = { (now.left + now.right) / 2, (now.top + now.bottom) / 2 };
+		HWND hit = WindowFromPoint(pt);
+		if (hit == bar) return;
+		// 3 秒节流：宿主一帧一个 SetWindowPos，不节流就是我们跟它互相顶，
+		// 屏幕上会看到标题条闪。
+		static DWORD s_lastRaise = 0;
+		const DWORD tick = GetTickCount();
+		if (s_lastRaise && tick - s_lastRaise < 3000) return;
+		s_lastRaise = tick;
+		static volatile LONG s_raiseLog = 0;
+		if (InterlockedIncrement(&s_raiseLog) <= 12) {
+			WCHAR hcls[48] = {};
+			if (hit) VEduClassNameOf(hit, hcls, _countof(hcls));
+			VDebugLog(L"caption raise parent=%p bar=%p hit=%p/%s",
+				parent, bar, hit, hcls[0] ? hcls : L"-");
+		}
+		// HWND_TOPMOST 把它放到 topmost 段顶部（owner 之上）；SWP_NOOWNERZORDER
+		// 是为了别把 owner 也一起挪动。
+		SetWindowPos(bar, HWND_TOPMOST, rcWin.left, rcWin.top, w, h,
+			SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 		return;
+	}
 	const bool sameThread = GetWindowThreadProcessId(bar, NULL) == GetCurrentThreadId();
 	UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
 	if (!sameThread) flags |= SWP_ASYNCWINDOWPOS;
