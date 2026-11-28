@@ -155,6 +155,13 @@ void VRecordHook(const wchar_t* name, const wchar_t* fmt, ...);
 void VRecordBlock(const wchar_t* name, const wchar_t* fmt, ...);
 // 把地址翻成所属模块的名字写进 debug 日志（ExitProcess / 未处理异常用）。
 void VLogAddressModule(const wchar_t* tag, PVOID address);
+// 记下「刚刚进过哪个钩子」。环形缓冲，不写盘：崩溃时由 VCrashReportWrite 导出来。
+// 宿主崩在自己的代码里、日志又停在心跳时，这个序列是唯一能看出「最后一跳是谁」的东西。
+void VHookMark(const wchar_t* name);
+// 把崩溃现场写进 DzjsTrainerHooks-crash.log：寄存器、出错指令的字节、栈上能认出来的
+// 返回地址、以及最近若干个钩子调用。句柄在初始化时打开，崩溃时只 WriteFile，
+// 不碰 CreateFile / 日志锁 —— 这两样在崩溃上下文里都可能卡住。
+void VCrashReportWrite(EXCEPTION_POINTERS* info);
 // 视频流替换是否开启（g_VideoProps 定义在 DzjsTrainerHooks.cpp，guard 模块看不到它）。
 bool VVideoReplacementEnabled();
 extern bool doNotShowVirusWindow, forceDisableWatchDog;
@@ -162,6 +169,8 @@ extern bool whitePreviewOnly, captureHelperForwarding;
 // 「进程注入」通用宿主标记（定义在 DzjsTrainerHooks.cpp）。
 // g_eduHost 表示宿主同时命中 EduProducts.h 的产品表，显示域按极域口径处理。
 extern bool g_customHost, g_customHookMinimal, g_eduHost;
+// 排查开关：整域/只帧替换的显示钩子是否跳过（见 DzjsTrainerHooks.cpp 的定义处）。
+extern bool g_skipDisplayHooks, g_skipFrameHooks;
 extern bool isLocked, gbCurrentIsTop, isGbFounded;
 extern std::list<std::wstring> runOPWhiteList;
 extern bool forceKill;

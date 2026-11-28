@@ -1243,7 +1243,8 @@ static ReplaceCodec::Plan PlanForCapture()
 {
 	ReplaceCodec::Request request;
 	request.allowMonitor = allowMonitor;
-	request.videoModify = VVideoReplacementEnabled();
+	// 排查开关：SkipFrameHooks 打开时这几条钩子还在，但一律透传 —— 只留 RECORD 日志。
+	request.videoModify = VVideoReplacementEnabled() && !g_skipFrameHooks;
 	request.imageReady = g_frames.Valid();
 	return ReplaceCodec::PlanJpegFrame(request);
 }

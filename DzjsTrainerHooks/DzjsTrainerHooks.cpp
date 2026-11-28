@@ -185,6 +185,13 @@ bool g_customHookMinimal = false;
 // （BitBlt / GetDIBits / PrintWindow），不像极域有自己的 LibDeskMonitor，
 // 所以假桌面 + DC 拦截 + BitBlt 都得真的生效，否则「禁止教师看屏」形同虚设。
 bool g_eduHost = false;
+// 排查用开关（ini [JTSettings]，默认都关）：
+//   SkipDisplayHooks=1  整个显示域一条都不装（JPEG/DXGI/DC 捕获/GetDIBits…）
+//   SkipFrameHooks=1    只跳过帧替换那几条（BitBlt / GetDIBits / StretchBlt / PrintWindow）
+// 伽卡他卡崩在它自己的代码里，怀疑是本进程的抓屏被替换后它自己算错，用这两个开关
+// 一轮就能把范围切出来，不必每次重新编译。
+bool g_skipDisplayHooks = false;
+bool g_skipFrameHooks = false;
 // 钩子调用跟踪开关，默认关（ini [JTSettings] HooksTrace=1 打开）。
 // 声明必须早于 VIsInIllegalWindows —— 那里会用到它。
 // 分域后 guard 模块也要读这个开关，故提升为外部链接（HooksCommon.h 里 extern）。
@@ -276,6 +283,8 @@ static bool g_exceptionFilterSet = false;
 
 static LONG WINAPI VTrainerUnhandledException(EXCEPTION_POINTERS* info)
 {
+	// 先把现场写进单独的崩溃文件，再交还给宿主原来的过滤器。
+	VCrashReportWrite(info);
 	if (info && info->ExceptionRecord)
 	{
 		VLogAddressModule(L"unhandled exception", info->ExceptionRecord->ExceptionAddress);
@@ -530,6 +539,190 @@ void VDebugLog(const wchar_t* str, ...)
 	InterlockedExchange(&debugLogWriting, 0);
 }
 
+// ===== 崩溃现场 ==============================================================
+// 伽卡他卡（Student.exe）注入后几秒到几十秒必定死一次，异常地址落在它自己的
+// 代码里（0x66B4A，0xC0000005），debug 日志停在心跳 —— 光看异常码分不清是
+// 我们改坏了它的状态，还是它自己发现被注入后主动寻死。
+//
+// 所以单独开一个文件写现场，三样东西：
+//   1) 寄存器 + 出错指令的原始字节：能看出是哪种访存（读空指针 / 写只读页）
+//   2) 从 ESP 往上，落在**可执行模块页**里的值：等于一份粗栈，看得到调用方
+//   3) 最近 32 次钩子调用：崩之前最后进的是哪个 API
+//
+// 句柄在 VRunMain 里就打开，崩溃时只 WriteFile。CreateFile 和日志锁都不能碰：
+// 崩溃线程可能正握着那把锁，一碰就是二次崩溃，什么也留不下。
+static HANDLE g_crashFile = INVALID_HANDLE_VALUE;
+
+struct HookMark {
+	const wchar_t* name;
+	DWORD tick;
+	DWORD tid;
+};
+static HookMark g_hookMarks[64];
+static volatile LONG g_hookMarkSeq = 0;
+
+void VHookMark(const wchar_t* name)
+{
+	const LONG n = InterlockedIncrement(&g_hookMarkSeq) - 1;
+	HookMark& m = g_hookMarks[(ULONG)n & 63];
+	m.name = name;
+	m.tick = GetTickCount();
+	m.tid = GetCurrentThreadId();
+}
+
+static void VCrashLine(const wchar_t* fmt, ...)
+{
+	if (g_crashFile == INVALID_HANDLE_VALUE) return;
+	WCHAR text[512] = { 0 };
+	va_list args;
+	va_start(args, fmt);
+	_vsnwprintf_s(text, _countof(text), _TRUNCATE, fmt, args);
+	va_end(args);
+
+	SYSTEMTIME now;
+	GetLocalTime(&now);
+	WCHAR line[640] = { 0 };
+	if (swprintf_s(line, L"[%02u:%02u:%02u.%03u] [pid=%lu tid=%lu] %s\r\n",
+		now.wHour, now.wMinute, now.wSecond, now.wMilliseconds,
+		GetCurrentProcessId(), GetCurrentThreadId(), text) <= 0)
+		return;
+
+	CHAR utf8[2048] = { 0 };
+	const int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), NULL, NULL);
+	if (bytes > 1) {
+		DWORD written = 0;
+		WriteFile(g_crashFile, utf8, bytes - 1, &written, NULL);
+	}
+}
+
+// 只认「落在某个模块的可执行页里」的值。栈上大部分是数据，全打出来没法看。
+// 返回模块名（不含路径）与偏移；不是代码地址就返回 false。
+static bool VCrashLookup(ULONG_PTR value, WCHAR* nameOut, size_t nameCount, ULONG_PTR* offsetOut)
+{
+	MEMORY_BASIC_INFORMATION mbi = {};
+	if (VirtualQuery((LPCVOID)value, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+	if (mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE) return false;
+	const DWORD prot = mbi.Protect & 0xFF;
+	if (prot != PAGE_EXECUTE && prot != PAGE_EXECUTE_READ &&
+		prot != PAGE_EXECUTE_READWRITE && prot != PAGE_EXECUTE_WRITECOPY)
+		return false;
+
+	WCHAR path[MAX_PATH] = L"?";
+	GetModuleFileNameW((HMODULE)mbi.AllocationBase, path, _countof(path));
+	const WCHAR* base = wcsrchr(path, L'\\');
+	wcscpy_s(nameOut, nameCount, base ? base + 1 : path);
+	*offsetOut = value - (ULONG_PTR)mbi.AllocationBase;
+	return true;
+}
+
+static void VCrashRegisters(EXCEPTION_POINTERS* info)
+{
+	CONTEXT* c = info->ContextRecord;
+	if (!c) return;
+#ifdef _M_IX86
+	VCrashLine(L"ctx eip=%08lX esp=%08lX ebp=%08lX eax=%08lX ebx=%08lX ecx=%08lX edx=%08lX esi=%08lX edi=%08lX eflags=%08lX",
+		c->Eip, c->Esp, c->Ebp, c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->EFlags);
+#else
+	VCrashLine(L"ctx rip=%016llX rsp=%016llX rbp=%016llX rax=%016llX rbx=%016llX rcx=%016llX rdx=%016llX rsi=%016llX rdi=%016llX",
+		(unsigned long long)c->Rip, (unsigned long long)c->Rsp, (unsigned long long)c->Rbp,
+		(unsigned long long)c->Rax, (unsigned long long)c->Rbx, (unsigned long long)c->Rcx,
+		(unsigned long long)c->Rdx, (unsigned long long)c->Rsi, (unsigned long long)c->Rdi);
+#endif
+}
+
+// 出错指令的原始字节。十六进制打出来，反汇编器里一对就知道是 mov 还是 call。
+static void VCrashCodeBytes(ULONG_PTR address)
+{
+	BYTE buf[24] = { 0 };
+	SIZE_T read = 0;
+	if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)address, buf, sizeof(buf), &read) || read == 0) {
+		VCrashLine(L"code at %p unreadable", (void*)address);
+		return;
+	}
+	WCHAR hex[24 * 3 + 1] = { 0 };
+	for (SIZE_T i = 0; i < read; ++i)
+		swprintf_s(hex + i * 3, _countof(hex) - i * 3, L"%02X ", buf[i]);
+	VCrashLine(L"code %s", hex);
+}
+
+static void VCrashStack(EXCEPTION_POINTERS* info)
+{
+#ifdef _M_IX86
+	const DWORD esp = info->ContextRecord ? info->ContextRecord->Esp : 0;
+	if (!esp) return;
+	VCrashLine(L"stack scan from %08lX", esp);
+	int printed = 0;
+	for (int i = 0; i < 1536 && printed < 96; ++i) {
+		DWORD value = 0;
+		bool readOk = false;
+		__try {
+			value = *(const DWORD*)(esp + (DWORD)i * 4);
+			readOk = true;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER) {
+			readOk = false;
+		}
+		if (!readOk) break;
+		if (value < 0x10000) continue;
+		WCHAR name[MAX_PATH];
+		ULONG_PTR offset = 0;
+		if (VCrashLookup(value, name, _countof(name), &offset)) {
+			VCrashLine(L"  +%04X %08lX %s+0x%llX", i * 4, value, name, (unsigned long long)offset);
+			++printed;
+		}
+	}
+#endif
+}
+
+static void VCrashHookMarks()
+{
+	const LONG total = g_hookMarkSeq;
+	const LONG count = total < 32 ? total : 32;
+	VCrashLine(L"last %ld hook calls (total=%ld):", count, total);
+	for (LONG i = total - count; i < total; ++i) {
+		const HookMark& m = g_hookMarks[(ULONG)i & 63];
+		if (!m.name) continue;
+		VCrashLine(L"  #%ld t=%lu tid=%lu %s", i, m.tick, m.tid, m.name);
+	}
+}
+
+void VCrashReportWrite(EXCEPTION_POINTERS* info)
+{
+	__try {
+		VCrashLine(L"===== crash begin =====");
+		VCrashLine(L"build=20261128-0950-crashlog customHost=%d eduHost=%d videoModify=%d skipDisplay=%d skipFrame=%d",
+			g_customHost ? 1 : 0, g_eduHost ? 1 : 0,
+			g_VideoProps.m_EnableModifyVideoStream ? 1 : 0,
+			g_skipDisplayHooks ? 1 : 0, g_skipFrameHooks ? 1 : 0);
+		if (!info || !info->ExceptionRecord) {
+			VCrashLine(L"no exception record");
+			return;
+		}
+		const EXCEPTION_RECORD* er = info->ExceptionRecord;
+		WCHAR name[MAX_PATH] = L"?";
+		ULONG_PTR offset = 0;
+		if (er->ExceptionAddress && VCrashLookup((ULONG_PTR)er->ExceptionAddress, name, _countof(name), &offset))
+			VCrashLine(L"exception code=0x%08X flags=0x%X addr=%p %s+0x%llX threads=%lu",
+				er->ExceptionCode, er->ExceptionFlags, er->ExceptionAddress, name,
+				(unsigned long long)offset, er->NumberParameters);
+		else
+			VCrashLine(L"exception code=0x%08X flags=0x%X addr=%p (not in a module)",
+				er->ExceptionCode, er->ExceptionFlags, er->ExceptionAddress);
+		// 0xC0000005 第一个参数是读/写，第二个是访问的地址 —— 有它才知道是空指针还是野指针。
+		for (DWORD i = 0; i < er->NumberParameters && i < 2; ++i)
+			VCrashLine(L"  param[%lu]=0x%llX", i, (unsigned long long)er->ExceptionInformation[i]);
+
+		VCrashRegisters(info);
+		if (er->ExceptionAddress)
+			VCrashCodeBytes((ULONG_PTR)er->ExceptionAddress);
+		VCrashStack(info);
+		VCrashHookMarks();
+		VCrashLine(L"===== crash end =====");
+	}
+	__except (EXCEPTION_EXECUTE_HANDLER) {
+	}
+}
+
 // 统一挂钩入口。名字里的 "Hook" 保持原样：日志格式被回归脚本按关键字抓取。
 // 引擎实现见 HookEngine.cpp（MinHook；批量启用 + 排空卸载）。
 BOOL VSetHookLogged(LPCWSTR name, PVOID* original, PVOID replacement)
@@ -663,6 +856,20 @@ void VLoad()
 void VRunMain() {
 	VDebugLog(L"VRunMain begin");
 	if (!g_exceptionFilterSet) {
+		// 崩溃文件句柄提前开好：崩溃时只 WriteFile，不碰 CreateFile（那会把日志钩子
+		// 再拉进来，而崩溃线程可能正握着日志锁）。
+		if (g_crashFile == INVALID_HANDLE_VALUE) {
+			WCHAR crashPath[MAX_PATH] = { 0 };
+			GetModuleFileNameW(hInst, crashPath, MAX_PATH);
+			WCHAR* crashName = wcsrchr(crashPath, L'\\');
+			if (crashName)
+				wcscpy_s(crashName + 1, MAX_PATH - (crashName + 1 - crashPath), L"DzjsTrainerHooks-crash.log");
+			else
+				wcscpy_s(crashPath, L"DzjsTrainerHooks-crash.log");
+			g_crashFile = CreateFileW(crashPath, FILE_APPEND_DATA,
+				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS,
+				FILE_ATTRIBUTE_NORMAL, NULL);
+		}
 		g_prevExceptionFilter = SetUnhandledExceptionFilter(VTrainerUnhandledException);
 		g_exceptionFilterSet = true;
 	}
@@ -728,7 +935,7 @@ void VRunMain() {
 		mainIniPath, allowMonitor, whitePreviewOnly, allowAllRunOp, g_VideoProps.m_EnableModifyVideoStream);
 	// 构建标记：日志里有这一行才说明跑的是本次构建的 DLL。
 	// 排查"改了没生效"时先看它，省得在部署问题上兜圈子。
-	VDebugLog(L"hooks build=20261128-0920-exitlog");
+	VDebugLog(L"hooks build=20261128-0950-crashlog");
 	// 走 minimal 还是全量集，由上面两个标志决定；全量集会接管极域的窗口/进程/网络接口，
 	// 把它记下来，出问题时一眼能看出走的是哪条分支。
 	VDebugLog(L"hooks mode=%s", (whitePreviewOnly || g_VideoProps.m_EnableModifyVideoStream) ? L"minimal" : L"full");
@@ -1012,6 +1219,16 @@ void VInitSettings()
 			g_VideoProps.m_EnableModifyVideoStream = false;
 		}
 	}
+	// 排查开关：默认都关。伽卡他卡那种「注入后宿主自己崩」的情况，用它一轮定位：
+	// 先 SkipFrameHooks=1（只停 BitBlt/GetDIBits/StretchBlt/PrintWindow 的替换），
+	// 不崩就说明是帧替换写坏了它的缓冲区；还崩再 SkipDisplayHooks=1 把整个显示域停掉。
+	GetPrivateProfileString(L"JTSettings", L"SkipFrameHooks", L"", w, 32, mainIniPath);
+	g_skipFrameHooks = StrEqual(w, L"1") || StrEqual(w, L"TRUE") || StrEqual(w, L"true");
+	GetPrivateProfileString(L"JTSettings", L"SkipDisplayHooks", L"", w, 32, mainIniPath);
+	g_skipDisplayHooks = StrEqual(w, L"1") || StrEqual(w, L"TRUE") || StrEqual(w, L"true");
+	if (g_skipDisplayHooks || g_skipFrameHooks)
+		VDebugLog(L"VInitSettings skipDisplayHooks=%d skipFrameHooks=%d", g_skipDisplayHooks, g_skipFrameHooks);
+
 	// VideoModifyImage: 自定义替换图片(BMP/PNG/JPG)。设置后视频流(含"打开看")会被替换为该图。
 	// 注意：本程序 ini 为 UTF-8(无 BOM)。GetPrivateProfileStringW 会按系统默认 ANSI(GBK) 解读
 	// 文件内容，导致其中文路径被误读为乱码(典型如 "娴嬭瘯")，进而找不到图片。
@@ -2702,6 +2919,9 @@ bool VHookAllowed()
 static volatile LONG g_hookTraceCount = 0;
 void VTraceHook(const wchar_t* name)
 {
+	// 不管跟踪开没开都记一位：崩溃时这份环形缓冲就是「最后进的是哪个钩子」。
+	// 三个赋值 + 一次原子自增，比一次 VDebugLog 便宜几个数量级。
+	VHookMark(name);
 	if (!g_hookTrace) return;
 	LONG n = InterlockedIncrement(&g_hookTraceCount);
 	if (n <= 20000)
@@ -2973,10 +3193,10 @@ void VInstallHooks(VirusMode mode) {
 		//
 		// 电子教室宿主在「禁止教师看屏」时也要装 BitBlt：它们的抓屏就是裸 BitBlt，
 		// 假桌面只能拦住 GetDesktopWindow / CreateDCW 这两条，GetDC(NULL) 拦不住。
-		const bool needFrameHooks = g_VideoProps.m_EnableModifyVideoStream
-			|| (g_eduHost && whitePreviewOnly);
-		if (g_customHost && needFrameHooks && !g_customHookMinimal)
-			VEnsureFrameReplacementHooks();
+	const bool needFrameHooks = !g_skipFrameHooks && (g_VideoProps.m_EnableModifyVideoStream
+		|| (g_eduHost && whitePreviewOnly));
+	if (g_customHost && needFrameHooks && !g_customHookMinimal)
+		VEnsureFrameReplacementHooks();
 
 		VDebugLog(L"VInstallHooks end mode=hook hk28=%d installed=%d window=%d process=%d input=%d display=%d",
 			hk28, HookRegistry::TotalInstalled(), GuardWindow::HookCount(),
@@ -3021,6 +3241,10 @@ static void VEnsureFrameReplacementHooks()
 
 	// 视频流替换：帧替换钩子。
 	// 电子教室宿主在挡屏时同样需要 BitBlt —— 见 Hook_BitBlt 开头的说明。
+	if (g_skipFrameHooks) {
+		VDebugLog(L"VEnsureFrameReplacementHooks skipped (SkipFrameHooks=1)");
+		return;
+	}
 	const bool needBitBlt = g_VideoProps.m_EnableModifyVideoStream
 		|| (g_eduHost && whitePreviewOnly);
 	if (needBitBlt && fpBitBlt && !hk41)
@@ -3986,6 +4210,7 @@ static void VEnsureLibDeskMonitorCaptureHook()
 {
 	// "打开看"GDI 抓屏拦截:仅在视频流修改模式下生效(禁止监看走稳定版方案,不在此挂钩)。
 	if (!g_VideoProps.m_EnableModifyVideoStream) return;
+	if (g_skipDisplayHooks || g_skipFrameHooks) return;
 	if (!g_LdmCaptureHooked) {
 		HMODULE hLDM = GetModuleHandle(L"LibDeskMonitor.dll");
 		if (hLDM) {

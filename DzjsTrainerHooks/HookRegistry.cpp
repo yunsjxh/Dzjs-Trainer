@@ -153,6 +153,9 @@ void InstallFullSet()
 	{
 		const HookSpec& s = kFullSet[i];
 		if (g_customHookMinimal && CustomHostSkip(s)) continue;
+		// 排查开关：整域跳过。伽卡他卡这类「注入后自己崩」的宿主先停显示域，
+		// 不动其它域，一轮就能判断是不是抓屏替换把它弄死的。
+		if (g_skipDisplayHooks && s.domain == HookDomain::Display) continue;
 		switch (s.kind)
 		{
 		case HookSpecKind::Action:
