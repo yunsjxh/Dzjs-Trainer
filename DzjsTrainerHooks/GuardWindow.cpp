@@ -1924,6 +1924,20 @@ static bool VEduLockWindowGeometry(HWND hWnd, int& x, int& y, int& cx, int& cy, 
 		const bool sizeOff = !(uFlags & SWP_NOSIZE) && (cx != ww || cy != wh);
 		if (!moveOff && !sizeOff) return false;
 		if (!VEduKidPinBudgetOk(hWnd)) return false;
+		// 宿主没越界就让它摆。渲染层现在铺满整个客户区，宿主的布局定时器本来
+		// 就是按当前窗口尺寸摆的，摆出来的值和我们要的一致；而 want 最多滞后
+		// 一个巡查周期（60ms），拿这个旧值去盖宿主的新尺寸，画面就会一帧大
+		// 一帧小 —— 用户看到的是「缩放一直在抽」。只有它想摆回整屏（比客户区
+		// 还大）时才拦，那才是这条闸真正要挡的东西。
+		HWND parent = GetParent(hWnd);
+		RECT prc = {};
+		if (parent && GetClientRect(parent, &prc)) {
+			const int pcw = static_cast<int>(prc.right - prc.left);
+			const int pch = static_cast<int>(prc.bottom - prc.top);
+			if (!(uFlags & SWP_NOSIZE) && cx > 0 && cy > 0
+				&& cx <= pcw + 4 && cy <= pch + 4 && x >= -4 && y >= -4)
+				return false;
+		}
 		static volatile LONG s_kidLog = 0;
 		if (InterlockedIncrement(&s_kidLog) <= 30)
 			VDebugLog(L"lock kid hwnd=%p host=%d,%d %dx%d keep=%d,%d %dx%d",
@@ -2130,25 +2144,31 @@ static void VEduFitRenderChildren(HWND hWnd)
 		ScreenToClient(hWnd, &tl);
 		const int kw = static_cast<int>(rc.right - rc.left);
 		const int kh = static_cast<int>(rc.bottom - rc.top);
+		// 渲染层按**整个客户区**铺，不再往下让出标题条那一截。
+		// 让出去的时候窗口和渲染层必须精确差一个 barH，任何一处多算/少算都会在
+		// 窗口底边留一条白 —— 宿主的布局定时器和我们的巡查一直在抢这个高度，
+		// 抢输的那一拍就露白。铺满之后这条缝不存在了：多出来的高度由渲染层自己
+		// 盖住，画面靠缩放从标题条下面开始画（见 TryScaleRenderBlit 的 top）。
 		const int nw = cw - insetW[i];
-		const int nh = ch - insetH[i] - barH;
+		const int nh = ch - insetH[i];
 		if (nw < 32 || nh < 32) continue;
 		// 画面整帧缩进客户区之后就不需要滚动了，滚动条留着只会压住右边和下边
 		// 一条。这个函数在 WM_SIZE 之后跑，不在绘制里，改客户区不会引起重绘循环。
 		if (GetWindowLongW(kid, GWL_STYLE) & (WS_HSCROLL | WS_VSCROLL))
 			ShowScrollBar(kid, SB_BOTH, FALSE);
-		// 有标题条时渲染层从它下面开始，免得被自己的标题条盖住一条。
+		// 有标题条时画面从它下面开始 —— 这一截由缩放负责（top=barH），
+		// 渲染层本身铺满，底边永远和客户区底边对齐。
 		wantKid[wn] = kid;
 		wantRect[wn].left = tl.x;
-		wantRect[wn].top = barH;
+		wantRect[wn].top = 0;
 		wantRect[wn].right = tl.x + nw;
-		wantRect[wn].bottom = barH + nh;
+		wantRect[wn].bottom = nh;
 		++wn;
-		if (nw == kw && nh == kh && tl.y == barH) continue;
+		if (nw == kw && nh == kh && tl.y == 0) continue;
 		WCHAR cls[48] = {};
 		GetClassNameW(kid, cls, _countof(cls));
-		VDebugLog(L"fit child parent=%p child=%p class=%s %dx%d -> %dx%d at y=%d",
-			hWnd, kid, cls[0] ? cls : L"-", kw, kh, nw, nh, barH);
+		VDebugLog(L"fit child parent=%p child=%p class=%s %dx%d -> %dx%d at %d,%d bar=%d",
+			hWnd, kid, cls[0] ? cls : L"-", kw, kh, nw, nh, tl.x, 0, barH);
 	}
 
 	// 先登记再摆：摆的过程会走子类，子类拿这张表当判据。不先写进去，自己这一次
