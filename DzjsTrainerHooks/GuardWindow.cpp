@@ -203,10 +203,7 @@ LONG VEduMergeTrackedStyle(HWND hWnd, int nIndex, LONG want)
 		want &= ~(WS_CAPTION | WS_MAXIMIZE);
 	}
 	else if (nIndex == GWL_EXSTYLE) {
-		// 任务栏上只留主程序那一个按钮：广播窗口设成工具窗口就不再单独占一条，
-		// 视觉上跟主程序的图标并成一个。TOOLWINDOW 只影响任务栏和 Alt+Tab，
-		// 最小化、系统菜单都不依赖它（自绘标题条那几个按钮自己处理）。
-		want = (want & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+		want = (want & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
 	}
 	return want;
 }
@@ -797,7 +794,7 @@ static void VEduWindowedRect(HWND hWnd, int& x, int& y, int& cx, int& cy)
 	if (nativeFrame) {
 		RECT rc = { 0, 0, nw, nh };
 		const LONG st = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-		if (AdjustWindowRectEx(&rc, st, FALSE, WS_EX_TOOLWINDOW)) {
+		if (AdjustWindowRectEx(&rc, st, FALSE, WS_EX_APPWINDOW)) {
 			nw = static_cast<int>(rc.right - rc.left);
 			nh = static_cast<int>(rc.bottom - rc.top);
 		}
@@ -1970,12 +1967,9 @@ static void VEduRemoveKidProxy(HWND kid)
 // 补上标题栏和可缩放的边框。全屏窗口多半是 WS_POPUP，没有边框的话即使改小了
 // 也没法拖 —— 等于把用户困在一个小窗口里。
 //
-// 扩展样式也得动，但方向和之前相反：广播窗口现在设成 WS_EX_TOOLWINDOW，
-// 摘掉 WS_EX_APPWINDOW。理由是任务栏 —— APPWINDOW 会让它在任务栏上单独占一条，
-// 用户看到的就是「窗口化之后任务栏多了一个图标」。设成工具窗口之后任务栏和
-// Alt+Tab 里都只剩主程序那一个，两个窗口视觉上并成一个。
-// 代价是广播窗口自己不再有条目可点，最小化之后要从主程序或标题条上恢复 ——
-// 自绘标题条的最小化按钮就是干这个的，不依赖任务栏。
+// 扩展样式也得动：广播窗口基本都是 WS_EX_TOOLWINDOW，工具窗口的任务栏和
+// Alt+Tab 里都看不见它。换成 WS_EX_APPWINDOW 之后它才在任务栏上有一条 ——
+// 窗口化之后用户要能从任务栏把它找回来（最小化、被别的窗口盖住的时候）。
 //
 // WS_EX_TRANSPARENT 必须摘掉：分层窗口带这个位时鼠标整个穿透过去，点在标题栏上
 // 消息落到后面那个黑窗口，用户看到的就是「改小了但拖不动」。
@@ -1998,7 +1992,7 @@ static void VEduEnsureResizable(HWND hWnd)
 	if (nativeFrame) want |= WS_CAPTION | WS_SYSMENU;
 	else want &= ~WS_CAPTION;
 	const LONG exStyle = GetWindowLongW(hWnd, GWL_EXSTYLE);
-	const LONG exWant = ((exStyle & ~(WS_EX_APPWINDOW | WS_EX_TRANSPARENT)) | WS_EX_TOOLWINDOW);
+	const LONG exWant = ((exStyle & ~(WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) | WS_EX_APPWINDOW);
 	const bool styleChanged = (want != style);
 	const bool exChanged = (exWant != exStyle);
 	if (!styleChanged && !exChanged) {
@@ -3528,7 +3522,7 @@ void VEduSampleTrackedWindows()
 				continue;
 			}
 			if ((st & WS_THICKFRAME) == 0 || (st & WS_CAPTION) != 0
-				|| (ex & WS_EX_APPWINDOW) != 0 || (ex & WS_EX_TOOLWINDOW) == 0) {
+				|| (ex & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW)) != WS_EX_APPWINDOW) {
 				VDebugLog(L"window style restored hwnd=%p style=%08X ex=%08X", hWnd, st, ex);
 				VEduEnsureResizable(hWnd);
 			}
