@@ -150,6 +150,7 @@ void VEduResetWindowedState()
 }
 
 static bool VEduCoversMonitor(HWND hWnd, int cx, int cy);
+static bool VEduIsOwnWindow(HWND hWnd);
 
 // ===== 全屏请求的询问 ========================================================
 // 「先问一句」这条路径按窗口记答案：广播时宿主会连着发一串全屏请求（改尺寸、
@@ -306,6 +307,8 @@ static bool VEduAskFullScreen(HWND hWnd, int cx, int cy)
 static bool VEduShouldWindow(HWND hWnd, int cx, int cy)
 {
 	if (!loaded || !forceWindowed || !hWnd) return false;
+	// 别人的窗口不归我们管，也不该为它弹询问框。
+	if (!VEduIsOwnWindow(hWnd)) return false;
 	if (!VEduCoversMonitor(hWnd, cx, cy)) return false;
 	// 还没显示出来的窗口没法问，也没人看得见回答：直接按窗口摆好，等它 show
 	// 出来已经是小窗了。以前这里直接放行，广播画面刚好是在隐藏状态下摆尺寸的，
@@ -550,6 +553,9 @@ static void VEduDropTopmost(HWND hWnd)
 // 全部摘，否则宿主趁这段时间再置顶一次，框就被压到广播层后面去了。
 static bool VEduWindowedDropTopmost(HWND hWnd)
 {
+	// 别人的窗口连置顶都不该由我们改：宿主碰 Progman 的时候，这里差点
+	// 把桌面的 WS_EX_TOPMOST 也一起处理了。
+	if (!VEduIsOwnWindow(hWnd)) return false;
 	if (g_eduAsking || blockTopmost) return true;
 	return !VIsWindowGb(hWnd);
 }
@@ -613,11 +619,45 @@ static void VEduDumpWindowTree()
 	VDebugLog(L"dump window tree end");
 }
 
+// 只改本进程的窗口。
+//
+// 宿主会顺手摆弄别人的窗口：伽卡他卡开始广播时调了一次 ShowWindow(Progman)，
+// 我们照着「尺寸等于监视器就算全屏」把**桌面窗口本身**从 1718x918 改成了
+// 1202x614。桌面一旦变小，屏幕剩下的地方没有任何窗口负责绘制，就是一片黑 ——
+// 「窗口化之后后面是黑的」就是这么来的，跟广播窗口没关系。
+//
+// 桌面、任务栏、DWM、别人的应用都不归我们管；注入进来只该动宿主自己的窗口。
+static bool VEduIsOwnWindow(HWND hWnd)
+{
+	if (!hWnd) return false;
+	DWORD pid = 0;
+	GetWindowThreadProcessId(hWnd, &pid);
+	return pid == GetCurrentProcessId();
+}
+
+// 被上面那条规则挡下来的全屏窗口记一笔，下次排查能直接看到是谁。
+static void VEduNoteForeignFullScreen(HWND hWnd, int cx, int cy)
+{
+	if (!VEduCoversMonitor(hWnd, cx, cy)) return;
+	static volatile LONG logged = 0;
+	if (InterlockedIncrement(&logged) > 12) return;
+	WCHAR cls[48] = {};
+	VEduClassNameOf(hWnd, cls, _countof(cls));
+	DWORD pid = 0;
+	GetWindowThreadProcessId(hWnd, &pid);
+	VDebugLog(L"skip foreign fullscreen hwnd=%p class=%s pid=%lu %dx%d",
+		hWnd, cls[0] ? cls : L"-", pid, cx, cy);
+}
+
 // 把一次全屏请求改写成窗口化请求。返回 true 表示已改写，调用方直接把新参数
 // 交给原函数即可。fakeFull（用户主动开的「假全屏」）由调用方先行放行。
 static bool VEduForceWindowed(HWND hWnd, int& x, int& y, int& cx, int& cy)
 {
 	if (!forceWindowed || !hWnd) return false;
+	if (!VEduIsOwnWindow(hWnd)) {
+		VEduNoteForeignFullScreen(hWnd, cx, cy);
+		return false;
+	}
 	const int fromW = cx;
 	const int fromH = cy;
 	VEduEnsureResizable(hWnd);
@@ -666,6 +706,11 @@ static bool VEduShrinkFullScreenWindow(HWND hWnd, bool allowAsk)
 	const int fromW = static_cast<int>(rc.right - rc.left);
 	const int fromH = static_cast<int>(rc.bottom - rc.top);
 	if (!VEduCoversMonitor(hWnd, fromW, fromH)) return false;
+	// 同 VEduIsOwnWindow：桌面/任务栏这类别人的窗口，再「全屏」也不碰。
+	if (!VEduIsOwnWindow(hWnd)) {
+		VEduNoteForeignFullScreen(hWnd, fromW, fromH);
+		return false;
+	}
 	if (allowAsk && !g_eduAsking && askFullScreen && IsWindowVisible(hWnd)
 		&& VEduAskFullScreen(hWnd, fromW, fromH)) return false;
 
