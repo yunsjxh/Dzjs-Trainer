@@ -2596,7 +2596,13 @@ static bool VEduBackdropHole(HWND anchor)
 		if (pt.x > mi.rcMonitor.right - 2) return false;   // 窗口已经占满整块屏
 	}
 	if (pt.y < mi.rcMonitor.top + 2 || pt.y > mi.rcMonitor.bottom - 2) return false;
-	if (WindowFromPoint(pt)) return false;                  // 有窗口在画，不是洞
+	// 垫片自己铺在那儿：那块空是我们补的，直接算「洞还在」。
+	// 不这么判的话会自己骗自己：先把垫片判成「有窗口在画」→ 收起来 → 屏上又黑 →
+	// 下一趟再铺回去。探测频次是每秒一次，用户看到的就是背景一闪一闪，像桌面
+	// 加载到一半又缩回去了。
+	HWND under = WindowFromPoint(pt);
+	if (under && under == g_eduBackdrop) return true;
+	if (under) return false;                                // 有窗口在画，不是洞
 	HDC dc = GetDC(NULL);
 	if (!dc) return false;
 	const COLORREF c = GetPixel(dc, pt.x, pt.y);
@@ -2634,7 +2640,10 @@ static void VEduEnsureBackdrop(HWND anchor)
 	static volatile LONG s_holeSeen = 0;
 	if (!VEduBackdropHole(anchor)) {
 		InterlockedExchange(&s_holeSeen, 0);
-		VEduHideBackdrop();
+		// 已经铺出去的那块不因为「这一趟不黑了」就收：多半就是它自己补上的。
+		// 收掉的下一趟立刻又黑回来，看起来就是背景在闪。
+		if (!g_eduBackdrop || !IsWindow(g_eduBackdrop) || !IsWindowVisible(g_eduBackdrop))
+			VEduHideBackdrop();
 		return;
 	}
 	// 上一趟刚把背景层放出来，异步 show 还没落到屏幕上，这一趟看到的黑不算数。
@@ -3121,7 +3130,12 @@ void VEduSampleTrackedWindows()
 		++count;
 	}
 	ReleaseSRWLockShared(&g_eduWinLock);
-	if (count == 0) return;
+	if (count == 0) {
+		// 一个跟踪窗口都不剩了，那块垫片没有要补的洞：收掉，不然桌面被宿主藏起来
+		// 的时候屏幕上只剩一张旧壁纸，图标一个都看不见。
+		VEduHideBackdrop();
+		return;
+	}
 
 	for (int i = 0; i < count; ++i) {
 		HWND hWnd = snaps[i].hwnd;
