@@ -122,7 +122,10 @@ extern bool blockShutdown;
 //                    小窗保持普通置顶，压得住底下的黑底和别的窗口；界面上关掉
 //                    「允许广播窗口置顶」才写 TRUE。询问期间临时摘，保住问句框。
 //   AskFullScreen    全屏请求先弹框问一次；答「是」放行，答「否」才改成窗口。
-//                    默认开。关掉就是「直接改窗口」，不打扰。
+//                    默认**关**：框是从宿主自己的 UI 线程弹的，MessageBox 一开那条
+//                    线程就停在框里 —— 广播画面不刷新、点击不响应，用户看到的就是
+//                    「很卡，系统没反应」。日志里最长一次停了 41 秒。关掉就是
+//                    「直接改窗口」，不打扰。
 extern bool forceWindowed, blockTopmost, askFullScreen;
 extern int  windowedPercent;
 // 「从画面边缘拖」，默认开：渲染子窗口在 WM_NCHITTEST 上让出窗口边缘那一圈，

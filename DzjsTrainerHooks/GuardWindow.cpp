@@ -542,8 +542,11 @@ static volatile LONG g_eduAsking = 0;
 
 static const ULONGLONG kEduAnswerTtlMs = 10ULL * 60 * 1000;
 static const WCHAR kEduAskTitle[] = L"极宇训练器 - 全屏请求";
-// 框要是没人答，宿主就一直停在那儿。30 秒后自己关掉，按「否」处理。
-static const int kEduAskTimeoutSec = 30;
+// 框要是没人答，宿主就一直停在那儿。这里等多久，宿主那条线程就死多久 ——
+// 框是盖在广播层上面弹的，用户常常根本看不见，于是「点什么都没反应」。
+// 实测最长的一次停了 41 秒。默认已经不问（AskFullScreen=FALSE），只有用户
+// 自己把开关拨回「询问」才走这条路，等 6 秒够了。
+static const int kEduAskTimeoutSec = 6;
 
 // 询问框自己的窗口：#32770 加我们起的标题。询问期间只有它原样放行 —— 宿主这时
 // 候还会把广播窗口再撑满、再置顶，全都放行的话框就被压在后面，用户只看到屏幕

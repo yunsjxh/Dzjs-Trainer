@@ -329,7 +329,9 @@ private:
 	bool setForceWindowed = true;
 	int  setWindowedPercent = 70;
 	// 全屏请求先问一句：答「是」放行，答「否」才改成窗口。关掉就是直接改窗口。
-	bool setAskFullScreen = true;
+	// 默认关：框是从宿主自己的 UI 线程弹的，等回答的这段时间宿主整条线程停住 ——
+	// 广播画面不刷新、点击不响应，框还常被广播层压在后面看不见（实测最长 41 秒）。
+	bool setAskFullScreen = false;
 	// Information-stream protection is deliberately session-only.  It is reset
 	// when the program exits and is never written to the normal settings file.
 	bool temporaryVideoProtection = false;

@@ -11407,7 +11407,16 @@ void MainWindow::LoadSettings()
 	setWindowedPercent = settings->GetSettingInt(L"WindowedPercent", 70);
 	if (setWindowedPercent < 25) setWindowedPercent = 25;
 	if (setWindowedPercent > 95) setWindowedPercent = 95;
-	setAskFullScreen = settings->GetSettingBool(L"AskFullScreen", true);
+	// 默认关，和注入端 VInitSettings 的默认值保持一致。
+	setAskFullScreen = settings->GetSettingBool(L"AskFullScreen", false);
+	// 设置版本 3：旧 ini 里的 AskFullScreen 是出厂默认的 TRUE。不迁移的话新默认
+	// 永远不生效，用户还得接着吃那几十秒的卡死。只迁一次；之后用户想把开关拨回
+	// 「询问」，界面上改就行，不会被再覆盖。
+	if (settings->GetSettingInt(L"SettingsRev", 1) < 3) {
+		setAskFullScreen = false;
+		settings->SetSettingBool(L"AskFullScreen", false);
+		settings->SetSettingInt(L"SettingsRev", 3);
+	}
 	setDoNotShowTrayIcon = settings->GetSettingBool(L"DoNotShowTrayIcon", false);
 	// These keys are written by ApplyTemporaryVideoProtection and are also what the
 	// injected hooks read out of the same ini, so they have to be read back here.
@@ -11455,7 +11464,9 @@ void MainWindow::SaveSettings()
 	settings->SetSettingBool(L"ForceWindowed", setForceWindowed);
 	// 置顶跟着「允许广播窗口置顶」：默认允许，也就是小窗保持普通置顶。
 	settings->SetSettingBool(L"BlockTopmost", !setAllowGbTop);
-	settings->SetSettingInt(L"SettingsRev", 2);
+	// 版本号必须是「当前最高版本」。写回旧版本号会让下一次 LoadSettings 再跑一遍
+	// 迁移，把用户手动拨回「询问」的选择又按回 FALSE。
+	settings->SetSettingInt(L"SettingsRev", 3);
 	settings->SetSettingInt(L"WindowedPercent", setWindowedPercent);
 	settings->SetSettingBool(L"AskFullScreen", setAskFullScreen);
 	settings->SetSettingBool(L"AllowMonitor", setAllowMonitor);

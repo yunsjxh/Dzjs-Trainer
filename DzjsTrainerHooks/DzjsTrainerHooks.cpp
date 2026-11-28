@@ -55,7 +55,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261128-2140-capguard";
+static const wchar_t kBuildTag[] = L"20261128-2200-noask";
 
 #define DirectorySeparatorChar L'\\'
 #define AltDirectorySeparatorChar  L'/'
@@ -176,7 +176,10 @@ bool blockWindowOps = false, blockDriverAccess = false;
 // 而是「机器别被教师端关掉」这条底线，所以 ini 缺键时按 TRUE 处理。
 bool blockShutdown = true;
 // 强制窗口化默认开：全屏请求一律改成工作区里的窗口，并摘掉置顶。
-bool forceWindowed = true, blockTopmost = true, askFullScreen = true;
+// askFullScreen 默认**关**：询问框是从宿主自己的 UI 线程弹的，框一开那条线程就停住，
+// 广播画面不刷新、点击不响应。日志里 23 次询问有 6 次停了 7~41 秒，用户看到的就是
+// 「很卡，系统没反应」——而且框常被广播层压在后面，用户根本不知道有东西在等他答。
+bool forceWindowed = true, blockTopmost = true, askFullScreen = false;
 int  windowedPercent = 70;
 // 默认开：四条边都要能拖。ini 里写 EdgeResize=0 可以退回「只从标题条拖」。
 bool edgeResizeKid = true;
@@ -381,6 +384,10 @@ std::wstring g_VideoImagePath;
 std::wstring g_VideoPath;
 bool g_VideoLoop = true;
 std::wstring g_VideoMode = L"video";
+// 已经发布到 g_frames 里的那张替换图。hk:reset 只重读 ini，图八成没换 —— 重解码
+// 一次就是 GDI+ 解码 + 整帧拷贝，日志里 2 分钟白白重载了 8 次。判「已发布的那张」
+// 而不是「配置里的那条」：解码失败时还要能重试。
+WCHAR g_publishedImagePath[MAX_PATH] = { 0 };
 struct ReplacementVideoContext {
 	std::wstring path;
 	bool loop;
@@ -1277,8 +1284,10 @@ void VInitSettings()
 	GetPrivateProfileString(L"JTSettings", L"NativeFrame", L"FALSE", w, 32, mainIniPath);
 	if (StrEqual(w, L"TRUE") || StrEqual(w, L"true") || StrEqual(w, L"1")) nativeFrame = true;
 	else nativeFrame = false;
-	// 先问再改：默认开，安静模式才写 FALSE。
-	GetPrivateProfileString(L"JTSettings", L"AskFullScreen", L"TRUE", w, 32, mainIniPath);
+	// 先问再改：默认**关**。理由见 HooksCommon.h 和 askFullScreen 的定义 ——
+	// 框是从宿主 UI 线程弹的，等回答的这段时间宿主整条线程停住。老 ini 里写着 TRUE
+	// 的由主程序按 SettingsRev=3 迁一次（见 MainWindow::LoadSettings）。
+	GetPrivateProfileString(L"JTSettings", L"AskFullScreen", L"FALSE", w, 32, mainIniPath);
 	if (StrEqual(w, L"FALSE") || StrEqual(w, L"false") || StrEqual(w, L"0")) askFullScreen = false;
 	else askFullScreen = true;
 	
@@ -1346,6 +1355,9 @@ void VInitSettings()
 				MultiByteToWideChar(CP_ACP, 0, imgPathA, -1, imgPath, MAX_PATH);
 			}
 		}
+		// 同一张图不重复解码：hk:reset 一次就是一趟 GDI+ 解码 + 整帧拷贝，
+		// 而绝大多数 reset 的图路径根本没变（日志里 2 分钟内重载了 8 次）。
+		// 判「已发布的那张」而不是「配置里的那条」：解码失败时还要能重试。
 		if (imgPath[0] != L'\0') VLoadReplacementImage(imgPath);
 		else VUnloadReplacementImage();
 		char videoPathA[MAX_PATH] = { 0 };
@@ -1503,6 +1515,9 @@ void VHandleMsg(LPWSTR buff) {
 				g_VideoImagePath = arr[2];
 				for (size_t i = 3; i < arr.size(); ++i) { g_VideoImagePath += L":"; g_VideoImagePath += arr[i]; }
 				VStopReplacementVideo();
+				// 用户明确选了这张图，就必须重解一次：哪怕路径和上次一样，
+				// 也可能是他把文件内容换掉了（hk:reset 那条路才跳过重复解码）。
+				g_publishedImagePath[0] = L'\0';
 				VLoadReplacementImage(g_VideoImagePath.c_str());
 				VSendMessageBack(L"hkb:succ", hWndMsgCenter);
 			}
@@ -2442,11 +2457,16 @@ static bool VPublishReplacementFrame(BYTE* rgbData, BYTE* dibData, int width, in
 void VUnloadReplacementImage()
 {
 	g_frames.Clear();
+	g_publishedImagePath[0] = L'\0';
 }
 
 bool VLoadReplacementImage(LPCWSTR path)
 {
 	if (!path || path[0] == L'\0') { VUnloadReplacementImage(); return false; }
+	if (wcscmp(g_publishedImagePath, path) == 0) {
+		VDebugLog(L"VideoModifyImage unchanged path=%s", path);
+		return true;
+	}
 	BYTE* buf = NULL; int w = 0, h = 0;
 	if (!GDIPlusDecodeToRGB24(path, buf, w, h)) {
 		VDebugLog(L"VideoModifyImage decode failed path=%s", path);
@@ -2468,6 +2488,7 @@ bool VLoadReplacementImage(LPCWSTR path)
 	}
 	if (!VPublishReplacementFrame(buf, dibBuf, w, h, dibStride))
 		return false;
+	wcscpy_s(g_publishedImagePath, path);
 	VDebugLog(L"VideoModifyImage loaded path=%s w=%d h=%d dibStride=%d", path, w, h, dibStride);
 	return true;
 }
@@ -2549,6 +2570,9 @@ void VStopReplacementVideo()
 
 bool VStartReplacementVideo(LPCWSTR path,bool loop)
 {
+	// 视频帧会顶掉 g_frames 里那张图，图路径的「已发布」记号跟着作废 ——
+	// 否则从视频切回图片时 VLoadReplacementImage 会以为还是同一张，直接跳过。
+	g_publishedImagePath[0] = L'\0';
 	VStopReplacementVideo(); if(!path||!*path||!PathFileExistsW(path))return false; if(!g_VideoCsInit){InitializeCriticalSection(&g_VideoCs);g_VideoCsInit=true;}
 	ReplacementVideoContext* c=new(std::nothrow)ReplacementVideoContext(); if(!c)return false; c->path=path;c->loop=loop;c->stopEvent=CreateEventW(NULL,TRUE,FALSE,NULL); if(!c->stopEvent){delete c;return false;}
 	EnterCriticalSection(&g_VideoCs);g_VideoStopEvent=c->stopEvent;g_VideoThread=CreateThread(NULL,0,VReplacementVideoThread,c,0,NULL); if(!g_VideoThread){CloseHandle(g_VideoStopEvent);g_VideoStopEvent=NULL;delete c;LeaveCriticalSection(&g_VideoCs);return false;} LeaveCriticalSection(&g_VideoCs); return true;
