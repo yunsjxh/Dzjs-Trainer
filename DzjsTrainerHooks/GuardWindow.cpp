@@ -32,6 +32,28 @@ static VEduTrackedWindow g_eduTracked[12] = {};
 // 拖动代理（定义在下面）。清理跟踪表时要先把子类过程摘掉。
 static void VEduRemoveDragProxy(HWND hWnd);
 
+// ===== 重入闸 ================================================================
+// 窗口钩子自己会调 Get/SetWindowLong，宿主的窗口过程里也常反过来调窗口 API
+// （DefWindowProc 就是）。没有这道闸就会一层套一层，里层正好踩在宿主半初始化
+// 的状态上 —— 伽卡他卡 Student.exe 崩在 0x466B4A 那类地方就是这么来的。
+// 只有最外层走完整逻辑，里层一律原样透传。
+static __declspec(thread) int g_winHookDepth = 0;
+
+struct VWinHookGate
+{
+	const bool outer;
+	explicit VWinHookGate(const wchar_t* api) : outer(g_winHookDepth == 0)
+	{
+		++g_winHookDepth;
+		if (!outer) {
+			static volatile LONG s_reentry = 0;
+			if (InterlockedIncrement(&s_reentry) <= 40)
+				VDebugLog(L"window hook re-entry api=%s depth=%d", api, g_winHookDepth - 1);
+		}
+	}
+	~VWinHookGate() { --g_winHookDepth; }
+};
+
 static void VEduClassNameOf(HWND hWnd, WCHAR* out, int cch)
 {
 	if (!out || cch <= 0) return;
@@ -162,7 +184,7 @@ static bool VEduIsAskBox(HWND hWnd)
 	WCHAR cls[16] = {};
 	if (!GetClassNameW(hWnd, cls, _countof(cls)) || wcscmp(cls, L"#32770") != 0) return false;
 	WCHAR title[64] = {};
-	GetWindowTextW(hWnd, title, _countof(title));
+	VWindowTitle(hWnd, title, _countof(title));
 	return wcscmp(title, kEduAskTitle) == 0;
 }
 
@@ -251,7 +273,7 @@ static bool VEduAskFullScreen(HWND hWnd, int cx, int cy)
 	WCHAR cls[48] = {};
 	VEduClassNameOf(hWnd, cls, _countof(cls));
 	WCHAR title[128] = {};
-	GetWindowTextW(hWnd, title, _countof(title));
+	VWindowTitle(hWnd, title, _countof(title));
 
 	WCHAR text[768];
 	swprintf_s(text,
@@ -501,7 +523,13 @@ static void VEduEnsureResizable(HWND hWnd)
 		else
 			SetWindowLongW(hWnd, GWL_STYLE, want);
 	}
-	if (exChanged) SetWindowLongW(hWnd, GWL_EXSTYLE, exWant);
+	if (exChanged) {
+		// 走原始入口：这里可能已经在我们自己的钩子里，再进钩子就是白绕一圈。
+		if (faSetWindowLongW)
+			faSetWindowLongW(hWnd, GWL_EXSTYLE, exWant);
+		else
+			SetWindowLongW(hWnd, GWL_EXSTYLE, exWant);
+	}
 	if (raSetWindowPos) {
 		// WS_THICKFRAME 要配合 SWP_FRAMECHANGED，边框才会立刻长出来。
 		raSetWindowPos(hWnd, NULL, 0, 0, 0, 0,
@@ -563,7 +591,7 @@ static BOOL CALLBACK VEduDumpProc(HWND hWnd, LPARAM lp)
 	WCHAR cls[64] = {};
 	GetClassNameW(hWnd, cls, _countof(cls));
 	WCHAR title[64] = {};
-	GetWindowTextW(hWnd, title, _countof(title));
+	VWindowTitle(hWnd, title, _countof(title));
 	RECT rc = {};
 	GetWindowRect(hWnd, &rc);
 	const LONG st = GetWindowLongW(hWnd, GWL_STYLE);
@@ -788,6 +816,9 @@ BOOL WINAPI hkSetForegroundWindow(HWND hWnd)
 
 BOOL WINAPI hkSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx, int cy, UINT uFlags)
 {
+	VWinHookGate gate(L"SetWindowPos");
+	if (!gate.outer)
+		return raSetWindowPos(hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
 	// 只记录：既没开「拦截远程窗口操作」，也没开强制窗口化时原样放行。
 	const bool guardWindowOps = loaded && blockWindowOps;
 	const bool windowedMode = loaded && forceWindowed;
@@ -832,11 +863,9 @@ BOOL WINAPI hkSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx
 				{
 					{ VWndListGuard guard; jiYuWndCanSize.remove(hWnd); }
 					raSetWindowPos(hWnd, hWndInsertAfter, x, y, cx, cy, uFlags | SWP_NOZORDER);
-					// 同步 SendMessage：目标窗口线程若不处理消息，这里会一直等下去。
-					// 日志打在它前后，卡死时最后一行就能指出是不是这里。
-					if (g_hookTrace) VDebugLog(L"hkSetWindowPos SendMessage(WM_SIZE) hwnd=%p before", hWnd);
-					SendMessage(hWnd, WM_SIZE, NULL, NULL);
-					if (g_hookTrace) VDebugLog(L"hkSetWindowPos SendMessage(WM_SIZE) hwnd=%p after", hWnd);
+					// 这条 WM_SIZE 是给宿主重排画面用的。必须 Post：同步 SendMessage
+					// 等于在它自己的 SetWindowPos 里再进一次窗口过程。
+					PostMessage(hWnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(cx, cy));
 					return TRUE;
 				}
 				return TRUE;
@@ -856,6 +885,9 @@ BOOL WINAPI hkSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx
 
 HDWP WINAPI hkDeferWindowPos(HDWP hWinPosInfo, HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx, int cy, UINT uFlags)
 {
+	VWinHookGate gate(L"DeferWindowPos");
+	if (!gate.outer)
+		return faDeferWindowPos(hWinPosInfo, hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
 	const bool guardWindowOps = loaded && blockWindowOps;
 	const bool windowedMode = loaded && forceWindowed;
 	if (!guardWindowOps && !windowedMode) {
@@ -888,9 +920,7 @@ HDWP WINAPI hkDeferWindowPos(HDWP hWinPosInfo, HWND hWnd, HWND hWndInsertAfter, 
 				if (VIsInIllegalCanSizeWindows(hWnd)) {
 					{ VWndListGuard guard; jiYuWndCanSize.remove(hWnd); }
 					HDWP rs = faDeferWindowPos(hWinPosInfo, hWnd, hWndInsertAfter, x, y, cx, cy, uFlags | SWP_NOZORDER);
-					if (g_hookTrace) VDebugLog(L"hkDeferWindowPos SendMessage(WM_SIZE) hwnd=%p before", hWnd);
-					SendMessage(hWnd, WM_SIZE, NULL, NULL);
-					if (g_hookTrace) VDebugLog(L"hkDeferWindowPos SendMessage(WM_SIZE) hwnd=%p after", hWnd);
+					PostMessage(hWnd, WM_SIZE, SIZE_RESTORED, MAKELPARAM(cx, cy));
 					return rs;
 				}
 				return NULL;
@@ -912,6 +942,9 @@ HDWP WINAPI hkDeferWindowPos(HDWP hWinPosInfo, HWND hWnd, HWND hWndInsertAfter, 
 
 BOOL WINAPI hkMoveWindow(HWND hWnd, int x, int y, int cx, int cy, BOOL bRepaint)
 {
+	VWinHookGate gate(L"MoveWindow");
+	if (!gate.outer)
+		return raMoveWindow(hWnd, x, y, cx, cy, bRepaint);
 	const bool guardWindowOps = loaded && blockWindowOps;
 	const bool windowedMode = loaded && forceWindowed;
 	if (!guardWindowOps && !windowedMode) {
@@ -957,6 +990,8 @@ BOOL WINAPI hkMoveWindow(HWND hWnd, int x, int y, int cx, int cy, BOOL bRepaint)
 
 BOOL WINAPI hkBringWindowToTop(HWND hWnd)
 {
+	VWinHookGate gate(L"BringWindowToTop");
+	if (!gate.outer) return faBringWindowToTop(hWnd);
 	if (!(loaded && blockWindowOps)) {
 		VRecordHook(L"BringWindowToTop", L"hwnd=%p", hWnd);
 		return faBringWindowToTop(hWnd);
@@ -972,6 +1007,8 @@ BOOL WINAPI hkBringWindowToTop(HWND hWnd)
 
 LONG WINAPI hkSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong)
 {
+	VWinHookGate gate(L"SetWindowLongA");
+	if (!gate.outer) return faSetWindowLongA(hWnd, nIndex, dwNewLong);
 	const bool guardWindowOps = loaded && blockWindowOps;
 	// 只放广播窗口的置顶过去；黑底/遮罩层、询问期间、关掉开关时都掩掉。
 	const bool topGuard = loaded && VEduWindowedDropTopmost(hWnd);
@@ -1000,6 +1037,8 @@ LONG WINAPI hkSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong)
 
 LONG WINAPI hkSetWindowLongW(HWND hWnd, int nIndex, LONG dwNewLong)
 {
+	VWinHookGate gate(L"SetWindowLongW");
+	if (!gate.outer) return faSetWindowLongW(hWnd, nIndex, dwNewLong);
 	const bool guardWindowOps = loaded && blockWindowOps;
 	const bool topGuard = loaded && VEduWindowedDropTopmost(hWnd);
 	if (!guardWindowOps && !topGuard) {
@@ -1024,6 +1063,8 @@ LONG WINAPI hkSetWindowLongW(HWND hWnd, int nIndex, LONG dwNewLong)
 
 BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow)
 {
+	VWinHookGate gate(L"ShowWindow");
+	if (!gate.outer) return faShowWindow(hWnd, nCmdShow);
 	VTraceHook(L"hkShowWindow");
 	if (loaded && g_eduAsking && VEduIsAskBox(hWnd)) return faShowWindow(hWnd, nCmdShow);
 	// 宿主用 ShowWindow(SW_MAXIMIZE) 进全屏是另一条路：它不走 SetWindowPos 的

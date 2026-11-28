@@ -305,6 +305,12 @@ bool VIsInIllegalWindowMessage(UINT msg);
 bool VIsWindowGb(HWND hWnd);
 bool VIsWindowHp(HWND hWnd);
 bool VIsWindowGbOrHp(HWND hWnd);
+// 读窗口标题，保证不往窗口里投递 WM_GETTEXT。GetWindowText 对本进程窗口就是
+// SendMessage，在窗口钩子里调它会同步重入宿主正在搭的那个窗口过程 —— 伽卡他卡
+// 反复崩在 0x466B4A（call [eax+0x18C]，eax 还是 NULL）就是这条路径。
+// 结果按 hwnd 缓存 3 秒；本进程的窗口走 InternalGetWindowText —— 系统调用，
+// 不经过窗口过程，同线程跨线程都不会重入。
+bool VWindowTitle(HWND hWnd, wchar_t* buf, int cch);
 void VSwitchLockState(bool l);
 void VSwitchLockState(HWND hWnd, bool l);
 BOOL VInjectHookIntoProcess(HANDLE process);

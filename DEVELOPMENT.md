@@ -180,9 +180,13 @@ AES 那半边的拆分明文（partA / partB 异或还原）**硬编码在三处
 
 `SyncCustomHosts()` 是给「界面改了显示开关」用的。`ApplyTemporaryVideoProtection()` 改完媒体和 `EnableVideoModify` 之后要广播一次 `hk:reset`，否则宿主还按旧的 ini 值拦或放 —— 极域那几条 `hk:` 命令它们不认。
 
-**伽卡他卡会在注入后几十秒内自己死一次。** 异常地址落在 `Student.exe` 自己的 `.text`（`0x66B4A`，`0xC0000005`），日志停在最后一条心跳；`Smonitor.exe` 有时早、有时晚。跟光标那批钩子无关 —— 00:45 那版还没有 `hk53..hk62`，照样死。它的守护进程会把 `Student.exe` 拉起来，所以看起来像"一直崩"。
+**伽卡他卡会在注入后几十秒内死一次。** 异常地址固定在 `Student.exe` 自己的 `.text`（`0x66B4A`，`0xC0000005`），指令是 `call [eax+0x18C]`，而 `eax` 是 0。崩溃现场里那条链给了解释：`DzjsTrainerHooks!hkSetWindowLongA` → `GetWindowTextW` → `SendMessageW` → `KiUserCallbackDispatcher` → 宿主的窗口过程（连着五层 `SendMessage` 嵌套）→ 空对象。它的守护进程会把 `Student.exe` 拉起来，所以看起来像"一直崩"。
 
-分不清是我们改坏了它的状态、还是它自己发现被注入后寻死，所以未处理异常过滤器现在把现场写进 DLL 旁边的 `DzjsTrainerHooks-crash.log`：寄存器、出错指令的原始字节、栈上落在可执行页里的值（等于一份粗栈）、最近 32 次钩子调用。句柄在初始化时就开着，崩溃路径上只 `WriteFile`，不碰 `CreateFile` 和日志锁。
+`GetWindowText` 对**本进程**的窗口不是"读一下"，是 `SendMessage(WM_GETTEXT)`。它原先在 `SetWindowLong` / `SetWindowPos` 钩子的最前面，用来判"是不是广播窗口"，等于在宿主给新窗口设样式的中途往那个窗口里塞一条消息 —— 窗口对象还没挂上，消息先到了。现在 `VWindowTitle` 按进程分路：别的进程照用 `GetWindowText`（那边读的是缓存文本，不投递），本进程一律走 `InternalGetWindowText`（`user32` 的导出，直接取 win32k 里那份文本，不经过窗口过程）。结果按 hwnd 缓存 3 秒，钩子里不再有系统调用。
+
+同一批还收了三处：`hkSetWindowPos` / `hkDeferWindowPos` 里补的 `WM_SIZE` 从同步 `SendMessage` 改成 `PostMessage`；五个窗口钩子加了线程级重入闸 `VWinHookGate`，里层一律透传（日志里出现 `window hook re-entry` 就是闸在起作用）；`VEduEnsureResizable` 改样式改走原始入口 `faSetWindowLongW`，不再绕回自己的钩子。
+
+`DzjsTrainerHooks-crash.log` 留着：寄存器、出错指令的原始字节、栈上落在可执行页里的值（等于一份粗栈）、最近 32 次钩子调用。句柄在初始化时就开着，崩溃路径上只 `WriteFile`，不碰 `CreateFile` 和日志锁。
 
 两个 ini 开关用来切范围，不用重编：`SkipFrameHooks=1` 让 BitBlt / GetDIBits / StretchBlt / PrintWindow 只透传，`SkipDisplayHooks=1` 连整个显示域都不装。
 

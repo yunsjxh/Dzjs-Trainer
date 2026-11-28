@@ -935,7 +935,7 @@ void VRunMain() {
 		mainIniPath, allowMonitor, whitePreviewOnly, allowAllRunOp, g_VideoProps.m_EnableModifyVideoStream);
 	// 构建标记：日志里有这一行才说明跑的是本次构建的 DLL。
 	// 排查"改了没生效"时先看它，省得在部署问题上兜圈子。
-	VDebugLog(L"hooks build=20261128-0950-crashlog");
+	VDebugLog(L"hooks build=20261128-1045-safetitle");
 	// 走 minimal 还是全量集，由上面两个标志决定；全量集会接管极域的窗口/进程/网络接口，
 	// 把它记下来，出问题时一眼能看出走的是哪条分支。
 	VDebugLog(L"hooks mode=%s", (whitePreviewOnly || g_VideoProps.m_EnableModifyVideoStream) ? L"minimal" : L"full");
@@ -1482,6 +1482,94 @@ void VOutPutStatus(const wchar_t* str, ...) {
 	if (!PostMessageW(hWndMsgCenter, WM_STATUS_APPEND, 0, reinterpret_cast<LPARAM>(status)))
 		delete[] status;
 }
+// ===== 读窗口标题：本进程的窗口一律不投递消息 =================================
+//
+// GetWindowText 对**本进程**的窗口不是「读一下」，而是 SendMessage(WM_GETTEXT)：
+// 它会同步进对方的窗口过程。我们把它放在窗口钩子里，等于在宿主 SetWindowLong /
+// SetWindowPos 的中途，往它正在搭的那个窗口里塞一条消息。伽卡他卡 Student.exe
+// 就是死在这上面 —— 崩溃现场 0x466B4A 是 `call [eax+0x18C]`，eax 还是 NULL，
+// 窗口对象没挂上，WM_GETTEXT 先到了。
+//
+// 按目标线程分三档：
+//   别的进程  —— GetWindowText 读的是窗口上存的那份文本，不投递，照用；
+//   本进程    —— 一律走 InternalGetWindowText，直接取 win32k 里那份文本。
+//                它是系统调用，不经过窗口过程，同线程/跨线程都不会重入。
+typedef int (WINAPI *fnInternalGetWindowText)(HWND, LPWSTR, int);
+
+static int VInternalGetWindowText(HWND hWnd, wchar_t* buf, int cch)
+{
+	static fnInternalGetWindowText fn = NULL;
+	static LONG probed = 0;
+	if (InterlockedCompareExchange(&probed, 1, 0) == 0) {
+		HMODULE u = GetModuleHandleW(L"user32.dll");
+		if (u) fn = (fnInternalGetWindowText)GetProcAddress(u, "InternalGetWindowText");
+	}
+	if (!fn) return 0;
+	return fn(hWnd, buf, cch);
+}
+
+struct VTitleSlot { HWND hwnd; DWORD tick; wchar_t text[64]; };
+static VTitleSlot g_titleSlots[12] = {};
+static SRWLOCK g_titleLock = SRWLOCK_INIT;
+
+static bool VTitleCacheGet(HWND hWnd, wchar_t* buf, int cch)
+{
+	const DWORD now = GetTickCount();
+	bool hit = false;
+	AcquireSRWLockShared(&g_titleLock);
+	for (int i = 0; i < _countof(g_titleSlots); ++i) {
+		if (g_titleSlots[i].hwnd != hWnd || g_titleSlots[i].tick == 0) continue;
+		if (now - g_titleSlots[i].tick > 3000) continue;   // 槽位没排序，不能 break
+		wcsncpy_s(buf, static_cast<size_t>(cch), g_titleSlots[i].text, _TRUNCATE);
+		hit = true;
+		break;
+	}
+	ReleaseSRWLockShared(&g_titleLock);
+	return hit;
+}
+
+static void VTitleCachePut(HWND hWnd, const wchar_t* text)
+{
+	if (!hWnd || !text) return;
+	const DWORD now = GetTickCount();
+	AcquireSRWLockExclusive(&g_titleLock);
+	int slot = -1, oldest = 0;
+	for (int i = 0; i < _countof(g_titleSlots); ++i) {
+		if (g_titleSlots[i].hwnd == hWnd) { slot = i; break; }
+		if (g_titleSlots[i].hwnd == NULL) { slot = i; break; }
+		if (g_titleSlots[i].tick < g_titleSlots[oldest].tick) oldest = i;
+	}
+	if (slot < 0) slot = oldest;
+	g_titleSlots[slot].hwnd = hWnd;
+	g_titleSlots[slot].tick = now;
+	wcsncpy_s(g_titleSlots[slot].text, _countof(g_titleSlots[slot].text), text, _TRUNCATE);
+	ReleaseSRWLockExclusive(&g_titleLock);
+}
+
+bool VWindowTitle(HWND hWnd, wchar_t* buf, int cch)
+{
+	if (!buf || cch <= 0) return false;
+	buf[0] = 0;
+	if (!hWnd) return false;
+
+	// 缓存优先：钩子里一秒能问上千次，没必要每次都进一次系统调用。
+	if (VTitleCacheGet(hWnd, buf, cch)) return buf[0] != 0;
+
+	DWORD pid = 0;
+	if (!GetWindowThreadProcessId(hWnd, &pid)) return false;
+
+	bool ok = false;
+	if (pid != GetCurrentProcessId()) {
+		ok = GetWindowTextW(hWnd, buf, cch) > 0;
+	} else {
+		ok = VInternalGetWindowText(hWnd, buf, cch) > 0;
+	}
+
+	if (!ok) buf[0] = 0;
+	if (ok) VTitleCachePut(hWnd, buf);
+	return ok;
+}
+
 bool VWindowTextIsGb(const wchar_t* text) {
 
 	return StringHlp::StrContainsW(text, L"广播", nullptr) || StringHlp::StrContainsW(text, L"演示", nullptr)
@@ -1493,8 +1581,8 @@ void VHookFWindow(const wchar_t* hWndStr) {
 	if (IsWindow(hWnd)) {
 		//GuangBo window fix
 		if (hWnd != jiYuGBWnd) {
-			WCHAR text[50];
-			GetWindowText(hWnd, text, 50);
+			WCHAR text[64] = {};
+			VWindowTitle(hWnd, text, _countof(text));
 			if (VWindowTextIsGb(text)) {
 				VFixGuangBoWindow(hWnd);
 				jiYuGBWnd = hWnd;
@@ -1510,8 +1598,8 @@ void VHookWindow(const wchar_t* hWndStr) {
 	if (IsWindow(hWnd)) {
 		//GuangBo window fix
 		if (hWnd != jiYuGBWnd) {
-			WCHAR text[50];
-			GetWindowText(hWnd, text, 50);
+			WCHAR text[64] = {};
+			VWindowTitle(hWnd, text, _countof(text));
 			if (VWindowTextIsGb(text)) {
 				VFixGuangBoWindow(hWnd);
 				jiYuGBWnd = hWnd;
@@ -1536,7 +1624,8 @@ void VFixGuangBoWindow(HWND hWnd)
 		jiYuWndProc = (WNDPROC)oldWndProc;
 		SetWindowLongPtr(hWnd, GWLP_WNDPROC, (LONG_PTR)JiYuWndProc);
 		VOutPutStatus(L"[J] Hooked hWnd %d (0x%08x) WNDPROC", hWnd, hWnd);
-		SendMessage(hWnd, WM_SHOWWINDOW, TRUE, FALSE);
+		// 别用同步的 SendMessage：这里可能正跑在宿主的窗口过程里，投递过去就是重入。
+		PostMessage(hWnd, WM_SHOWWINDOW, TRUE, FALSE);
 	}
 	LONG style = GetWindowLong(hWnd, GWL_STYLE);
 	if ((style & WS_OVERLAPPEDWINDOW) != WS_OVERLAPPEDWINDOW)
@@ -1808,17 +1897,18 @@ void VManualQuit()
 }
 
 bool VIsWindowGbOrHp(HWND hWnd) {
-	WCHAR text[50];
-	GetWindowText(hWnd, text, 50);
+	WCHAR text[64] = {};
+	VWindowTitle(hWnd, text, _countof(text));
 	return VWindowTextIsGb(text) || StrEqual(text, L"BlackScreen Window");
 }
 bool VIsWindowGb(HWND hWnd) {
-	WCHAR text[50]; GetWindowText(hWnd, text, 50);
+	WCHAR text[64] = {};
+	VWindowTitle(hWnd, text, _countof(text));
 	return VWindowTextIsGb(text);
 }
 bool VIsWindowHp(HWND hWnd) {
-	WCHAR text[50];
-	GetWindowText(hWnd, text, 50);
+	WCHAR text[64] = {};
+	VWindowTitle(hWnd, text, _countof(text));
 	return StrEqual(text, L"BlackScreen Window");
 }
 void VSwitchLockState(bool l) {
