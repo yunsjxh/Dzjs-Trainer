@@ -55,7 +55,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261128-2120-dragcap";
+static const wchar_t kBuildTag[] = L"20261128-2130-guard";
 
 #define DirectorySeparatorChar L'\\'
 #define AltDirectorySeparatorChar  L'/'
@@ -291,6 +291,9 @@ bool loaded = false;
 // 日志停在最后一条心跳。这个过滤器只写日志，判断权还给宿主原来的那个。
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevExceptionFilter = NULL;
 static bool g_exceptionFilterSet = false;
+// 崩溃时把「最后进过的几个钩子」也写进主日志。出事时用户手上常常只有
+// DzjsTrainerHooks-debug.log，crash.log 留在被注入的机器上没拷回来。
+static void VCrashMirrorHooks();
 
 static LONG WINAPI VTrainerUnhandledException(EXCEPTION_POINTERS* info)
 {
@@ -343,6 +346,7 @@ static LONG WINAPI VTrainerUnhandledException(EXCEPTION_POINTERS* info)
 			ctx ? (PVOID)(ULONG_PTR)ctx->Rbp : NULL);
 #endif
 	}
+	VCrashMirrorHooks();
 	if (g_prevExceptionFilter) return g_prevExceptionFilter(info);
 	return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -752,6 +756,20 @@ static void VCrashHookMarks()
 		const HookMark& m = g_hookMarks[(ULONG)i & 63];
 		if (!m.name) continue;
 		VCrashLine(L"  #%ld t=%lu tid=%lu %s", i, m.tick, m.tid, m.name);
+	}
+}
+
+// 同一份「最后几条钩子」精简后写进主日志。crash.log 写在被注入进程的 DLL
+// 旁边，用户报问题时常常只拷回来 DzjsTrainerHooks-debug.log —— 那里面现在
+// 也能看到崩溃前最后经过的是哪几个钩子、在哪个线程上。
+static void VCrashMirrorHooks()
+{
+	const LONG total = g_hookMarkSeq;
+	const LONG count = total < 8 ? total : 8;
+	for (LONG i = total - count; i < total; ++i) {
+		const HookMark& m = g_hookMarks[(ULONG)i & 63];
+		if (!m.name) continue;
+		VDebugLog(L"crash last hook #%ld tid=%lu %s", i, m.tid, m.name);
 	}
 }
 

@@ -380,7 +380,10 @@ static bool VEduKidWantRect(HWND kid, RECT& rc)
 {
 	if (!kid) return false;
 	bool found = false;
-	AcquireSRWLockShared(&g_eduWinLock);
+	// 这个函数在宿主的窗口过程里被调用（渲染层每次摆位都过一遍）。别在这儿死等：
+	// 万一某个线程在持锁期间出了事，无限等下去就是把宿主的界面整个冻住。
+	// 拿不到就返回 false，当作「这一拍没有判据」，宿主照自己的意思摆，下一拍再挡。
+	if (!TryAcquireSRWLockShared(&g_eduWinLock)) return false;
 	for (int i = 0; i < _countof(g_eduTracked) && !found; ++i) {
 		for (int k = 0; k < g_eduTracked[i].kidCount; ++k) {
 			if (g_eduTracked[i].kids[k] != kid || !g_eduTracked[i].kidWantSet[k]) continue;
@@ -399,7 +402,8 @@ static bool VEduKidPinBudgetOk(HWND kid)
 {
 	if (!kid) return false;
 	bool ok = false;
-	AcquireSRWLockExclusive(&g_eduWinLock);
+	// 同上：这是宿主线程的热路径，拿不到锁就当预算用完，别把宿主挂在这儿。
+	if (!TryAcquireSRWLockExclusive(&g_eduWinLock)) return false;
 	for (int i = 0; i < _countof(g_eduTracked) && !ok; ++i) {
 		for (int k = 0; k < g_eduTracked[i].kidCount; ++k) {
 			if (g_eduTracked[i].kids[k] != kid) continue;
@@ -1890,6 +1894,27 @@ static LRESULT CALLBACK VEduKidSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, 
 static LRESULT CALLBACK VEduKidWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 static const WCHAR kKidOldProcProp[] = L"DzjsTrainerKidOldProc";
 
+// 兜底：这段代码跑在别人的进程里，一个空指针就能让整个宿主消失 —— 日志停在
+// 半行，用户看到的是「电子教室突然没了」。我们自己写的入口（窗口过程、子类
+// 过程、巡查）接住异常，记一行带模块偏移的现场（能直接对符号），然后当作
+// 这一趟没做成。正常路径一条都不会走到这里。
+//
+// 只接我们自己的入口，不碰宿主的窗口过程：异常一旦逃到宿主那边，还是让
+// 它自己的崩溃处理接手，别把一个已经不一致的宿主硬撑下去。
+static void VEduGuardCaught(const wchar_t* where, EXCEPTION_POINTERS* info)
+{
+	static volatile LONG s_n = 0;
+	if (InterlockedIncrement(&s_n) > 80) return;
+	DWORD code = 0;
+	PVOID addr = NULL;
+	if (info && info->ExceptionRecord) {
+		code = info->ExceptionRecord->ExceptionCode;
+		addr = info->ExceptionRecord->ExceptionAddress;
+	}
+	VDebugLog(L"guard caught where=%s code=0x%08lX", where, code);
+	if (addr) VLogAddressModule(L"guard at", addr);
+}
+
 // 两条安装路都走这一份逻辑：返回 true 表示这一条已经答完，false 表示照旧传下去。
 static bool VEduKidHandle(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, LRESULT& out)
 {
@@ -1961,7 +1986,13 @@ static LRESULT CALLBACK VEduKidSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, 
 {
 	UNREFERENCED_PARAMETER(ref);
 	LRESULT out = 0;
-	if (VEduKidHandle(hWnd, msg, wParam, lParam, out)) return out;
+	__try {
+		if (VEduKidHandle(hWnd, msg, wParam, lParam, out)) return out;
+	}
+	__except (VEduGuardCaught(L"kid-subclass", GetExceptionInformation()),
+		EXCEPTION_EXECUTE_HANDLER) {
+		out = 0;
+	}
 	if (msg == WM_NCDESTROY && pRemoveWindowSubclass)
 		pRemoveWindowSubclass(hWnd, VEduKidSubclassProc, id);
 	return pDefSubclassProc ? pDefSubclassProc(hWnd, msg, wParam, lParam)
@@ -1973,7 +2004,13 @@ static LRESULT CALLBACK VEduKidSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, 
 static LRESULT CALLBACK VEduKidWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	LRESULT out = 0;
-	if (VEduKidHandle(hWnd, msg, wParam, lParam, out)) return out;
+	__try {
+		if (VEduKidHandle(hWnd, msg, wParam, lParam, out)) return out;
+	}
+	__except (VEduGuardCaught(L"kid-wndproc", GetExceptionInformation()),
+		EXCEPTION_EXECUTE_HANDLER) {
+		out = 0;
+	}
 	WNDPROC old = reinterpret_cast<WNDPROC>(GetPropW(hWnd, kKidOldProcProp));
 	if (old) return CallWindowProcW(old, hWnd, msg, wParam, lParam);
 	return DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -3464,21 +3501,28 @@ struct VEduSweepCtx {
 
 static BOOL CALLBACK VEduSweepProc(HWND hWnd, LPARAM lp)
 {
-	VEduSweepCtx* ctx = reinterpret_cast<VEduSweepCtx*>(lp);
-	DWORD pid = 0;
-	GetWindowThreadProcessId(hWnd, &pid);
-	if (pid != GetCurrentProcessId()) return TRUE;
-	if (hWnd == hWndMsgCenter || hWnd == fakeDesktopWindow || hWnd == g_eduBackdrop) return TRUE;
-	// 训练器自己建的窗口一律不碰：壁纸垫片本来就是铺满整屏的。
-	if (VEduIsTrainerWindow(hWnd)) return TRUE;
-	if (GetAncestor(hWnd, GA_ROOT) != hWnd) return TRUE;
-	const LONG style = GetWindowLongW(hWnd, GWL_STYLE);
-	if (style & WS_CHILD) return TRUE;
-	if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return TRUE;
-	// 用户刚刚在框里答应了「照它说的全屏」：巡查别马上又给改回去。
-	if (VEduFullScreenAllowed(hWnd)) return TRUE;
+	// 一趟里单个窗口出事，不能让 EnumWindows 连带把整个宿主带走：接住，
+	// 记下来，继续看下一个。枚举回调里抛异常 = 进程直接结束。
+	__try {
+		VEduSweepCtx* ctx = reinterpret_cast<VEduSweepCtx*>(lp);
+		DWORD pid = 0;
+		GetWindowThreadProcessId(hWnd, &pid);
+		if (pid != GetCurrentProcessId()) return TRUE;
+		if (hWnd == hWndMsgCenter || hWnd == fakeDesktopWindow || hWnd == g_eduBackdrop) return TRUE;
+		// 训练器自己建的窗口一律不碰：壁纸垫片本来就是铺满整屏的。
+		if (VEduIsTrainerWindow(hWnd)) return TRUE;
+		if (GetAncestor(hWnd, GA_ROOT) != hWnd) return TRUE;
+		const LONG style = GetWindowLongW(hWnd, GWL_STYLE);
+		if (style & WS_CHILD) return TRUE;
+		if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return TRUE;
+		// 用户刚刚在框里答应了「照它说的全屏」：巡查别马上又给改回去。
+		if (VEduFullScreenAllowed(hWnd)) return TRUE;
 
-	if (VEduShrinkFullScreenWindow(hWnd, false)) ++ctx->fixedCount;
+		if (VEduShrinkFullScreenWindow(hWnd, false)) ++ctx->fixedCount;
+	}
+	__except (VEduGuardCaught(L"sweep", GetExceptionInformation()),
+		EXCEPTION_EXECUTE_HANDLER) {
+	}
 	return TRUE;
 }
 
@@ -3518,6 +3562,8 @@ void VEduSampleTrackedWindows()
 	}
 
 	for (int i = 0; i < count; ++i) {
+		// 单个窗口出事不该中断整趟巡查，更不能把宿主带走：每个窗口单独兜一次。
+		__try {
 		HWND hWnd = snaps[i].hwnd;
 		// 窗口没了才清槽。最小化不能清：广播窗口被最小化一次，跟踪表里就没它了，
 		// 还原之后几何锁定、样式补位、标题条全停摆；更糟的是下一趟巡查查不到
@@ -3628,6 +3674,10 @@ void VEduSampleTrackedWindows()
 		ReleaseSRWLockExclusive(&g_eduWinLock);
 		VDebugLog(L"windowed size remembered class=%s %dx%d pct=%d (work=%dx%d)",
 			snaps[i].cls[0] ? snaps[i].cls : L"-", w, h, pct, ww, wh);
+		}
+		__except (VEduGuardCaught(L"tracked", GetExceptionInformation()),
+			EXCEPTION_EXECUTE_HANDLER) {
+		}
 	}
 }
 
