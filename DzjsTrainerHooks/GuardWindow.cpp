@@ -1347,6 +1347,62 @@ static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH,
 		rcWin.left, rcWin.top, w, h, flags);
 }
 
+// 标题条探针：只写日志，不改任何状态。
+//
+// 上一版（20261128-2035）直接上了「看不见就 ShowWindow、被压住就重提 z 序」的
+// 自愈逻辑，结果整层交互都断了：没有标题条、拖不动、也拉不了边框。那个机制从来没
+// 被日志证实过，一次改了四处，坏了连从哪查都不知道。
+//
+// 这一版只回答四个问题，每个都是能直接读出来的事实：
+//   1. 条到底建出来没有 —— bar=0 就是压根没建
+//   2. 建出来了，WS_VISIBLE 位在不在 —— style 的 0x10000000
+//   3. 位在，但窗口链上不可见 —— owner 隐藏会把 owned 窗口一起藏掉
+//   4. 可见，可那个位置命中的是别人 —— 位置错、或者被压在画面下面
+// hit 打在窗口顶边往里 6px，正是用户按下去想拖窗口的地方；它返回的不是条自己，
+// 「拖不动」和「拉不了上边框」就是同一个原因。
+static void VEduProbeCaption(HWND parent, HWND bar, const RECT& rcWin)
+{
+	if (!parent) return;
+	// 全局节流：一次会话最多 60 条、两条间隔至少 700ms。窗口化那几拍足够看清，
+	// 又不会把 debug.log 刷成没人能读的样子。
+	static volatile LONG s_count = 0;
+	static volatile LONG s_last = 0;
+	const DWORD now = GetTickCount();
+	const DWORD last = static_cast<DWORD>(InterlockedCompareExchange(&s_last, 0, 0));
+	if (last && now - last < 700) return;
+	if (static_cast<DWORD>(InterlockedCompareExchange(&s_last, static_cast<LONG>(now),
+		static_cast<LONG>(last))) != last) return;
+	if (InterlockedIncrement(&s_count) > 60) return;
+
+	RECT rb = {};
+	if (bar) GetWindowRect(bar, &rb);
+	WCHAR pcls[48] = {}, bcls[48] = {}, hcls[48] = {}, zcls[48] = {};
+	VEduClassNameOf(parent, pcls, _countof(pcls));
+	const LONG parEx = GetWindowLongW(parent, GWL_EXSTYLE);
+	const LONG barStyle = bar ? GetWindowLongW(bar, GWL_STYLE) : 0;
+	const LONG barEx = bar ? GetWindowLongW(bar, GWL_EXSTYLE) : 0;
+	if (bar) VEduClassNameOf(bar, bcls, _countof(bcls));
+
+	POINT pt = { rcWin.left + (rcWin.right - rcWin.left) / 2, rcWin.top + 6 };
+	HWND hit = WindowFromPoint(pt);
+	if (hit) VEduClassNameOf(hit, hcls, _countof(hcls));
+	HWND zPrev = bar ? GetWindow(bar, GW_HWNDPREV) : NULL;
+	if (zPrev) VEduClassNameOf(zPrev, zcls, _countof(zcls));
+
+	VDebugLog(L"caption probe p=%p/%s pvis=%d covers=%d bar=%p/%s bvis=%d style=%08X wsvis=%d "
+		L"brect=%d,%d,%d,%d wrect=%d,%d,%d,%d top=%d/%d hit=%p/%s zprev=%p/%s",
+		parent, pcls[0] ? pcls : L"-", IsWindowVisible(parent) ? 1 : 0,
+		VEduCoversMonitor(parent, rcWin.right - rcWin.left, rcWin.bottom - rcWin.top) ? 1 : 0,
+		bar, bcls[0] ? bcls : L"-", bar ? (IsWindowVisible(bar) ? 1 : 0) : -1,
+		static_cast<unsigned>(barStyle), (barStyle & WS_VISIBLE) ? 1 : 0,
+		static_cast<int>(rb.left), static_cast<int>(rb.top),
+		static_cast<int>(rb.right), static_cast<int>(rb.bottom),
+		static_cast<int>(rcWin.left), static_cast<int>(rcWin.top),
+		static_cast<int>(rcWin.right), static_cast<int>(rcWin.bottom),
+		(parEx & WS_EX_TOPMOST) ? 1 : 0, (barEx & WS_EX_TOPMOST) ? 1 : 0,
+		hit, hcls[0] ? hcls : L"-", zPrev, zcls[0] ? zcls : L"-");
+}
+
 // 按当前状态摆标题条，返回它的高度（0 = 全屏，收起来了）。
 static int VEduLayoutCaption(HWND parent)
 {
@@ -1366,7 +1422,12 @@ static int VEduLayoutCaption(HWND parent)
 	if (!GetWindowRect(parent, &rcWin)) return 0;
 	const int ww = static_cast<int>(rcWin.right - rcWin.left);
 	const int wh = static_cast<int>(rcWin.bottom - rcWin.top);
-	if (ww < 64 || wh < 64) return 0;
+	if (ww < 64 || wh < 64) {
+		// 尺寸异常时整条路径都提前返回，条永远不会被建 —— 探一下，看它是不是
+		// 卡在这个门槛上（宿主先摆 0×0 再摆真实尺寸的话就会）。
+		VEduProbeCaption(parent, VEduCaptionOf(parent), rcWin);
+		return 0;
+	}
 
 	HWND bar = VEduCaptionOf(parent);
 	// 用户正在拖边框的这段时间不判「全屏」：窗口尺寸是中间态，拉到接近整屏是过程
@@ -1377,6 +1438,7 @@ static int VEduLayoutCaption(HWND parent)
 	const bool covers = !sizing && VEduCoversMonitor(parent, ww, wh);
 	if (!sizing && (covers || !IsWindowVisible(parent))) {
 		if (bar) {
+			VEduProbeCaption(parent, bar, rcWin);
 			// 只收起来，不销毁 —— 销毁之后重建要等下一趟巡查，中间那段时间标题条
 			// 是真的没了。收起来的东西下一拍摆回去就显示。
 			VEduPlaceCaption(parent, bar, rcWin, 0, false);
@@ -1432,6 +1494,7 @@ static int VEduLayoutCaption(HWND parent)
 				static_cast<int>(rcWin.left), static_cast<int>(rcWin.top));
 	}
 	VEduPlaceCaption(parent, bar, rcWin, barH, true);
+	VEduProbeCaption(parent, bar, rcWin);
 	return barH;
 }
 
@@ -3369,7 +3432,15 @@ void VEduSampleTrackedWindows()
 		}
 		// 最小化期间什么都不做：窗口矩形还是还原前那个，摆标题条、摆渲染层都没意义。
 		if (IsIconic(hWnd)) continue;
-		if (!IsWindowVisible(hWnd)) continue;
+		if (!IsWindowVisible(hWnd)) {
+			// 窗口露脸之前巡查整条跳过 —— 标题条也就一直没人建。这条日志用来证实
+			// 「窗口化瞬间 cap 是不是 0」，别再靠猜（上一版就是猜的）。
+			static volatile LONG s_skip = 0;
+			if (InterlockedIncrement(&s_skip) <= 24)
+				VDebugLog(L"sweep hidden hwnd=%p class=%s cap=%p",
+					hWnd, snaps[i].cls[0] ? snaps[i].cls : L"-", VEduCaptionOf(hWnd));
+			continue;
+		}
 		// 宿主在新一帧到来时可能把渲染子窗口又摆回整屏尺寸，每秒校一次。渲染窗口
 		// 如果是窗口化之后才建出来的，这里也顺手认一下。
 		VEduNoteRenderChildren(hWnd);
