@@ -753,6 +753,78 @@ static bool VEduConstrainAspect(HWND hWnd, UINT edge, RECT* r)
 	return true;
 }
 
+// ===== 边框：让子窗口把边上那一圈交回来 ======================================
+// 窗口化之后没有非客户区（WM_NCCALCSIZE 返回 0），可拖的边框全靠父窗口的
+// WM_NCHITTEST 现算。问题是客户区已经被两个子窗口占满：标题条 0..barH 铺满整宽，
+// 渲染层从 barH 一直铺到右下角。鼠标落在这些地方，消息进的是子窗口，父窗口的
+// 命中测试**一次都跑不到** —— 边框看得见，摸不着。
+//
+// 所以两个子窗口各让出一圈：命中点落在父窗口边上时返回 HTTRANSPARENT，让系统
+// 回头去问父窗口；按下那一下再直接转成父窗口的非客户区按键，两条路哪条通都能拖。
+
+// 系统给的 4px 在还在动的画面上点不准，最小 8px。
+static int VEduResizeMargin()
+{
+	int m = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+	return m < 8 ? 8 : m;
+}
+
+// 屏幕坐标落在窗口的哪条边上；不在边上返回 0。
+static int VEduEdgeHitTest(HWND parent, LPARAM screenPt)
+{
+	if (!parent) return 0;
+	RECT rc = {};
+	if (!GetWindowRect(parent, &rc)) return 0;
+	const int m = VEduResizeMargin();
+	const int px = static_cast<short>(LOWORD(screenPt));
+	const int py = static_cast<short>(HIWORD(screenPt));
+	const bool left = px < rc.left + m;
+	const bool right = px >= rc.right - m;
+	const bool top = py < rc.top + m;
+	const bool bottom = py >= rc.bottom - m;
+	if (top && left) return HTTOPLEFT;
+	if (top && right) return HTTOPRIGHT;
+	if (bottom && left) return HTBOTTOMLEFT;
+	if (bottom && right) return HTBOTTOMRIGHT;
+	if (left) return HTLEFT;
+	if (right) return HTRIGHT;
+	if (top) return HTTOP;
+	if (bottom) return HTBOTTOM;
+	return 0;
+}
+
+// 这一点是不是该归父窗口管。lParam 按 WM_NCHITTEST 的约定给屏幕坐标。
+static bool VEduEdgeBelongsToParent(HWND child, LPARAM screenPt)
+{
+	if (!forceWindowed || !child) return false;
+	HWND parent = GetParent(child);
+	if (!parent || !VEduIsTracked(parent)) return false;
+	if (!VEduEdgeHitTest(parent, screenPt)) return false;
+	static volatile LONG s_log = 0;
+	if (InterlockedIncrement(&s_log) <= 12) {
+		WCHAR cls[48] = {};
+		GetClassNameW(child, cls, _countof(cls));
+		VDebugLog(L"edge to parent child=%p class=%s parent=%p", child, cls[0] ? cls : L"-", parent);
+	}
+	return true;
+}
+
+// 把子窗口上的一次左键按下转成父窗口的非客户区按键（客户区坐标入参）。
+// 返回 true 表示已经转走，调用方直接返回 0。
+static bool VEduForwardNcButton(HWND child, LPARAM clientPt)
+{
+	if (!forceWindowed || !child) return false;
+	HWND parent = GetParent(child);
+	if (!parent || !VEduIsTracked(parent)) return false;
+	POINT pt = { static_cast<short>(LOWORD(clientPt)), static_cast<short>(HIWORD(clientPt)) };
+	ClientToScreen(child, &pt);
+	const LPARAM sp = MAKELPARAM(pt.x, pt.y);
+	const int code = VEduEdgeHitTest(parent, sp);
+	if (!code) return false;
+	SendMessageW(parent, WM_NCLBUTTONDOWN, code, sp);
+	return true;
+}
+
 static int VEduDragBandHeight(HWND hWnd)
 {
 	int h = GetSystemMetrics(SM_CYCAPTION) + GetSystemMetrics(SM_CYSIZEFRAME) * 2;
@@ -977,6 +1049,11 @@ static LRESULT CALLBACK VEduCaptionProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
 		EndPaint(hWnd, &ps);
 		return 0;
 	}
+	// 标题条下面就是窗口的顶边：命中在那里不能算「自己的客户区」，否则按下去
+	// 只会开始拖窗口，顶边永远调不了高度。交回父窗口。
+	case WM_NCHITTEST:
+		if (VEduEdgeBelongsToParent(hWnd, lParam)) return HTTRANSPARENT;
+		break;
 	case WM_MOUSELEAVE:
 		if (g_eduCap.hot == hWnd) {
 			g_eduCap.hot = NULL;
@@ -1019,6 +1096,8 @@ static LRESULT CALLBACK VEduCaptionProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
 		break;
 	}
 	case WM_LBUTTONDOWN: {
+		// 先看是不是落在窗口边上：那一下归父窗口，交给它去起缩放循环。
+		if (VEduForwardNcButton(hWnd, lParam)) return 0;
 		POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
 		const int hit = VEduCaptionHit(hWnd, pt);
 		if (hit >= 0) {
@@ -1304,25 +1383,10 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		// 真最大化的窗口交给系统（拖边框会先还原），只是「样式位还挂着」的
 		// 不算 —— 那种窗口尺寸早就不是整屏了，IsZoomed 却仍然为真。
 		if (IsZoomed(hWnd) && VEduCoversMonitor(hWnd, w, h)) break;
-		int fx = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-		int fy = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
-		// 4px 的边太难点，尤其画面还在动。给到 8px。
-		if (fx < 8) fx = 8;
-		if (fy < 8) fy = 8;
-		const int px = static_cast<short>(LOWORD(lParam));
-		const int py = static_cast<short>(HIWORD(lParam));
-		const bool left = px < rc.left + fx;
-		const bool right = px >= rc.right - fx;
-		const bool top = py < rc.top + fy;
-		const bool bottom = py >= rc.bottom - fy;
-		if (top && left) return HTTOPLEFT;
-		if (top && right) return HTTOPRIGHT;
-		if (bottom && left) return HTBOTTOMLEFT;
-		if (bottom && right) return HTBOTTOMRIGHT;
-		if (left) return HTLEFT;
-		if (right) return HTRIGHT;
-		if (top) return HTTOP;
-		if (bottom) return HTBOTTOM;
+		// 判据和子窗口那边共用一份（VEduEdgeHitTest），免得两边宽度不一致：
+		// 子窗口让出的圈和这里认的圈差一像素，就会出现「有的地方能拖、有的不能」。
+		const int edge = VEduEdgeHitTest(hWnd, lParam);
+		if (edge) return edge;
 		return DefWindowProcW(hWnd, msg, wParam, lParam);
 	}
 	// 拖边框的整段：从这里到 WM_EXITSIZEMOVE 之间谁都不许钉尺寸。
@@ -1522,6 +1586,15 @@ static LRESULT CALLBACK VEduKidSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, 
 		wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
 		break;
 	}
+	// 渲染层铺满整个客户区，边框那 8px 也被它盖着。不让开的话父窗口的命中测试
+	// 永远跑不到，边框就成了「看得见、拖不动」。
+	case WM_NCHITTEST:
+		if (VEduEdgeBelongsToParent(hWnd, lParam)) return HTTRANSPARENT;
+		break;
+	// 有的窗口过程在按下时并不重新问命中码，直接吃掉了 —— 这一条兜底。
+	case WM_LBUTTONDOWN:
+		if (VEduForwardNcButton(hWnd, lParam)) return 0;
+		break;
 	case WM_RBUTTONUP: {
 		POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
 		ClientToScreen(hWnd, &pt);
@@ -1550,9 +1623,17 @@ static void VEduInstallKidProxy(HWND kid)
 	if (!kid) return;
 	VEduLoadDragProxy();
 	if (!g_dragProxyReady) return;
-	if (!pSetWindowSubclass(kid, VEduKidSubclassProc, kEduKidSubclassId, 0)) {
+	BOOL ok = pSetWindowSubclass(kid, VEduKidSubclassProc, kEduKidSubclassId, 0);
+	if (!ok) {
+		// 同一个 id 已经装过：摘掉重装，保证过程是最新的。
 		pRemoveWindowSubclass(kid, VEduKidSubclassProc, kEduKidSubclassId);
-		pSetWindowSubclass(kid, VEduKidSubclassProc, kEduKidSubclassId, 0);
+		ok = pSetWindowSubclass(kid, VEduKidSubclassProc, kEduKidSubclassId, 0);
+	}
+	// 边框能不能拖全看这一层壳在不在，两种结果都记一笔，不然又得靠猜。
+	static volatile LONG s_log = 0;
+	if (InterlockedIncrement(&s_log) <= 4) {
+		VDebugLog(L"kid proxy %s hwnd=%p owner=%lu err=%lu",
+			ok ? L"ok" : L"failed", kid, GetWindowThreadProcessId(kid, NULL), GetLastError());
 	}
 }
 
@@ -1802,8 +1883,9 @@ static void VEduNoteRenderChildren(HWND hWnd)
 static void VEduFitRenderChildren(HWND hWnd)
 {
 	if (!forceWindowed || !hWnd) return;
-	// 用户正在拖边框：这期间窗口尺寸一直在变，跟着摆只会让画面抖。松手后会补一次。
-	if (g_eduUserSizing) return;
+	// 用户拖边框的这段时间也照摆：窗口一变，画面就得跟着变，否则拖的过程中
+	// 看到的是旧尺寸的画面被裁一角，松手才跳一下。摆的是子窗口，不动父窗口，
+	// 不会和缩放循环抢同一个矩形。
 	// 以前这里要求「必须在窗口自己的线程上」，结果巡查线程一个子窗口都摆不了：
 	// 标题条建不出来（barH 恒 0）、渲染层也不跟着改，窗口化之后就是「没边框、
 	// 画面还是原大」。现在标题条由巡查线程建（见 VEduLayoutCaption），摆尺寸
