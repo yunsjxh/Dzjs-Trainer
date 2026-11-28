@@ -94,14 +94,11 @@ static void VEduEnsureResizable(HWND hWnd);
 static void VEduDestroyCaption(HWND parent);
 static void VEduBindCaption(HWND parent, HWND bar);
 static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH, bool show);
-static void VEduEnsureCaptionOnTop(HWND parent, HWND bar, const RECT& rcWin, int barH);
 static void VEduResetCaptionState();
 static void VEduResetBackdrop();
 static void VEduToggleFullScreen(HWND hWnd);
 static HWND VEduCaptionOf(HWND parent);
-static void VEduUnbindCaption(HWND bar);
 static int  VEduCaptionHeight(HWND hWnd);
-static int  VEduCaptionInset(HWND parent);
 
 // 「宿主自己的 WM_SIZE 已经跑完了，现在可以摆渲染子窗口」。子类过程在宿主窗口
 // 过程**之前**跑，所以收到 WM_SIZE 时宿主还没把画面铺回去，当场摆会被它覆盖；
@@ -240,11 +237,6 @@ static void VEduTrackWindow(HWND hWnd, int cx, int cy, int srcW = 0, int srcH = 
 		g_eduTracked[slot].pinW = 0;
 		g_eduTracked[slot].pinH = 0;
 		g_eduTracked[slot].pinHits = 0;
-		// 源比例也得清：这一槽换人了，新窗口的源分辨率跟上一个没关系。留着
-		// 旧值，下一句 `if (srcW <= 0)` 就不会用新窗口报上来的尺寸，画面按
-		// 上一个广播源的比例缩放 —— 两台机器分辨率不同时直接变形。
-		g_eduTracked[slot].srcW = 0;
-		g_eduTracked[slot].srcH = 0;
 		// 新窗口，缩放从正常档开始：上一个窗口留下的降档不该算到它头上。
 		InterlockedExchange(&g_eduScaleOff, 0);
 		orphanBar = g_eduTracked[slot].capBar;
@@ -806,8 +798,7 @@ static bool VEduConstrainAspect(HWND hWnd, UINT edge, RECT* r)
 	int sw = 0, sh = 0;
 	if (!r || !VEduSourceAspect(hWnd, sw, sh)) return false;
 	// 标题条占掉的那一截不算进画面：锁的是客户区的比例，不是窗口外框的比例。
-	// 全屏时条是收起来的，这一截必须是 0，否则每拖一次窗口都少算一条。
-	const int barH = VEduCaptionInset(hWnd);
+	const int barH = VEduCaptionOf(hWnd) ? VEduCaptionHeight(hWnd) : 0;
 	const int w = r->right - r->left;
 	const int h = r->bottom - r->top;
 	if (w <= 0 || h <= barH + 32) return false;
@@ -981,18 +972,6 @@ static int VEduCaptionHeight(HWND hWnd)
 	if (h < 24) h = 24;
 	if (h > 64) h = 64;
 	return h;
-}
-
-// 标题条此刻真正占掉的高度：没有条、条收起来了（全屏）都是 0。
-// 「要不要给标题条让位置」只走这一个入口。之前是两套口径 —— 比例约束那边
-// 「句柄非空就减 30」，缩放和摆渲染层那边「可见才减」；全屏时条收起来了，
-// 比例约束却还在多减一条，拉边框出来的窗口上下比例不对。
-static int VEduCaptionInset(HWND parent)
-{
-	if (!parent) return 0;
-	HWND bar = VEduCaptionOf(parent);
-	if (!bar || !IsWindowVisible(bar)) return 0;
-	return VEduCaptionHeight(parent);
 }
 
 static HFONT VEduCaptionFont(HWND hWnd, int dpi)
@@ -1311,7 +1290,6 @@ static LRESULT CALLBACK VEduCaptionProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
 			g_eduCap.dragging = false;
 			g_eduCap.dragParent = NULL;
 		}
-		VEduUnbindCaption(hWnd);
 		break;
 	}
 	return DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -1328,13 +1306,7 @@ static HWND VEduCaptionOf(HWND parent)
 		break;
 	}
 	ReleaseSRWLockShared(&g_eduWinLock);
-	if (!bar || !IsWindow(bar)) return NULL;
-	// 句柄还活着不等于还是那条标题条：销毁之后系统可能把同一个数值复用给
-	// 别的窗口，照着它摆位置就是在动别人家的窗口。类名对不上就当没有。
-	WCHAR cls[48] = {};
-	if (GetClassNameW(bar, cls, _countof(cls)) == 0 || wcscmp(cls, kEduCaptionClass) != 0)
-		return NULL;
-	return bar;
+	return (bar && IsWindow(bar)) ? bar : NULL;
 }
 
 // 绑定/解绑标题条。用原子交换而不是拿 g_eduWinLock：卸载路径是**持着共享锁**
@@ -1345,20 +1317,6 @@ static void VEduBindCaption(HWND parent, HWND bar)
 		if (g_eduTracked[i].hwnd != parent) continue;
 		InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_eduTracked[i].capBar), bar);
 		break;
-	}
-}
-
-// 标题条自己关掉了（用户点了关闭、宿主把它收了）：把跟踪槽里的句柄清掉。
-// 留着它，VEduCaptionOf 还有 IsWindow 兜底，但句柄一旦被系统复用 —— 同一个
-// 数值分给了别人的窗口 —— 兜底就兜不住，我们会拿一个不相干的窗口当标题条摆。
-// 和 VEduBindCaption 一样走原子交换：卸载路径是持共享锁遍历的，这里再要独占
-// 锁会自己把自己锁死。
-static void VEduUnbindCaption(HWND bar)
-{
-	if (!bar) return;
-	for (int i = 0; i < _countof(g_eduTracked); ++i) {
-		if (g_eduTracked[i].capBar != bar) continue;
-		InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_eduTracked[i].capBar), NULL);
 	}
 }
 
@@ -1383,41 +1341,10 @@ static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH,
 		&& now.right - now.left == w && now.bottom - now.top == h)
 		return;
 	const bool sameThread = GetWindowThreadProcessId(bar, NULL) == GetCurrentThreadId();
-	UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+	UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
 	if (!sameThread) flags |= SWP_ASYNCWINDOWPOS;
 	SetWindowPos(bar, ownerTop ? HWND_TOPMOST : HWND_NOTOPMOST,
 		rcWin.left, rcWin.top, w, h, flags);
-}
-
-// 标题条是 owner 的 owned 窗口，宿主又把这个 owner 标成 WS_EX_TOPMOST —— topmost
-// 那一段里谁最后 SetWindowPos 谁在上面。宿主每把广播窗口提到最前一次，标题条就
-// 被压到它后头：条还在、IsWindowVisible 也为真，只是屏幕上那一条露出的是别的
-// 窗口。几何没变的时候 VEduPlaceCaption 会直接返回，于是它再也回不来 —— 拉一下
-// 边框之所以「标题栏又有了」，就是因为几何变了、重新摆了一次。
-// 每趟巡查顺手确认一次：真被压住就重新提上来（3 秒节流，免得和宿主来回抢）。
-static void VEduEnsureCaptionOnTop(HWND parent, HWND bar, const RECT& rcWin, int barH)
-{
-	if (!bar || !IsWindow(bar)) return;
-	// WS_VISIBLE 设了也可能被系统收着（建的时候 owner 还隐藏）：补一次真正的
-	// ShowWindow。可见时一句话都不发。
-	if (!IsWindowVisible(bar)) ShowWindow(bar, SW_SHOWNOACTIVATE);
-	if (barH <= 0) return;
-	const POINT pt = { (rcWin.left + rcWin.right) / 2, rcWin.top + barH / 2 };
-	HWND hit = WindowFromPoint(pt);
-	if (!hit) return;
-	HWND root = GetAncestor(hit, GA_ROOT);
-	if (root == bar) return;
-	static volatile LONG s_lastRaise = 0;
-	const DWORD now = GetTickCount();
-	const DWORD last = static_cast<DWORD>(s_lastRaise);
-	if (last != 0 && now - last < 3000) return;
-	InterlockedExchange(&s_lastRaise, static_cast<LONG>(now));
-	WCHAR cls[48] = {};
-	VEduClassNameOf(root, cls, _countof(cls));
-	VDebugLog(L"caption covered parent=%p bar=%p by=%p class=%s -> raise",
-		parent, bar, root, cls[0] ? cls : L"-");
-	SetWindowPos(bar, HWND_TOPMOST, 0, 0, 0, 0,
-		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 }
 
 // 按当前状态摆标题条，返回它的高度（0 = 全屏，收起来了）。
@@ -1442,7 +1369,24 @@ static int VEduLayoutCaption(HWND parent)
 	if (ww < 64 || wh < 64) return 0;
 
 	HWND bar = VEduCaptionOf(parent);
-	const int barH = VEduCaptionHeight(parent);
+	// 用户正在拖边框的这段时间不判「全屏」：窗口尺寸是中间态，拉到接近整屏是过程
+	// 而不是结果。上一次按它判，拖到临界尺寸就把标题条销毁了；窗口缩回来时
+	// WM_WINDOWPOSCHANGED 跑在宿主线程，建窗口又只许在巡查线程，于是它再也不回来。
+	const bool sizing = g_eduUserSizing;
+	// 窗口这会儿被藏起来了（最小化、或无广播）：标题条不该留在屏幕上。
+	const bool covers = !sizing && VEduCoversMonitor(parent, ww, wh);
+	if (!sizing && (covers || !IsWindowVisible(parent))) {
+		if (bar) {
+			// 只收起来，不销毁 —— 销毁之后重建要等下一趟巡查，中间那段时间标题条
+			// 是真的没了。收起来的东西下一拍摆回去就显示。
+			VEduPlaceCaption(parent, bar, rcWin, 0, false);
+			static volatile LONG s_hideLog = 0;
+			if (InterlockedIncrement(&s_hideLog) <= 8)
+				VDebugLog(L"caption hidden parent=%p bar=%p reason=%s",
+					parent, bar, covers ? L"covers" : L"parent-hidden");
+		}
+		return 0;
+	}
 
 	// nativeFrame：标题栏由系统画，自绘的那条不要（有就销毁）。
 	if (nativeFrame) {
@@ -1450,15 +1394,11 @@ static int VEduLayoutCaption(HWND parent)
 		return 0;
 	}
 
-	// 先把条建出来，再决定藏还是显。反过来的顺序漏掉了一段：宿主广播的固定
-	// 流程是「先把窗口藏起来 → 按整屏摆尺寸 → 最后 show」，中间那几拍窗口矩形
-	// 还是整屏、窗口也还不可见，covers 成立 —— 于是这一趟什么都不做，要等窗口
-	// 缩回来、露脸之后才轮到下一趟巡查。用户看到的就是「一开始没有标题栏，
-	// 拉一下边框（几何变了，重新摆一次）才出来」。
+	const int barH = VEduCaptionHeight(parent);
 	if (!bar) {
-		// 只能在我们自己的线程上建：创建窗口会把消息同步拉回来，宿主线程的钩子
-		// 栈上建窗口曾经把它的栈搅乱过（整个进程崩在第一条写内存指令上）。
-		// 别的入口走到这里只摆不建，等巡查那一秒内补上。
+		// 只能在我们自己的线程上建：创建窗口会把消息同步拉回来，宿主线程的钩子栈上
+		// 建窗口曾经把它的栈搅乱过（整个进程崩在第一条写内存指令上）。别的入口走到
+		// 这里只摆不建，等巡查那一秒内补上。
 		if (g_eduUiThread == 0 || GetCurrentThreadId() != g_eduUiThread) return 0;
 		static bool clsReady = false;
 		if (!clsReady) {
@@ -1481,28 +1421,9 @@ static int VEduLayoutCaption(HWND parent)
 			return 0;
 		}
 		VEduBindCaption(parent, bar);
-		VDebugLog(L"caption bar created parent=%p bar=%p %dx%d at %d,%d ownerVis=%d",
-			parent, bar, ww, barH, static_cast<int>(rcWin.left), static_cast<int>(rcWin.top),
-			IsWindowVisible(parent) ? 1 : 0);
+		VDebugLog(L"caption bar created parent=%p bar=%p %dx%d at %d,%d",
+			parent, bar, ww, barH, static_cast<int>(rcWin.left), static_cast<int>(rcWin.top));
 	}
-
-	// 用户正在拖边框的这段时间不判「全屏」：窗口尺寸是中间态，拉到接近整屏是过程
-	// 而不是结果。上一次按它判，拖到临界尺寸就把标题条收起来了。
-	const bool sizing = g_eduUserSizing;
-	const bool covers = !sizing && VEduCoversMonitor(parent, ww, wh);
-	// 窗口这会儿被藏起来了（最小化、或无广播）：标题条不该留在屏幕上。
-	const bool ownerHidden = !IsWindowVisible(parent);
-	if (!sizing && (covers || ownerHidden)) {
-		// 只收起来，不销毁 —— 销毁之后重建要等下一趟巡查，中间那段时间标题条
-		// 是真的没了。收起来的东西下一拍摆回去就显示。
-		VEduPlaceCaption(parent, bar, rcWin, 0, false);
-		static volatile LONG s_hideLog = 0;
-		if (InterlockedIncrement(&s_hideLog) <= 8)
-			VDebugLog(L"caption hidden parent=%p bar=%p reason=%s",
-				parent, bar, covers ? L"covers" : L"parent-hidden");
-		return 0;
-	}
-
 	if (!IsWindowVisible(bar)) {
 		static volatile LONG s_showLog = 0;
 		if (InterlockedIncrement(&s_showLog) <= 8)
@@ -1511,7 +1432,6 @@ static int VEduLayoutCaption(HWND parent)
 				static_cast<int>(rcWin.left), static_cast<int>(rcWin.top));
 	}
 	VEduPlaceCaption(parent, bar, rcWin, barH, true);
-	VEduEnsureCaptionOnTop(parent, bar, rcWin, barH);
 	return barH;
 }
 
@@ -2210,9 +2130,10 @@ static void VEduFitRenderChildren(HWND hWnd)
 	// 布局有重入闸，被挡回来的那一次返回 0 —— 这时按「标题条还在」的高度算，
 	// 否则渲染层会往上一跳、把标题条盖住一瞬间，看起来就是闪一下。
 	int barH = VEduLayoutCaption(hWnd);
+	HWND capBar = VEduCaptionOf(hWnd);
 	// 重入被挡回来的那一次返回 0，但标题条还在 —— 按它的高度算，否则渲染层
 	// 这一拍会往上跳。真收起来的时候（全屏）不能补，补了会以为顶上还有一条。
-	if (barH <= 0) barH = VEduCaptionInset(hWnd);
+	if (barH <= 0 && capBar && IsWindowVisible(capBar)) barH = VEduCaptionHeight(hWnd);
 	HWND kids[4] = {};
 	int insetW[4] = {};
 	int insetH[4] = {};
@@ -2507,15 +2428,14 @@ bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, i
 	// 正好藏在标题条后面，看起来像少了一截。
 	int top = 0;
 	HWND parent = GetParent(wnd);
+	HWND cap = parent ? VEduCaptionOf(parent) : NULL;
 	// 标题条收起来的时候（全屏、或用户正把窗口拉到整屏）不能再往下让那一截：
 	// 让出来的地方没有任何东西负责画，窗口顶上就是一条空带子。
-	if (parent && VEduIsTracked(parent)) {
-		const int barH = VEduCaptionInset(parent);
-		if (barH > 0) {
-			RECT wr = {}, pr = {};
-			if (GetWindowRect(wnd, &wr) && GetWindowRect(parent, &pr)
-				&& wr.top - pr.top < barH)
-				top = barH;
+	if (parent && cap && IsWindowVisible(cap) && VEduIsTracked(parent)) {
+		RECT wr = {}, pr = {};
+		if (GetWindowRect(wnd, &wr) && GetWindowRect(parent, &pr)) {
+			const int barH = VEduCaptionHeight(parent);
+			if (wr.top - pr.top < barH) top = barH;
 		}
 	}
 	const int dh = ch - top;
@@ -3449,14 +3369,7 @@ void VEduSampleTrackedWindows()
 		}
 		// 最小化期间什么都不做：窗口矩形还是还原前那个，摆标题条、摆渲染层都没意义。
 		if (IsIconic(hWnd)) continue;
-		if (!IsWindowVisible(hWnd)) {
-			// 宿主广播前会先 hide、按整屏摆尺寸，最后才 show。标题条要在这段
-			// 时间里就建好：否则窗口露脸之后还得等下一趟巡查，看上去就是
-			// 「刚开始没有标题栏」。这里只摆标题条（它自己会留在隐藏状态），
-			// 渲染层和背景补丁对隐藏窗口没有意义，继续跳过。
-			VEduLayoutCaption(hWnd);
-			continue;
-		}
+		if (!IsWindowVisible(hWnd)) continue;
 		// 宿主在新一帧到来时可能把渲染子窗口又摆回整屏尺寸，每秒校一次。渲染窗口
 		// 如果是窗口化之后才建出来的，这里也顺手认一下。
 		VEduNoteRenderChildren(hWnd);
