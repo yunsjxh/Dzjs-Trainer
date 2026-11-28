@@ -1327,17 +1327,24 @@ static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH,
 	if (!parent || !bar || !IsWindow(bar)) return;
 	const int w = static_cast<int>(rcWin.right - rcWin.left);
 	const int h = barH > 0 ? barH : 1;
+	if (w <= 0) return;
 	RECT now = {};
 	const bool visible = IsWindowVisible(bar) != FALSE;
 	if (!show && !visible) return;
-	if (show && visible && GetWindowRect(bar, &now)
+	// 标题条进哪一段 z 序跟着 owner 走。宿主会把广播窗口设成 TOPMOST，而 TOPMOST
+	// 窗口永远盖在普通窗口上面 —— 标题条正好落在窗口顶上那一条，两段一旦不同，
+	// 看上去就是「拉一下边框，标题栏没了」。
+	const bool ownerTop = (GetWindowLongW(parent, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+	const bool barTop = (GetWindowLongW(bar, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+	if (show && visible && ownerTop == barTop && GetWindowRect(bar, &now)
 		&& now.left == rcWin.left && now.top == rcWin.top
 		&& now.right - now.left == w && now.bottom - now.top == h)
 		return;
 	const bool sameThread = GetWindowThreadProcessId(bar, NULL) == GetCurrentThreadId();
 	UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
 	if (!sameThread) flags |= SWP_ASYNCWINDOWPOS;
-	SetWindowPos(bar, HWND_TOP, rcWin.left, rcWin.top, w, h, flags);
+	SetWindowPos(bar, ownerTop ? HWND_TOPMOST : HWND_NOTOPMOST,
+		rcWin.left, rcWin.top, w, h, flags);
 }
 
 // 按当前状态摆标题条，返回它的高度（0 = 全屏，收起来了）。
@@ -1362,11 +1369,22 @@ static int VEduLayoutCaption(HWND parent)
 	if (ww < 64 || wh < 64) return 0;
 
 	HWND bar = VEduCaptionOf(parent);
-	// 用户自己点了全屏，或者窗口这会儿被藏起来了：标题条不该留在屏幕上。
-	const bool covers = VEduCoversMonitor(parent, ww, wh);
-	if (covers || !IsWindowVisible(parent)) {
-		if (bar) VEduPlaceCaption(parent, bar, rcWin, 0, false);
-		if (covers) VEduDestroyCaption(parent);
+	// 用户正在拖边框的这段时间不判「全屏」：窗口尺寸是中间态，拉到接近整屏是过程
+	// 而不是结果。上一次按它判，拖到临界尺寸就把标题条销毁了；窗口缩回来时
+	// WM_WINDOWPOSCHANGED 跑在宿主线程，建窗口又只许在巡查线程，于是它再也不回来。
+	const bool sizing = g_eduUserSizing;
+	// 窗口这会儿被藏起来了（最小化、或无广播）：标题条不该留在屏幕上。
+	const bool covers = !sizing && VEduCoversMonitor(parent, ww, wh);
+	if (!sizing && (covers || !IsWindowVisible(parent))) {
+		if (bar) {
+			// 只收起来，不销毁 —— 销毁之后重建要等下一趟巡查，中间那段时间标题条
+			// 是真的没了。收起来的东西下一拍摆回去就显示。
+			VEduPlaceCaption(parent, bar, rcWin, 0, false);
+			static volatile LONG s_hideLog = 0;
+			if (InterlockedIncrement(&s_hideLog) <= 8)
+				VDebugLog(L"caption hidden parent=%p bar=%p reason=%s",
+					parent, bar, covers ? L"covers" : L"parent-hidden");
+		}
 		return 0;
 	}
 
@@ -1405,6 +1423,13 @@ static int VEduLayoutCaption(HWND parent)
 		VEduBindCaption(parent, bar);
 		VDebugLog(L"caption bar created parent=%p bar=%p %dx%d at %d,%d",
 			parent, bar, ww, barH, static_cast<int>(rcWin.left), static_cast<int>(rcWin.top));
+	}
+	if (!IsWindowVisible(bar)) {
+		static volatile LONG s_showLog = 0;
+		if (InterlockedIncrement(&s_showLog) <= 8)
+			VDebugLog(L"caption shown parent=%p bar=%p %dx%d at %d,%d",
+				parent, bar, ww, barH,
+				static_cast<int>(rcWin.left), static_cast<int>(rcWin.top));
 	}
 	VEduPlaceCaption(parent, bar, rcWin, barH, true);
 	return barH;
@@ -2105,7 +2130,10 @@ static void VEduFitRenderChildren(HWND hWnd)
 	// 布局有重入闸，被挡回来的那一次返回 0 —— 这时按「标题条还在」的高度算，
 	// 否则渲染层会往上一跳、把标题条盖住一瞬间，看起来就是闪一下。
 	int barH = VEduLayoutCaption(hWnd);
-	if (barH <= 0 && VEduCaptionOf(hWnd)) barH = VEduCaptionHeight(hWnd);
+	HWND capBar = VEduCaptionOf(hWnd);
+	// 重入被挡回来的那一次返回 0，但标题条还在 —— 按它的高度算，否则渲染层
+	// 这一拍会往上跳。真收起来的时候（全屏）不能补，补了会以为顶上还有一条。
+	if (barH <= 0 && capBar && IsWindowVisible(capBar)) barH = VEduCaptionHeight(hWnd);
 	HWND kids[4] = {};
 	int insetW[4] = {};
 	int insetH[4] = {};
@@ -2400,7 +2428,10 @@ bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, i
 	// 正好藏在标题条后面，看起来像少了一截。
 	int top = 0;
 	HWND parent = GetParent(wnd);
-	if (parent && VEduIsTracked(parent) && VEduCaptionOf(parent)) {
+	HWND cap = parent ? VEduCaptionOf(parent) : NULL;
+	// 标题条收起来的时候（全屏、或用户正把窗口拉到整屏）不能再往下让那一截：
+	// 让出来的地方没有任何东西负责画，窗口顶上就是一条空带子。
+	if (parent && cap && IsWindowVisible(cap) && VEduIsTracked(parent)) {
 		RECT wr = {}, pr = {};
 		if (GetWindowRect(wnd, &wr) && GetWindowRect(parent, &pr)) {
 			const int barH = VEduCaptionHeight(parent);
