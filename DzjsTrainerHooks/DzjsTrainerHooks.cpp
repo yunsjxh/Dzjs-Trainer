@@ -55,7 +55,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261128-1815-backdrop";
+static const wchar_t kBuildTag[] = L"20261128-1845-edge";
 
 #define DirectorySeparatorChar L'\\'
 #define AltDirectorySeparatorChar  L'/'
@@ -178,6 +178,8 @@ bool blockShutdown = true;
 // 强制窗口化默认开：全屏请求一律改成工作区里的窗口，并摘掉置顶。
 bool forceWindowed = true, blockTopmost = true, askFullScreen = true;
 int  windowedPercent = 70;
+// 默认关。见 HooksCommon.h：开它才会去动宿主的渲染子窗口。
+bool edgeResizeKid = false;
 bool whitePreviewOnly = false;
 // 「进程注入」功能：主程序把本 DLL 注入到用户指定的非极域进程时，
 // VLoad() 走通用宿主分支。通用宿主不等待 LibTDMaster、不改教师端设置，
@@ -1244,6 +1246,11 @@ void VInitSettings()
 	windowedPercent = GetPrivateProfileIntW(L"JTSettings", L"WindowedPercent", 70, mainIniPath);
 	if (windowedPercent < 25) windowedPercent = 25;
 	if (windowedPercent > 95) windowedPercent = 95;
+	// 从画面边缘拖：默认关，只在 ini 里显式写 1 才打开。它要子类化宿主的渲染
+	// 子窗口，代价是重入和崩溃面，留着当实验开关。
+	GetPrivateProfileString(L"JTSettings", L"EdgeResize", L"FALSE", w, 32, mainIniPath);
+	if (StrEqual(w, L"TRUE") || StrEqual(w, L"true") || StrEqual(w, L"1")) edgeResizeKid = true;
+	else edgeResizeKid = false;
 	// 先问再改：默认开，安静模式才写 FALSE。
 	GetPrivateProfileString(L"JTSettings", L"AskFullScreen", L"TRUE", w, 32, mainIniPath);
 	if (StrEqual(w, L"FALSE") || StrEqual(w, L"false") || StrEqual(w, L"0")) askFullScreen = false;

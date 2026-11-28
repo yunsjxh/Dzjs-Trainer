@@ -827,7 +827,10 @@ static int VEduEdgeHitTest(HWND parent, LPARAM screenPt)
 // 这一点是不是该归父窗口管。lParam 按 WM_NCHITTEST 的约定给屏幕坐标。
 static bool VEduEdgeBelongsToParent(HWND child, LPARAM screenPt)
 {
-	if (!forceWindowed || !child) return false;
+	// 边缘让路默认关：它挂在鼠标移动的热路径上，让路之后父窗口的命中测试要
+	// 从头再跑一遍，是这条链上最容易重入的地方。边框改由标题条自己转发
+	// （见 VEduForwardNcButton），那条路只碰我们自己的窗口。
+	if (!forceWindowed || !edgeResizeKid || !child) return false;
 	HWND parent = GetParent(child);
 	if (!parent || !VEduIsTracked(parent)) return false;
 	if (!VEduEdgeHitTest(parent, screenPt)) return false;
@@ -852,6 +855,12 @@ static bool VEduForwardNcButton(HWND child, LPARAM clientPt)
 	const LPARAM sp = MAKELPARAM(pt.x, pt.y);
 	const int code = VEduEdgeHitTest(parent, sp);
 	if (!code) return false;
+	static volatile LONG s_fwd = 0;
+	if (InterlockedIncrement(&s_fwd) <= 8)
+		VDebugLog(L"edge drag child=%p parent=%p code=%d at %d,%d", child, parent, code, pt.x, pt.y);
+	// 这一下按下的时候鼠标是被 child 隐式抓着的。不先放开，owner 的缩放循环
+	// 拿不到捕获，走两步就断。
+	ReleaseCapture();
 	SendMessageW(parent, WM_NCLBUTTONDOWN, code, sp);
 	return true;
 }
@@ -1678,8 +1687,10 @@ static bool VEduKidHandle(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, LRE
 		if (VEduEdgeBelongsToParent(hWnd, lParam)) { out = HTTRANSPARENT; return true; }
 		break;
 	// 有的窗口过程在按下时并不重新问命中码，直接吃掉了 —— 这一条兜底。
+	// 和 WM_NCHITTEST 一起受 edgeResizeKid 管：关掉就让左键照常落到画面上，
+	// 不要为了一次按下把父窗口的非客户区逻辑也拉进来。
 	case WM_LBUTTONDOWN:
-		if (VEduForwardNcButton(hWnd, lParam)) { out = 0; return true; }
+		if (edgeResizeKid && VEduForwardNcButton(hWnd, lParam)) { out = 0; return true; }
 		break;
 	case WM_RBUTTONUP: {
 		POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
@@ -1996,7 +2007,11 @@ static void VEduNoteRenderChildren(HWND hWnd)
 	}
 	ReleaseSRWLockExclusive(&g_eduWinLock);
 	InterlockedExchange(&g_eduKidLive, n > 0 ? 1 : 0);
-	// 画面上的右键落在子窗口，菜单得从子窗口转上来。
+	// 这层壳始终要装，它管两件不能丢的事：右键/ Ctrl+左键落在画面上要把菜单
+	// 转上来，宿主把渲染层摆回 1:1 老尺寸时要挡回去（否则画面在整幅和左上角
+	// 一块之间闪）。
+	// 跟着 edgeResizeKid 走的只有「边缘让路」（WM_NCHITTEST 返回 HTTRANSPARENT）：
+	// 它在鼠标移动的热路径上，默认关。
 	for (int i = 0; i < n; ++i) VEduInstallKidProxy(kids[i]);
 	if (n > 0) VDebugLog(L"render children of %p: %d", hWnd, n);
 }

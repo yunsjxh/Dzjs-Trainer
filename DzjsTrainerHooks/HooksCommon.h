@@ -125,6 +125,13 @@ extern bool blockShutdown;
 //                    默认开。关掉就是「直接改窗口」，不打扰。
 extern bool forceWindowed, blockTopmost, askFullScreen;
 extern int  windowedPercent;
+// 「从画面边缘拖」的实验开关，默认关。关掉的是渲染子窗口在 WM_NCHITTEST 上
+// 返回 HTTRANSPARENT 那一条：它挂在鼠标移动的热路径上，让路之后父窗口的命中
+// 测试要再来一遍，是这条链上最容易重入的地方。关掉之后边框从标题条的上边和
+// 两个角拖，那条路只碰我们自己的窗口。
+// 注意：子窗口的子类化外壳照样要装 —— 钉渲染层尺寸（防画面闪回 1:1）和右键
+// 菜单都靠它，别把这个开关接到外壳的安装上去。
+extern bool edgeResizeKid;
 // 采样被强制窗口化的窗口，把用户手动拖过的尺寸按窗口类记下来。消息中心定时器调用。
 void VEduSampleTrackedWindows();
 // 巡查：本进程里「创建时就铺满整屏」的窗口不经过 SetWindowPos，钩子看不见，
