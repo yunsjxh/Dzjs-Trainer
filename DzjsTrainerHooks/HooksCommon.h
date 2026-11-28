@@ -100,6 +100,13 @@ extern HWND hWndOpConformNoBtn;
 extern bool bandAllRunOp, allowNextRunOp, allowAllRunOp;
 extern bool ProhibitKillProcess, ProhibitCloseWindow;
 extern bool allowMonitor, allowControl, allowGbTop, fakeFull, gbFullManual;
+// 窗口化是否真的生效（跟踪表里有活着的窗口）。GuardInput 拿它决定「宿主的输入
+// 封锁还要不要照办」：全屏广播时锁键鼠是它的本分，窗口化之后用户要能在自己
+// 电脑上点桌面、点任务栏，再锁着就不是窗口化了。定义在 GuardWindow.cpp。
+bool VIsWindowedActive();
+// 把宿主已经装上的鼠标/键盘钩子摘掉，并解开 ClipCursor / BlockInput。
+// 窗口化刚生效时调一次；宿主之后重装的会被 SetWindowsHookEx 那道直接挡掉。
+void VReleaseBlockingInputHooks();
 // 光标可见性单独一刀，默认 true。教师控制开不开都不该让指针消失。
 extern bool keepCursorVisible;
 // 「是否动手」开关（2026-11-14）。全部默认 0 = **只记录不拦截**：

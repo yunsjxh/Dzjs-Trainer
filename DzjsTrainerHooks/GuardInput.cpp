@@ -9,6 +9,72 @@ HHOOK hKeyboardHook;
 HOOKPROC lpMouseHookfn = NULL;
 HOOKPROC lpKeyboardHookfn = NULL;
 
+// ----- 宿主自己装的鼠标/键盘钩子 ---------------------------------------------
+// allowControl 打开时这些钩子原样放行 —— 那是「让老师能控制这台机器」的语义，
+// 广播全屏时没问题。可窗口化之后它们还挂着，回调照旧吃掉鼠标键盘：用户点桌面、
+// 点任务栏都没有反应，看起来就是「什么都拿不到焦点」，而屏幕上一点异样都看不出来
+// —— 钩子没有窗口，截图和 WindowFromPoint 都查不到。所以窗口化一生效就把它们
+// 摘掉，并记下句柄备查。
+struct VInputHookSlot {
+	HHOOK hook;
+	int   id;
+};
+static VInputHookSlot g_inputHooks[8] = {};
+static SRWLOCK g_inputHookLock = SRWLOCK_INIT;
+
+static bool VIsInputBlockHook(int id)
+{
+	return id == WH_MOUSE || id == WH_MOUSE_LL || id == WH_KEYBOARD || id == WH_KEYBOARD_LL;
+}
+
+static void VRememberInputHook(HHOOK h, int id)
+{
+	if (!h || !VIsInputBlockHook(id)) return;
+	AcquireSRWLockExclusive(&g_inputHookLock);
+	int slot = -1;
+	for (int i = 0; i < _countof(g_inputHooks); ++i) {
+		if (g_inputHooks[i].hook == h) { slot = -2; break; }
+		if (!g_inputHooks[i].hook && slot < 0) slot = i;
+	}
+	if (slot >= 0) {
+		g_inputHooks[slot].hook = h;
+		g_inputHooks[slot].id = id;
+	}
+	ReleaseSRWLockExclusive(&g_inputHookLock);
+}
+
+static void VForgetInputHook(HHOOK h)
+{
+	if (!h) return;
+	AcquireSRWLockExclusive(&g_inputHookLock);
+	for (int i = 0; i < _countof(g_inputHooks); ++i)
+		if (g_inputHooks[i].hook == h) { g_inputHooks[i].hook = NULL; g_inputHooks[i].id = 0; }
+	ReleaseSRWLockExclusive(&g_inputHookLock);
+}
+
+void VReleaseBlockingInputHooks()
+{
+	if (!loaded) return;
+	HHOOK list[_countof(g_inputHooks)] = {};
+	int n = 0;
+	AcquireSRWLockExclusive(&g_inputHookLock);
+	for (int i = 0; i < _countof(g_inputHooks); ++i) {
+		if (g_inputHooks[i].hook) {
+			list[n++] = g_inputHooks[i].hook;
+			g_inputHooks[i].hook = NULL;
+			g_inputHooks[i].id = 0;
+		}
+	}
+	ReleaseSRWLockExclusive(&g_inputHookLock);
+	for (int i = 0; i < n; ++i)
+		if (faUnhookWindowsHookEx) faUnhookWindowsHookEx(list[i]);
+	// 光标裁剪和 BlockInput 是全局状态，跟窗口无关，解一次就够；宿主之后再调
+	// 会被下面那三个钩子挡掉（窗口化生效时它们不再照办）。
+	if (faClipCursor) faClipCursor(NULL);
+	if (faBlockInput) faBlockInput(FALSE);
+	if (n) VDebugLog(L"input hooks released n=%d", n);
+}
+
 LRESULT WINAPI LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
 	LRESULT result = faCallNextHookEx(hMouseHook, nCode, wParam, lParam);
@@ -61,8 +127,19 @@ static HHOOK SetWindowsHookExImpl(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWO
 	// 只记录：允许教师控制（默认）时不接管极域的输入钩子，原样放行。
 	if (allowControl) {
 		VRecordHook(name, L"idHook=%d module=%p thread=%lu", idHook, hmod, dwThreadId);
-		return wide ? faSetWindowsHookExW(idHook, lpfn, hmod, dwThreadId)
-		            : faSetWindowsHookExA(idHook, lpfn, hmod, dwThreadId);
+		// 窗口化已经生效：这几个钩子挂上去就是替宿主把键鼠全吃掉，用户的桌面和
+		// 任务栏永远拿不到焦点。不装，给个假句柄让它继续跑 —— 返回 FALSE 有些
+		// 产品会当成致命错误，直接弹错误框或者停掉广播。
+		if (VIsWindowedActive() && VIsInputBlockHook(idHook)) {
+			if (logIndex <= 20)
+				VDebugLog(L"%s rejected reason=windowed-input-lock idHook=%d", name, idHook);
+			return (HHOOK)1;
+		}
+		HHOOK h = wide ? faSetWindowsHookExW(idHook, lpfn, hmod, dwThreadId)
+		               : faSetWindowsHookExA(idHook, lpfn, hmod, dwThreadId);
+		// 通常是先装钩子、后建广播窗口：这里只登记，窗口化那一刻再摘。
+		VRememberInputHook(h, idHook);
+		return h;
 	}
 	if (loaded)
 	{
@@ -136,6 +213,7 @@ BOOL WINAPI hkUnhookWindowsHookEx(HHOOK hhk)
 		VOutPutStatus(L"[K] hKeyboardHook Unkooked !");
 		return rs;
 	}
+	VForgetInputHook(hhk);
 	return faUnhookWindowsHookEx(hhk);
 }
 
@@ -216,7 +294,10 @@ int WINAPI hkShowCursor(BOOL bShow)
 BOOL WINAPI hkClipCursor(const RECT* lpRect)
 {
 	VTraceHook(L"hkClipCursor");
-	if (allowControl || !loaded) return faClipCursor(lpRect);
+	if (!loaded) return faClipCursor(lpRect);
+	// 窗口化之后不再照办：宿主还按全屏那套把指针钉在窗口里，用户连任务栏都要
+	// 先把鼠标抢出来。窗口化没生效时保持原样（老师控制照常）。
+	if (allowControl && !VIsWindowedActive()) return faClipCursor(lpRect);
 	if (!lpRect) return faClipCursor(NULL);
 	// 之前被限过就顺手解开，别让旧矩形一直留着。
 	faClipCursor(NULL);
@@ -227,7 +308,8 @@ BOOL WINAPI hkClipCursor(const RECT* lpRect)
 BOOL WINAPI hkSetCursorPos(int X, int Y)
 {
 	VTraceHook(L"hkSetCursorPos");
-	if (allowControl || !loaded) return faSetCursorPos(X, Y);
+	if (!loaded) return faSetCursorPos(X, Y);
+	if (allowControl && !VIsWindowedActive()) return faSetCursorPos(X, Y);
 	// 物理移动鼠标不经过这里，拦掉只影响「程序替用户挪指针」。
 	VRecordBlock(L"SetCursorPos", L"x=%d y=%d blocked", X, Y);
 	return TRUE;
@@ -236,7 +318,8 @@ BOOL WINAPI hkSetCursorPos(int X, int Y)
 BOOL WINAPI hkBlockInput(BOOL fBlockIt)
 {
 	VTraceHook(L"hkBlockInput");
-	if (allowControl || !loaded) return faBlockInput(fBlockIt);
+	if (!loaded) return faBlockInput(fBlockIt);
+	if (allowControl && !VIsWindowedActive()) return faBlockInput(fBlockIt);
 	if (fBlockIt) {
 		faBlockInput(FALSE);
 		VRecordBlock(L"BlockInput", L"block blocked");
@@ -283,7 +366,8 @@ int WINAPI hkNtUserShowCursor(BOOL bShow)
 BOOL WINAPI hkNtUserClipCursor(const RECT* lpRect)
 {
 	VTraceHook(L"hkNtUserClipCursor");
-	if (allowControl || !loaded) return faNtUserClipCursor(lpRect);
+	if (!loaded) return faNtUserClipCursor(lpRect);
+	if (allowControl && !VIsWindowedActive()) return faNtUserClipCursor(lpRect);
 	if (!lpRect) return faNtUserClipCursor(NULL);
 	faNtUserClipCursor(NULL);
 	VRecordBlock(L"NtUserClipCursor", L"clip blocked");
@@ -293,7 +377,8 @@ BOOL WINAPI hkNtUserClipCursor(const RECT* lpRect)
 BOOL WINAPI hkNtUserSetCursorPos(int X, int Y)
 {
 	VTraceHook(L"hkNtUserSetCursorPos");
-	if (allowControl || !loaded) return faNtUserSetCursorPos(X, Y);
+	if (!loaded) return faNtUserSetCursorPos(X, Y);
+	if (allowControl && !VIsWindowedActive()) return faNtUserSetCursorPos(X, Y);
 	VRecordBlock(L"NtUserSetCursorPos", L"x=%d y=%d blocked", X, Y);
 	return TRUE;
 }
@@ -301,7 +386,8 @@ BOOL WINAPI hkNtUserSetCursorPos(int X, int Y)
 BOOL WINAPI hkNtUserBlockInput(BOOL fBlockIt)
 {
 	VTraceHook(L"hkNtUserBlockInput");
-	if (allowControl || !loaded) return faNtUserBlockInput(fBlockIt);
+	if (!loaded) return faNtUserBlockInput(fBlockIt);
+	if (allowControl && !VIsWindowedActive()) return faNtUserBlockInput(fBlockIt);
 	if (fBlockIt) {
 		faNtUserBlockInput(FALSE);
 		VRecordBlock(L"NtUserBlockInput", L"block blocked");

@@ -191,6 +191,20 @@ static bool VEduIsTracked(HWND hWnd)
 	return found;
 }
 
+// 窗口化生效了没有：跟踪表里只要还有一个活窗口，就算生效。
+// GuardInput 用它把「宿主的输入封锁」从无条件照办改成「全屏时照办、窗口化后
+// 失效」——否则广播窗口缩成小窗之后，用户点桌面和任务栏全被宿主那套鼠标钩子
+// 吃掉，症状就是「点哪儿都拿不到焦点」。
+bool VIsWindowedActive()
+{
+	bool any = false;
+	AcquireSRWLockShared(&g_eduWinLock);
+	for (int i = 0; i < _countof(g_eduTracked); ++i)
+		if (g_eduTracked[i].hwnd) { any = true; break; }
+	ReleaseSRWLockShared(&g_eduWinLock);
+	return any;
+}
+
 // 宿主有自己的布局定时器，隔一会儿就把样式写回原来那套：WS_POPUP 加
 // WS_EX_TOOLWINDOW，没有 WS_THICKFRAME。我们补一次、它改一次，窗口边框跟着
 // 一有一无地闪，边框也时有时无 —— 用户说的「拖不动边框」有这一半。这里直接在
@@ -3238,6 +3252,131 @@ static void VEduProbeIfWindowed()
 	VEduProbeBackdrop(L"sweep");
 }
 
+// ===== 输入命中诊断 =========================================================
+//
+// 「窗口化之后桌面和任务栏点不动」和「后面那块是黑的」是两件事：黑是没人画，
+// 点不动是有人挡着。挡着的那个常常是 layered + alpha=0 的窗口 —— 屏幕上一点
+// 痕迹都没有，截图也拍不出来，只有 WindowFromPoint 知道是谁。这里窗口化之后
+// 每 5 秒记一次：鼠标点、桌面固定点、任务栏中心各命中哪个窗口，宿主自己的
+// 顶层窗口也列一遍。一次就能定位到底是谁在挡。
+static void VEduLogHitPoint(const wchar_t* tag, POINT pt)
+{
+	HWND h = WindowFromPoint(pt);
+	WCHAR cls[64] = L"-";
+	DWORD pid = 0;
+	LONG ex = 0;
+	RECT rc = {};
+	if (h) {
+		GetClassNameW(h, cls, _countof(cls));
+		GetWindowThreadProcessId(h, &pid);
+		ex = GetWindowLongW(h, GWL_EXSTYLE);
+		GetWindowRect(h, &rc);
+	}
+	VDebugLog(L"hit[%s] %d,%d hwnd=%p class=%s pid=%lu ex=0x%08X rect=%d,%d %dx%d",
+		tag, pt.x, pt.y, h, cls, pid, ex, rc.left, rc.top,
+		rc.right - rc.left, rc.bottom - rc.top);
+}
+
+struct VEduOwnDump {
+	int n;
+};
+
+static BOOL CALLBACK VEduOwnDumpProc(HWND hWnd, LPARAM lp)
+{
+	__try {
+		VEduOwnDump* c = reinterpret_cast<VEduOwnDump*>(lp);
+		if (c->n >= 16) return FALSE;
+		DWORD pid = 0;
+		GetWindowThreadProcessId(hWnd, &pid);
+		if (pid != GetCurrentProcessId()) return TRUE;
+		if (GetAncestor(hWnd, GA_ROOT) != hWnd) return TRUE;
+		RECT rc = {};
+		GetWindowRect(hWnd, &rc);
+		WCHAR cls[64] = L"-";
+		GetClassNameW(hWnd, cls, _countof(cls));
+		const LONG st = GetWindowLongW(hWnd, GWL_STYLE);
+		const LONG ex = GetWindowLongW(hWnd, GWL_EXSTYLE);
+		VDebugLog(L"ownwin hwnd=%p class=%s rect=%d,%d %dx%d vis=%d st=0x%08X ex=0x%08X",
+			hWnd, cls, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+			IsWindowVisible(hWnd) ? 1 : 0, st, ex);
+		++c->n;
+	}
+	__except (VEduGuardCaught(L"dumpown", GetExceptionInformation()),
+		EXCEPTION_EXECUTE_HANDLER) {
+	}
+	return TRUE;
+}
+
+static void VEduProbeInput()
+{
+	if (!loaded || !forceWindowed) return;
+	bool any = false;
+	AcquireSRWLockShared(&g_eduWinLock);
+	for (int i = 0; i < _countof(g_eduTracked); ++i)
+		if (g_eduTracked[i].hwnd) { any = true; break; }
+	ReleaseSRWLockShared(&g_eduWinLock);
+	if (!any) return;
+
+	// 5 分钟窗口、每 5 秒一条，最多 30 条：够用户从容点几下桌面，也不会把日志
+	// 刷满。「宿主自己的窗口清单」只在头三条里打 —— 它变不了，重复没意义。
+	static ULONGLONG s_first = 0;
+	static ULONGLONG s_last = 0;
+	static volatile LONG s_runs = 0;
+	const ULONGLONG now = GetTickCount64();
+	if (s_first == 0) s_first = now;
+	if (now - s_first > 300000) return;
+	if (now - s_last < 5000) return;
+	s_last = now;
+	const LONG run = InterlockedIncrement(&s_runs);
+	if (run > 30) return;
+
+	HWND fg = GetForegroundWindow();
+	WCHAR fcls[64] = L"-";
+	DWORD fpid = 0;
+	if (fg) {
+		GetClassNameW(fg, fcls, _countof(fcls));
+		GetWindowThreadProcessId(fg, &fpid);
+	}
+	POINT cur = {};
+	GetCursorPos(&cur);
+	VDebugLog(L"input fg=%p class=%s pid=%lu cursor=%d,%d",
+		fg, fcls, fpid, cur.x, cur.y);
+	VEduLogHitPoint(L"cursor", cur);
+
+	MONITORINFO mi = { sizeof(mi) };
+	HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+	if (mon && GetMonitorInfoW(mon, &mi)) {
+		POINT desk = { mi.rcWork.left + 30, mi.rcWork.top + 30 };
+		VEduLogHitPoint(L"desk-tl", desk);
+		POINT desk2 = { mi.rcWork.left + 30, (mi.rcWork.top + mi.rcWork.bottom) / 2 };
+		VEduLogHitPoint(L"desk-l", desk2);
+	}
+	HWND task = FindWindowW(L"Shell_TrayWnd", NULL);
+	if (task) {
+		RECT tr = {};
+		if (GetWindowRect(task, &tr)) {
+			POINT tp = { (tr.left + tr.right) / 2, (tr.top + tr.bottom) / 2 };
+			VDebugLog(L"hit[taskbar-wnd] task=%p rect=%d,%d %dx%d",
+				task, tr.left, tr.top, tr.right - tr.left, tr.bottom - tr.top);
+			VEduLogHitPoint(L"taskbar", tp);
+		}
+	}
+
+	// 前台线程的 capture / focus：SetCapture 没放开的话，鼠标消息全进那个窗口，
+	// 点桌面和任务栏都到不了 —— 症状和「被遮罩挡住」一模一样，但没有任何窗口
+	// 挡在上面。GetGUIThreadInfo 是唯一能在别的线程上读到它的办法。
+	DWORD fgTid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+	if (fgTid) {
+		GUITHREADINFO gi = { sizeof(gi) };
+		if (GetGUIThreadInfo(fgTid, &gi))
+			VDebugLog(L"input gui tid=%lu capture=%p focus=%p active=%p",
+				fgTid, gi.hwndCapture, gi.hwndFocus, gi.hwndActive);
+	}
+
+	VEduOwnDump dump = {};
+	if (run <= 3) EnumWindows(VEduOwnDumpProc, reinterpret_cast<LPARAM>(&dump));
+}
+
 // 把一次全屏请求改写成窗口化请求。返回 true 表示已改写，调用方直接把新参数
 // 交给原函数即可。fakeFull（用户主动开的「假全屏」）由调用方先行放行。
 static bool VEduForceWindowed(HWND hWnd, int& x, int& y, int& cx, int& cy)
@@ -3269,6 +3408,9 @@ static bool VEduForceWindowed(HWND hWnd, int& x, int& y, int& cx, int& cy)
 		VNotifyWindowed(hWnd, cls, fromW, fromH, cx, cy);
 	}
 	VEduDumpWindowTree();
+	// 钩子那条路窗口化时也要解：宿主先装鼠标钩子、再发全屏请求是常见顺序，
+	// 走到这儿的时候钩子已经挂上了。
+	VReleaseBlockingInputHooks();
 	return true;
 }
 
@@ -3358,6 +3500,10 @@ static bool VEduShrinkFullScreenWindow(HWND hWnd, bool allowAsk)
 	// 窗口一变小于屏幕，原来被盖住的背景层就露出来了 —— 它要是被宿主藏过，那块
 	// 就是纯黑。这里立刻把它放出来。
 	VEduRestoreBackdrop(hWnd);
+	// 同一时刻，宿主按全屏那套装上的鼠标键盘钩子还挂着：全屏时它们负责「锁住
+	// 学生机」，现在窗口已经是小窗了还锁着，用户点桌面、点任务栏一律没反应，
+	// 屏幕上却找不出任何挡着的东西。摘掉，并解开光标裁剪和输入封锁。
+	VReleaseBlockingInputHooks();
 	return true;
 }
 
@@ -3577,6 +3723,7 @@ void VEduSweepFullScreenWindows()
 	if (!loaded || !forceWindowed) return;
 	g_eduUiThread = GetCurrentThreadId();
 	VEduProbeIfWindowed();
+	VEduProbeInput();
 	VEduSweepCtx ctx = {};
 	EnumWindows(VEduSweepProc, reinterpret_cast<LPARAM>(&ctx));
 }
@@ -3728,6 +3875,17 @@ void VEduSampleTrackedWindows()
 BOOL WINAPI hkSetForegroundWindow(HWND hWnd)
 {
 	VTraceHook(L"hkSetForegroundWindow");
+	// 窗口化之后宿主还按全屏那套抢前台：用户刚点了桌面或任务栏，它一句
+	// SetForegroundWindow 又把前台抢回广播窗口 —— 表现就是「点哪儿都拿不到
+	// 焦点」。广播窗口已经是普通窗口，没有理由继续霸占前台：这里回 TRUE
+	// （让宿主以为成功，别重试），实际不执行。
+	// 用户自己点窗口是系统行为，不经过这条 API，不受影响。
+	if (loaded && forceWindowed && VEduIsTracked(hWnd)) {
+		static volatile LONG s_n = 0;
+		if (InterlockedIncrement(&s_n) <= 8)
+			VRecordBlock(L"SetForegroundWindow", L"windowed target dropped");
+		return TRUE;
+	}
 	return raSetForegroundWindow(hWnd);
 }
 
