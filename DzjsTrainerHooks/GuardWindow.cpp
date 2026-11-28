@@ -1411,11 +1411,32 @@ static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH,
 			SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 		return;
 	}
-	const bool sameThread = GetWindowThreadProcessId(bar, NULL) == GetCurrentThreadId();
+	// z 序段已经对上时只挪位置，不要再设一次 z 序。宿主线程调过来是异步排队的，
+	// 拖动时一帧一条；每次都重排 topmost 段的话，标题条排到队尾、停在半路上，
+	// 用户看到的就是「拖两下标题栏没了」。owned 窗口本来就恒在 owner 之上，
+	// 只要段没变就不需要重提。
+	HWND after = NULL;
 	UINT flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW);
+	flags |= SWP_NOOWNERZORDER;
+	if (ownerTop != barTop) after = ownerTop ? HWND_TOPMOST : HWND_NOTOPMOST;
+	else flags |= SWP_NOZORDER;
+	const bool sameThread = GetWindowThreadProcessId(bar, NULL) == GetCurrentThreadId();
 	if (!sameThread) flags |= SWP_ASYNCWINDOWPOS;
-	SetWindowPos(bar, ownerTop ? HWND_TOPMOST : HWND_NOTOPMOST,
-		rcWin.left, rcWin.top, w, h, flags);
+	SetWindowPos(bar, after, rcWin.left, rcWin.top, w, h, flags);
+	// 位置摆好了，再确认它没被画面盖住。拖动时每一帧都走这条路径，所以这里
+	// 只判断、不无条件重设：被压才提，而且 800ms 一次，免得跟宿主互相顶。
+	if (show && ownerTop && barTop) {
+		POINT pt = { rcWin.left + w / 2, rcWin.top + h / 2 };
+		if (WindowFromPoint(pt) != bar) {
+			static DWORD s_lastFix = 0;
+			const DWORD tick = GetTickCount();
+			if (!s_lastFix || tick - s_lastFix >= 800) {
+				s_lastFix = tick;
+				SetWindowPos(bar, HWND_TOPMOST, rcWin.left, rcWin.top, w, h,
+					SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+			}
+		}
+	}
 }
 
 // 标题条探针：只写日志，不改任何状态。
@@ -1501,6 +1522,10 @@ static int VEduLayoutCaption(HWND parent)
 	}
 
 	HWND bar = VEduCaptionOf(parent);
+	// 用户正在拖标题条：拖动循环自己按鼠标位置摆，宿主的 WM_WINDOWPOSCHANGED
+	// 从另一个线程异步插进来，只会把条拉回上一格。这段时间让别的路径闭嘴，
+	// 高度照旧返回（渲染层要按它让位）。
+	if (g_eduCap.dragging) return bar ? VEduCaptionHeight(parent) : 0;
 	// 用户正在拖边框的这段时间不判「全屏」：窗口尺寸是中间态，拉到接近整屏是过程
 	// 而不是结果。上一次按它判，拖到临界尺寸就把标题条销毁了；窗口缩回来时
 	// WM_WINDOWPOSCHANGED 跑在宿主线程，建窗口又只许在巡查线程，于是它再也不回来。
@@ -1701,6 +1726,9 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 			VEduTrackWindow(hWnd, nw, nh);
 			VDebugLog(L"size done hwnd=%p %d,%d %dx%d", hWnd, rc.left, rc.top, nw, nh);
 		}
+		// 拖边框期间跨线程的 SetWindowPos 是排队执行的，松手那一刻标题条可能
+		// 还停在半路上。这里补一次，让它落在最终位置。
+		VEduLayoutCaption(hWnd);
 		PostMessageW(hWnd, VEduFitChildMsg(), 0, 0);
 		break;
 	}
