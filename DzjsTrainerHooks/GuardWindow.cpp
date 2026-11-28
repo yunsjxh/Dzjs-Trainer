@@ -92,6 +92,7 @@ static int  VEduLayoutCaption(HWND parent);
 // 补可拖边框（定义在拖动代理之后）。命中测试里要用它把宿主改回去的样式补回来。
 static void VEduEnsureResizable(HWND hWnd);
 static void VEduDestroyCaption(HWND parent);
+static void VEduBindCaption(HWND parent, HWND bar);
 static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH, bool show);
 static void VEduResetCaptionState();
 static void VEduResetBackdrop();
@@ -422,19 +423,40 @@ static void VEduResetAnswers();
 
 void VEduResetWindowedState()
 {
-	// 卸载前必须把子类过程摘掉：DLL 一卸，窗口过程里那一跳就指向不存在的代码，
-	// 宿主下次收到鼠标消息直接崩。
+	// 先把要摘的句柄全部拷出来，再放锁：SetWindowLongPtrW 对别的线程的窗口是
+	// 同步的，持着共享锁等它返回，会跟正在要独占锁的路径（VEduTrackWindow）
+	// 对死 —— SRW 锁不可重入，那条路一堵就是退出卡住。
+	const int kSlots = _countof(g_eduTracked);
+	const int kKids = _countof(g_eduTracked[0].kids);
+	HWND parents[_countof(g_eduTracked)] = {};
+	HWND bars[_countof(g_eduTracked)] = {};
+	HWND kids[_countof(g_eduTracked)][4] = {};
+	int n = 0;
 	AcquireSRWLockShared(&g_eduWinLock);
-	for (int i = 0; i < _countof(g_eduTracked); ++i) {
+	for (int i = 0; i < kSlots; ++i) {
 		if (!g_eduTracked[i].hwnd) continue;
-		// 标题条是我们自己建的子窗口，窗口过程在本 DLL 里：卸载前必须销毁，
-		// 否则宿主下一次给它发消息就跳到已释放的代码上。
-		VEduDestroyCaption(g_eduTracked[i].hwnd);
-		VEduRemoveDragProxy(g_eduTracked[i].hwnd);
-		for (int k = 0; k < _countof(g_eduTracked[i].kids); ++k)
-			if (g_eduTracked[i].kids[k]) VEduRemoveKidProxy(g_eduTracked[i].kids[k]);
+		parents[n] = g_eduTracked[i].hwnd;
+		bars[n] = g_eduTracked[i].capBar;
+		for (int k = 0; k < kKids; ++k) kids[n][k] = g_eduTracked[i].kids[k];
+		++n;
 	}
 	ReleaseSRWLockShared(&g_eduWinLock);
+
+	// 卸载前必须把挂在这些窗口上的过程收干净：DLL 一卸，那张跳转表就指向
+	// 不存在的代码，宿主下一次收到鼠标消息直接崩。
+	// 标题条是我们自己建的窗口，过程也在这个 DLL 里，一样要销毁。
+	for (int i = 0; i < n; ++i) {
+		if (bars[i] && IsWindow(bars[i])) {
+			VEduBindCaption(parents[i], NULL);
+			if (GetWindowThreadProcessId(bars[i], NULL) == GetCurrentThreadId())
+				DestroyWindow(bars[i]);
+			else
+				PostMessageW(bars[i], WM_CLOSE, 0, 0);
+		}
+		VEduRemoveDragProxy(parents[i]);
+		for (int k = 0; k < kKids; ++k)
+			if (kids[i][k]) VEduRemoveKidProxy(kids[i][k]);
+	}
 	VEduResetCaptionState();
 	AcquireSRWLockExclusive(&g_eduWinLock);
 	SecureZeroMemory(g_eduTracked, sizeof(g_eduTracked));
@@ -3103,14 +3125,18 @@ void VEduSampleTrackedWindows()
 
 	for (int i = 0; i < count; ++i) {
 		HWND hWnd = snaps[i].hwnd;
-		// 窗口没了就把它从跟踪表里去掉，别让槽位被死 hwnd 占着。
-		if (!IsWindow(hWnd) || IsIconic(hWnd)) {
+		// 窗口没了才清槽。最小化不能清：广播窗口被最小化一次，跟踪表里就没它了，
+		// 还原之后几何锁定、样式补位、标题条全停摆；更糟的是下一趟巡查查不到
+		// capBar，会照着「这个窗口还没有标题条」再建一条 —— 屏幕上两条。
+		if (!IsWindow(hWnd)) {
 			AcquireSRWLockExclusive(&g_eduWinLock);
 			for (int k = 0; k < _countof(g_eduTracked); ++k)
 				if (g_eduTracked[k].hwnd == hWnd) SecureZeroMemory(&g_eduTracked[k], sizeof(g_eduTracked[k]));
 			ReleaseSRWLockExclusive(&g_eduWinLock);
 			continue;
 		}
+		// 最小化期间什么都不做：窗口矩形还是还原前那个，摆标题条、摆渲染层都没意义。
+		if (IsIconic(hWnd)) continue;
 		if (!IsWindowVisible(hWnd)) continue;
 		// 宿主在新一帧到来时可能把渲染子窗口又摆回整屏尺寸，每秒校一次。渲染窗口
 		// 如果是窗口化之后才建出来的，这里也顺手认一下。
