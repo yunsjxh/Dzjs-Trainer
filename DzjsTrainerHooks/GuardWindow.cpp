@@ -448,6 +448,7 @@ void VEduResetWindowedState()
 
 static bool VEduCoversMonitor(HWND hWnd, int cx, int cy);
 static bool VEduIsOwnWindow(HWND hWnd);
+static bool VEduIsTrainerWindow(HWND hWnd);
 
 // ===== 全屏请求的询问 ========================================================
 // 「先问一句」这条路径按窗口记答案：广播时宿主会连着发一串全屏请求（改尺寸、
@@ -491,10 +492,12 @@ static bool VEduIsAskBox(HWND hWnd)
 static DWORD WINAPI VEduAskTimeoutThread(LPVOID param)
 {
 	// 等框真出来再开始计时：CreateWindow 之前的那点时间不算。
+	bool seen = false;
 	for (int i = 0; i < 50; ++i) {
 		Sleep(100);
 		HWND box = FindWindowW(L"#32770", kEduAskTitle);
 		if (!box) continue;
+		seen = true;
 		// 框刚建出来的时候宿主的广播层可能已经是 TOPMOST，框被压在后面。
 		// 这里主动抬一次，抬完再开始计时。
 		SetWindowPos(box, HWND_TOPMOST, 0, 0, 0, 0,
@@ -503,7 +506,15 @@ static DWORD WINAPI VEduAskTimeoutThread(LPVOID param)
 	}
 	Sleep(static_cast<DWORD>(kEduAskTimeoutSec) * 1000);
 	HWND box = FindWindowW(L"#32770", kEduAskTitle);
-	if (box) PostMessageW(box, WM_CLOSE, 0, 0);
+	VDebugLog(L"ask timeout seen=%d box=%p", seen ? 1 : 0, reinterpret_cast<void*>(box));
+	if (!box) return 0;
+	// 不能只发 WM_CLOSE：MessageBox 把它翻成 IDCANCEL，而 MB_YESNO 的框没有
+	// 「取消」这个按钮，对话框过程直接丢掉，框照样挂着 —— 日志里那个三分钟的
+	// 框就是这么来的。按「否」的按钮 ID 回一次，等于用户自己点了「否」。
+	PostMessageW(box, WM_COMMAND, MAKEWPARAM(IDNO, BN_CLICKED), 0);
+	// 还是不动就再来一下，兜底。
+	Sleep(500);
+	if (IsWindow(box)) PostMessageW(box, WM_CLOSE, 0, 0);
 	return 0;
 }
 
@@ -620,6 +631,10 @@ static bool VEduShouldWindow(HWND hWnd, int cx, int cy, bool willShow = false)
 	if (GetWindowLongW(hWnd, GWL_STYLE) & WS_CHILD) return false;
 	// 别人的窗口不归我们管，也不该为它弹询问框。
 	if (!VEduIsOwnWindow(hWnd)) return false;
+	// 训练器自己在宿主进程里建的窗口（背景板、标题条）跟宿主同一个 pid，
+	// 上面那条认不出来。那块 1718x918 的壁纸垫片就是被当成广播窗口问过一次
+	// 「请求铺满整个屏幕」，答完还被改小，四周重新露出黑边。
+	if (VEduIsTrainerWindow(hWnd)) return false;
 	if (!VEduCoversMonitor(hWnd, cx, cy)) return false;
 	if (!IsWindowVisible(hWnd) && !willShow) return false;
 	// 已经在问：别叠第二层框，也别放行 —— 宿主这时候还会把广播窗口撑满、置顶，
@@ -2378,6 +2393,25 @@ static bool VEduIsOwnWindow(HWND hWnd)
 	return pid == GetCurrentProcessId();
 }
 
+// 训练器自己建的窗口：背景板 `DzjsTrainerEduBackdrop`、标题条
+// `DzjsTrainerEduCaption`。它们和宿主窗口同一个进程，所以 `VEduIsOwnWindow`
+// 把它们一律当成「宿主的窗口」，全屏判据、样式校正、置顶裁决全都会落到它们身上。
+//
+// 这在日志里有过一次完整的现场：壁纸垫片被铺到 1718x918 → 巡查判它全屏 →
+// 弹框问「『DzjsTrainerEduBackdrop』请求铺满整个屏幕」→ 三分钟后用户点了「否」→
+// 垫片缩成 1093x614 并长出标题条，窗口外面又变成一片黑。
+//
+// 判据只按类名前缀，不维护清单：以后再加自绘窗口不用回来改这里。
+static bool VEduIsTrainerWindow(HWND hWnd)
+{
+	if (!hWnd) return false;
+	WCHAR cls[64] = {};
+	if (!GetClassNameW(hWnd, cls, _countof(cls))) return false;
+	static const wchar_t kPrefix[] = L"DzjsTrainer";
+	const int n = _countof(kPrefix) - 1;
+	return wcsncmp(cls, kPrefix, n) == 0;
+}
+
 // shell 的这几块表面：桌面、壁纸层、图标视图、任务栏。它们不属于任何应用，
 // 隐藏掉只会让屏幕上缺一块 —— 谁来隐藏都没有正当理由。
 static bool VEduIsShellSurface(HWND hWnd)
@@ -2536,8 +2570,10 @@ static bool VEduBackdropHole(HWND anchor)
 
 static void VEduHideBackdrop()
 {
-	if (g_eduBackdrop && IsWindow(g_eduBackdrop) && IsWindowVisible(g_eduBackdrop))
-		ShowWindow(g_eduBackdrop, SW_HIDE);
+	if (!g_eduBackdrop || !IsWindow(g_eduBackdrop) || !IsWindowVisible(g_eduBackdrop)) return;
+	// 直通：hide 不会触发询问，但没必要让隐藏这件事在钩子里再走一遍判据。
+	if (faShowWindow) faShowWindow(g_eduBackdrop, SW_HIDE);
+	else ShowWindow(g_eduBackdrop, SW_HIDE);
 }
 
 // 卸载前必须处理掉：窗口过程在本 DLL 里，句柄留着不销毁，宿主下一次给它发消息
@@ -2595,16 +2631,29 @@ static void VEduEnsureBackdrop(HWND anchor)
 	MONITORINFO mi = { sizeof(mi) };
 	HMONITOR mon = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
 	if (!mon || !GetMonitorInfoW(mon, &mi)) return;
-	SetWindowPos(g_eduBackdrop, HWND_BOTTOM,
-		mi.rcMonitor.left, mi.rcMonitor.top,
-		mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
-		SWP_NOACTIVATE | SWP_SHOWWINDOW);
+	// 走直通：这块垫片本来就是铺满整屏的，走自己的 SetWindowPos 钩子等于
+	// 让全屏判据再判自己一次（询问框挂三分钟就是这么来的）。
+	if (raSetWindowPos)
+		raSetWindowPos(g_eduBackdrop, HWND_BOTTOM,
+			mi.rcMonitor.left, mi.rcMonitor.top,
+			mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+			SWP_NOACTIVATE | SWP_SHOWWINDOW);
+	else
+		SetWindowPos(g_eduBackdrop, HWND_BOTTOM,
+			mi.rcMonitor.left, mi.rcMonitor.top,
+			mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top,
+			SWP_NOACTIVATE | SWP_SHOWWINDOW);
 	// 垫到桌面（Progman）下面：桌面还在的时候它一点都看不见，桌面被藏起来的时候
 	// 它就是那张壁纸。直接 HWND_BOTTOM 会跑到 Progman 上面，把图标盖掉。
 	HWND prog = FindWindowW(L"Progman", NULL);
-	if (prog && prog != g_eduBackdrop)
-		SetWindowPos(g_eduBackdrop, prog, 0, 0, 0, 0,
-			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	if (prog && prog != g_eduBackdrop) {
+		if (raSetWindowPos)
+			raSetWindowPos(g_eduBackdrop, prog, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+		else
+			SetWindowPos(g_eduBackdrop, prog, 0, 0, 0, 0,
+				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	}
 	InvalidateRect(g_eduBackdrop, NULL, TRUE);
 	static volatile LONG s_n = 0;
 	if (InterlockedIncrement(&s_n) <= 4)
@@ -2748,6 +2797,10 @@ static bool VEduShrinkFullScreenWindow(HWND hWnd, bool allowAsk)
 	if (!loaded || !forceWindowed || !hWnd) return false;
 	const LONG style = GetWindowLongW(hWnd, GWL_STYLE);
 	if (style & WS_CHILD) return false;
+	// 训练器自己建的窗口（壁纸垫片、标题条）不能窗口化：垫片本来就是铺满整屏
+	// 用来兜住桌面那块黑的，把它改小等于把黑边又放回来。所有窗口化的路都汇到
+	// 这里，所以判据放在这一层，钩子、巡查、ShowWindow 三条路一起挡住。
+	if (VEduIsTrainerWindow(hWnd)) return false;
 
 	RECT rc = {};
 	if (!GetWindowRect(hWnd, &rc)) return false;
@@ -2990,6 +3043,8 @@ static BOOL CALLBACK VEduSweepProc(HWND hWnd, LPARAM lp)
 	GetWindowThreadProcessId(hWnd, &pid);
 	if (pid != GetCurrentProcessId()) return TRUE;
 	if (hWnd == hWndMsgCenter || hWnd == fakeDesktopWindow || hWnd == g_eduBackdrop) return TRUE;
+	// 训练器自己建的窗口一律不碰：壁纸垫片本来就是铺满整屏的。
+	if (VEduIsTrainerWindow(hWnd)) return TRUE;
 	if (GetAncestor(hWnd, GA_ROOT) != hWnd) return TRUE;
 	const LONG style = GetWindowLongW(hWnd, GWL_STYLE);
 	if (style & WS_CHILD) return TRUE;
@@ -3056,6 +3111,29 @@ void VEduSampleTrackedWindows()
 		{
 			const LONG st = GetWindowLongW(hWnd, GWL_STYLE);
 			const LONG ex = GetWindowLongW(hWnd, GWL_EXSTYLE);
+			// 宿主销毁广播窗口之后，句柄可能还留在跟踪表里：GetWindowLong 对
+			// 死句柄返回全 0，照着 0 补样式就是往一个已经不存在（或者已经被
+			// 复用成别的窗口）的句柄上写 GWL_STYLE。日志里那一行
+			// `window style restored hwnd=000B0136 style=00000000` 就是它 ——
+			// 宿主刚把 TfrmView 关掉，我们还在给它补边框。
+			//
+			// 类名变了同样说明句柄被复用：广播窗口是 TfrmView / TsScrollBox 这类，
+			// 换了类就是别人家的窗口，不能再按广播窗口的规矩改。
+			WCHAR nowCls[48] = {};
+			VEduClassNameOf(hWnd, nowCls, _countof(nowCls));
+			const bool dead = (st == 0 && ex == 0);
+			const bool reused = snaps[i].cls[0] && nowCls[0] && wcscmp(nowCls, snaps[i].cls) != 0;
+			if (dead || reused) {
+				AcquireSRWLockExclusive(&g_eduWinLock);
+				for (int k = 0; k < _countof(g_eduTracked); ++k)
+					if (g_eduTracked[k].hwnd == hWnd)
+						SecureZeroMemory(&g_eduTracked[k], sizeof(g_eduTracked[k]));
+				ReleaseSRWLockExclusive(&g_eduWinLock);
+				VDebugLog(L"tracked gone hwnd=%p class=%s now=%s dead=%d reused=%d",
+					hWnd, snaps[i].cls[0] ? snaps[i].cls : L"-",
+					nowCls[0] ? nowCls : L"-", dead ? 1 : 0, reused ? 1 : 0);
+				continue;
+			}
 			if ((st & WS_THICKFRAME) == 0 || (st & WS_CAPTION) != 0
 				|| (ex & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW)) != WS_EX_APPWINDOW) {
 				VDebugLog(L"window style restored hwnd=%p style=%08X ex=%08X", hWnd, st, ex);
