@@ -98,6 +98,7 @@ static void VEduResetCaptionState();
 static void VEduResetBackdrop();
 static void VEduToggleFullScreen(HWND hWnd);
 static HWND VEduCaptionOf(HWND parent);
+static void VEduGuardCaught(const wchar_t* where, EXCEPTION_POINTERS* info);
 static int  VEduCaptionHeight(HWND hWnd);
 // 量画面本身的尺寸（客户区里铺满的那个渲染子窗口）。比例只能按它算。
 static bool VEduMeasureSource(HWND hWnd, int& sw, int& sh);
@@ -1047,7 +1048,10 @@ static HFONT VEduCaptionFont(HWND hWnd, int dpi)
 // 三个按钮从右往左排：关闭、全屏、最小化。宽度按 DPI 缩放，窗口窄时等比收。
 struct VEduCapButtons { RECT min, max, close; };
 
-static void VEduCaptionButtons(HWND bar, const RECT& rc, VEduCapButtons& b)
+// 参数一律按值收：绘制路径上不要再出现「指向某个矩形」的指针。
+// 崩溃报告里 VEduCaptionGlyph+0x12 那条指令读的就是这个引用，寄存器是 0：
+// 一个空指针就把整个宿主进程带走了。按值传最坏只是画歪，不会解引用任何地址。
+static void VEduCaptionButtons(HWND bar, RECT rc, VEduCapButtons& b)
 {
 	const int w = static_cast<int>(rc.right - rc.left);
 	const int h = static_cast<int>(rc.bottom - rc.top);
@@ -1078,7 +1082,7 @@ static int VEduCaptionHit(HWND bar, POINT pt)
 	return -1;
 }
 
-static void VEduCaptionGlyph(HDC dc, const RECT& r, int kind, COLORREF color, int dpi, bool full)
+static void VEduCaptionGlyph(HDC dc, RECT r, int kind, COLORREF color, int dpi, bool full)
 {
 	const int cx = (r.left + r.right) / 2;
 	const int cy = (r.top + r.bottom) / 2;
@@ -1117,7 +1121,64 @@ static void VEduCaptionGlyph(HDC dc, const RECT& r, int kind, COLORREF color, in
 	DeleteObject(pen);
 }
 
-static LRESULT CALLBACK VEduCaptionProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+// 标题条的全部绘制。拎成单独一个函数是为了给它套异常兜底：这条路径上全是
+// GDI 调用，画坏一帧最多是少一条标题栏，不该让宿主进程跟着结束。
+static void VEduCaptionPaint(HWND hWnd, HDC dc)
+{
+	RECT rc = {};
+	GetClientRect(hWnd, &rc);
+	const int dpi = VEduDpiOf(hWnd);
+	HBRUSH bg = CreateSolidBrush(RGB(0xF5, 0xF5, 0xF5));
+	if (bg) { FillRect(dc, &rc, bg); DeleteObject(bg); }
+	RECT line = { 0, rc.bottom - 1, rc.right, rc.bottom };
+	HBRUSH lb = CreateSolidBrush(RGB(0xDE, 0xDE, 0xDE));
+	if (lb) { FillRect(dc, &line, lb); DeleteObject(lb); }
+
+	VEduCapButtons b = {};
+	VEduCaptionButtons(hWnd, rc, b);
+	const bool hotHere = (g_eduCap.hot == hWnd);
+
+	HWND parent = GetParent(hWnd);
+	RECT wr = {};
+	bool full = false;
+	if (parent && GetWindowRect(parent, &wr)) {
+		const int ww = static_cast<int>(wr.right - wr.left);
+		const int wh = static_cast<int>(wr.bottom - wr.top);
+		full = VEduCoversMonitor(parent, ww, wh);
+	}
+
+	// 每颗按钮的矩形当场取一份到本地 br，后面只用它。以前这里是一个
+	// 「RECT 指针数组」，三格指向 b 的三个成员；崩溃现场有一格是 0，
+	// 解引用就没了整个进程。现在没有指针可空。
+	for (int i = 0; i < 3; ++i) {
+		RECT br = i == 0 ? b.min : (i == 1 ? b.max : b.close);
+		const bool hot = hotHere && g_eduCap.hotBtn == i;
+		if (hot) {
+			HBRUSH hb = CreateSolidBrush(i == 2 ? RGB(0xE8, 0x11, 0x23) : RGB(0xE5, 0xE5, 0xE5));
+			if (hb) { FillRect(dc, &br, hb); DeleteObject(hb); }
+		}
+		COLORREF c = RGB(0x2B, 0x2B, 0x2B);
+		if (i == 2 && hot) c = RGB(0xFF, 0xFF, 0xFF);
+		VEduCaptionGlyph(dc, br, i, c, dpi, full);
+	}
+
+	WCHAR title[128] = {};
+	if (parent) VWindowTitle(parent, title, _countof(title));
+	RECT tr = rc;
+	tr.left += MulDiv(12, dpi, 96);
+	tr.right = b.min.left - MulDiv(8, dpi, 96);
+	if (tr.right > tr.left) {
+		HFONT f = VEduCaptionFont(hWnd, dpi);
+		HGDIOBJ oldFont = f ? SelectObject(dc, f) : NULL;
+		SetBkMode(dc, TRANSPARENT);
+		SetTextColor(dc, RGB(0x1F, 0x1F, 0x1F));
+		DrawTextW(dc, title, -1, &tr,
+			DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+		if (oldFont) SelectObject(dc, oldFont);
+	}
+}
+
+static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
 	switch (msg) {
 	case WM_ERASEBKGND:
@@ -1126,52 +1187,16 @@ static LRESULT CALLBACK VEduCaptionProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
 		PAINTSTRUCT ps = {};
 		HDC dc = BeginPaint(hWnd, &ps);
 		if (!dc) break;
-		RECT rc = {};
-		GetClientRect(hWnd, &rc);
-		const int dpi = VEduDpiOf(hWnd);
-		HBRUSH bg = CreateSolidBrush(RGB(0xF5, 0xF5, 0xF5));
-		if (bg) { FillRect(dc, &rc, bg); DeleteObject(bg); }
-		RECT line = { 0, rc.bottom - 1, rc.right, rc.bottom };
-		HBRUSH lb = CreateSolidBrush(RGB(0xDE, 0xDE, 0xDE));
-		if (lb) { FillRect(dc, &line, lb); DeleteObject(lb); }
-
-		VEduCapButtons b = {};
-		VEduCaptionButtons(hWnd, rc, b);
-		RECT const* const rects[3] = { &b.min, &b.max, &b.close };
-		const bool hotHere = (g_eduCap.hot == hWnd);
-		for (int i = 0; i < 3; ++i) {
-			if (!hotHere || g_eduCap.hotBtn != i) continue;
-			HBRUSH hb = CreateSolidBrush(i == 2 ? RGB(0xE8, 0x11, 0x23) : RGB(0xE5, 0xE5, 0xE5));
-			if (hb) { FillRect(dc, rects[i], hb); DeleteObject(hb); }
+		// EndPaint 留在兜底外面：真在绘制里出事，窗口也得能出这个状态，
+		// 否则它永远停在「正在绘制」，再也收不到下一次 WM_PAINT。
+		__try {
+			VEduCaptionPaint(hWnd, dc);
 		}
-
-		HWND parent = GetParent(hWnd);
-		RECT wr = {};
-		bool full = false;
-		if (parent && GetWindowRect(parent, &wr)) {
-			const int ww = static_cast<int>(wr.right - wr.left);
-			const int wh = static_cast<int>(wr.bottom - wr.top);
-			full = VEduCoversMonitor(parent, ww, wh);
-		}
-		for (int i = 0; i < 3; ++i) {
-			COLORREF c = RGB(0x2B, 0x2B, 0x2B);
-			if (i == 2 && hotHere && g_eduCap.hotBtn == 2) c = RGB(0xFF, 0xFF, 0xFF);
-			VEduCaptionGlyph(dc, *rects[i], i, c, dpi, full);
-		}
-
-		WCHAR title[128] = {};
-		if (parent) VWindowTitle(parent, title, _countof(title));
-		RECT tr = rc;
-		tr.left += MulDiv(12, dpi, 96);
-		tr.right = b.min.left - MulDiv(8, dpi, 96);
-		if (tr.right > tr.left) {
-			HFONT f = VEduCaptionFont(hWnd, dpi);
-			HGDIOBJ oldFont = f ? SelectObject(dc, f) : NULL;
-			SetBkMode(dc, TRANSPARENT);
-			SetTextColor(dc, RGB(0x1F, 0x1F, 0x1F));
-			DrawTextW(dc, title, -1, &tr,
-				DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-			if (oldFont) SelectObject(dc, oldFont);
+		__except (VEduGuardCaught(L"caption-paint", GetExceptionInformation()),
+			EXCEPTION_EXECUTE_HANDLER) {
+			static volatile LONG s_faults = 0;
+			if (InterlockedIncrement(&s_faults) == 32)
+				VDebugLog(L"caption paint keeps faulting, drawing disabled");
 		}
 		EndPaint(hWnd, &ps);
 		return 0;
@@ -1340,6 +1365,22 @@ static LRESULT CALLBACK VEduCaptionProc(HWND hWnd, UINT msg, WPARAM wParam, LPAR
 		break;
 	}
 	return DefWindowProcW(hWnd, msg, wParam, lParam);
+}
+
+// 消息入口再做一层兜底。标题条是我们自己建的装饰窗口，一条消息处理不了就当它
+// 没发生 —— 崩溃日志里三次 0xC0000005 全出在这个窗口过程里，而它当时是唯一
+// 没有被兜住的入口（绘制和鼠标拖动都在里面）。
+static LRESULT CALLBACK VEduCaptionProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+	LRESULT out = 0;
+	__try {
+		out = VEduCaptionProcBody(hWnd, msg, wParam, lParam);
+	}
+	__except (VEduGuardCaught(L"caption-proc", GetExceptionInformation()),
+		EXCEPTION_EXECUTE_HANDLER) {
+		out = 0;
+	}
+	return out;
 }
 
 static HWND VEduCaptionOf(HWND parent)
