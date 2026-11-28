@@ -724,7 +724,11 @@ static void VEduWindowedRect(HWND hWnd, int& x, int& y, int& cx, int& cy)
 		}
 	}
 	if (sw > 0 && sh > 0) {
-		const int barH = VEduCaptionHeight(hWnd);
+		// nativeFrame 下标题栏和边框是系统画的，占的高度跟自绘那条不一样。
+		const int barH = nativeFrame
+			? (GetSystemMetrics(SM_CYCAPTION) + 2 * GetSystemMetrics(SM_CYSIZEFRAME)
+			   + 2 * GetSystemMetrics(SM_CXPADDEDBORDER))
+			: VEduCaptionHeight(hWnd);
 		const int availH = (nh > barH + 64) ? nh - barH : 64;
 		int fitW = nw;
 		int fitH = MulDiv(fitW, sh, sw);
@@ -739,6 +743,17 @@ static void VEduWindowedRect(HWND hWnd, int& x, int& y, int& cx, int& cy)
 		if (fitW <= ww && fitH + barH <= wh) {
 			nw = fitW;
 			nh = fitH + barH;
+		}
+	}
+
+	// 到这里 nw/nh 是「客户区」要多大。nativeFrame 下窗口有系统边框和标题栏，
+	// SetWindowPos 收的是整窗尺寸，得把那圈补上，否则画面比预期小一圈。
+	if (nativeFrame) {
+		RECT rc = { 0, 0, nw, nh };
+		const LONG st = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+		if (AdjustWindowRectEx(&rc, st, FALSE, WS_EX_APPWINDOW)) {
+			nw = static_cast<int>(rc.right - rc.left);
+			nh = static_cast<int>(rc.bottom - rc.top);
 		}
 	}
 
@@ -1355,6 +1370,12 @@ static int VEduLayoutCaption(HWND parent)
 		return 0;
 	}
 
+	// nativeFrame：标题栏由系统画，自绘的那条不要（有就销毁）。
+	if (nativeFrame) {
+		if (bar) VEduDestroyCaption(parent);
+		return 0;
+	}
+
 	const int barH = VEduCaptionHeight(parent);
 	if (!bar) {
 		// 只能在我们自己的线程上建：创建窗口会把消息同步拉回来，宿主线程的钩子栈上
@@ -1465,13 +1486,17 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 	// 两份 —— 屏幕上看起来就是两个窗口叠在一起，右上角还露出一块没画到的黑。
 	// 标题条由我们自己的子窗口画（VEduCaptionProc），不占非客户区。
 	case WM_NCCALCSIZE:
-		if (forceWindowed && wParam) return 0;
+		// nativeFrame：非客户区交回系统，客户区从标题栏下面开始，系统自己画边框
+		// 和标题栏，拖拽走 SC_SIZE。宿主的整窗绘制由 hkGetWindowDC 剪到客户区。
+		if (forceWindowed && wParam && !nativeFrame) return 0;
 		break;
 	// 边框拖不动的原因同理：宿主的命中测试把整块都当客户区。边缘先自己判，
 	// 剩下的（标题条、按钮）走各自的窗口，客户区交给宿主。
 	case WM_NCHITTEST: {
 		if (!forceWindowed) break;
 		if (IsIconic(hWnd)) break;
+		// 原生边框：边框那几像素本来就属于系统，交给它算，我们不要插手。
+		if (nativeFrame) break;
 		// 宿主会定时把自己的窗口样式恢复成原来那套（没有 WS_THICKFRAME），
 		// 边框就此消失 —— 用户看到的就是「窗口化之后拖不动边框」。
 		//
@@ -1826,12 +1851,15 @@ static void VEduEnsureResizable(HWND hWnd)
 	// （见 VEduTickOnOwner）。
 	if (GetWindowThreadProcessId(hWnd, NULL) == GetCurrentThreadId())
 		VEduInstallDragProxy(hWnd);
-	// **不加 WS_CAPTION**。宿主把画面画在整个窗口矩形上，一旦有了非客户区，
+	// **默认不加 WS_CAPTION**。宿主把画面画在整个窗口矩形上，一旦有了非客户区，
 	// 同一幅画就会错开一个标题栏高度画两份（两个窗口叠在一起的由来）。这里只
 	// 补 WS_THICKFRAME：它是 SC_SIZE 的前提，边框命中测试由子类自己给。
 	// WS_MAXIMIZE 摘掉：窗口原来要是最大化的，改小之后状态对不上。
-	const LONG want = (style | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
-		& ~(WS_CAPTION | WS_MAXIMIZE);
+	//
+	// nativeFrame 时反过来：要的就是系统那套非客户区，标题栏和三个按钮都由系统画。
+	LONG want = (style | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) & ~WS_MAXIMIZE;
+	if (nativeFrame) want |= WS_CAPTION | WS_SYSMENU;
+	else want &= ~WS_CAPTION;
 	const LONG exStyle = GetWindowLongW(hWnd, GWL_EXSTYLE);
 	const LONG exWant = ((exStyle & ~(WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) | WS_EX_APPWINDOW);
 	const bool styleChanged = (want != style);
@@ -3870,7 +3898,35 @@ HDC WINAPI hkGetWindowDC(__in_opt HWND hWnd) {
 		VRecordHook(L"GetWindowDC", L"hwnd=%p(desktop)", hWnd);
 		return faGetWindowDC(fakeDesktopWindow);
 	}
-	return faGetWindowDC(hWnd);
+	HDC dc = faGetWindowDC(hWnd);
+	// nativeFrame：宿主拿整窗 DC 是为了把画面糊满整个窗口矩形，那样会把系统
+	// 标题栏和边框一起盖掉。这里把 DC 剪到客户区，非客户区就留给系统画。
+	// 认窗口用「本进程 + 有标题栏和厚边框 + 不是子窗口」，不用跟踪表 —— 这个函数
+	// 在钩子里，别去碰那把锁。
+	if (dc && nativeFrame && hWnd) {
+		DWORD pid = 0;
+		GetWindowThreadProcessId(hWnd, &pid);
+		const LONG st = GetWindowLongW(hWnd, GWL_STYLE);
+		if (pid == GetCurrentProcessId() && (st & WS_CAPTION) && (st & WS_THICKFRAME)
+			&& !(st & WS_CHILD)) {
+			RECT rcClient = {}, wr = {};
+			POINT pt = { 0, 0 };
+			if (GetClientRect(hWnd, &rcClient) && GetWindowRect(hWnd, &wr)
+				&& ClientToScreen(hWnd, &pt)) {
+				// GetWindowDC 的原点在窗口左上角，客户区要换算成窗口坐标。
+				const int left = pt.x - wr.left;
+				const int top = pt.y - wr.top;
+				HRGN rgn = CreateRectRgn(left, top,
+					left + (rcClient.right - rcClient.left),
+					top + (rcClient.bottom - rcClient.top));
+				if (rgn) {
+					SelectClipRgn(dc, rgn);
+					DeleteObject(rgn);
+				}
+			}
+		}
+	}
+	return dc;
 }
 
 HDC WINAPI hkCreateDCW(LPCWSTR pwszDriver, LPCWSTR pwszDevice, LPCWSTR pszPort, const DEVMODEW * pdm)

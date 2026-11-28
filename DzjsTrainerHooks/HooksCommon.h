@@ -131,6 +131,17 @@ extern int  windowedPercent;
 // 注意：子窗口的子类化外壳和这个开关是两件事 —— 钉渲染层尺寸（防画面闪回 1:1）
 // 和右键菜单都靠那层壳，别把它接到这个开关上。
 extern bool edgeResizeKid;
+// 用系统标题栏和边框，默认关。
+//
+// 打开之后不再把整个窗口当客户区（WM_NCCALCSIZE 放行），样式里补回 WS_CAPTION，
+// 非客户区交回系统画：标题栏、最小化/全屏/关闭、边框拖拽全走 SC_SIZE，不用自绘，
+// 也不用跨线程摆一条 popup。宿主的绘制会被剪到客户区（hkGetWindowDC 里下裁剪区），
+// 所以它画满整个窗口矩形也不会盖住非客户区。
+//
+// 为什么默认关：宿主有没有绕开 GetWindowDC 的绘制出口（D3D/DXGI 交换链、直接写
+// 重定向表面）没有验证过。有的话非客户区还是会被盖掉，表现就是标题栏闪一下就没了。
+// 出问题时 ini 的 NativeFrame 写 0 退回自绘那条路。
+extern bool nativeFrame;
 // 采样被强制窗口化的窗口，把用户手动拖过的尺寸按窗口类记下来。消息中心定时器调用。
 void VEduSampleTrackedWindows();
 // 巡查：本进程里「创建时就铺满整屏」的窗口不经过 SetWindowPos，钩子看不见，
