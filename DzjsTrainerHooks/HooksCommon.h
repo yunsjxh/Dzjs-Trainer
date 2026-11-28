@@ -272,6 +272,9 @@ extern fnBitBlt fpBitBlt;
 extern fnPrintWindow faPrintWindow;
 extern fnGetDIBits faGetDIBits;
 extern fnStretchBlt faStretchBlt;
+// 自绘广播窗口的另外两条贴图路径（只给强制窗口化用，挡屏不碰它们）。
+extern fnSetDIBitsToDevice faSetDIBitsToDevice;
+extern fnStretchDIBits faStretchDIBits;
 extern fnSetWindowsHookExW faSetWindowsHookExW;
 extern fnGetForegroundWindow faGetForegroundWindow;
 extern fnCreateDCW faCreateDCW;
@@ -314,6 +317,9 @@ extern BOOL hk63;
 extern BOOL hk64;
 // hk65：SetWindowLongPtrW。64 位宿主改样式只走这一条。
 extern BOOL hk65;
+// hk66/hk67：SetDIBitsToDevice / StretchDIBits。只在强制窗口化时按需装，
+// 用来把「不建内存 DC、直接把解码好的像素糊到窗口上」的产品也缩下来。
+extern BOOL hk66, hk67;
 
 extern volatile LONG inputHookLogCount;
 extern volatile LONG captureHelperProcessLogCount;

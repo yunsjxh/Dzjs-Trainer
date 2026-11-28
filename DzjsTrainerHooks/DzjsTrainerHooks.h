@@ -240,6 +240,14 @@ typedef BOOL (WINAPI *fnBitBlt)(HDC hdc, int x, int y, int cx, int cy, HDC hdcSr
 typedef BOOL (WINAPI *fnPrintWindow)(HWND hwnd, HDC hdcBlt, UINT nFlags);
 typedef int  (WINAPI *fnGetDIBits)(HDC hdc, HBITMAP hbm, UINT start, UINT cLines, LPVOID lpvBits, LPBITMAPINFO lpbmi, UINT usage);
 typedef BOOL (WINAPI *fnStretchBlt)(HDC hdcDest, int xDest, int yDest, int wDest, int hDest, HDC hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, DWORD rop);
+// 不走内存 DC、直接把像素糊到窗口上的两条。有的电子教室（联想传奇）收到一帧
+// 解码成 DIB 之后就这么画，BitBlt 钩子一次都看不见。
+typedef int  (WINAPI *fnSetDIBitsToDevice)(HDC hdc, int xDest, int yDest, DWORD w, DWORD h,
+	DWORD xSrc, DWORD ySrc, UINT startScan, UINT cLines, const void *bits,
+	const BITMAPINFO *bmi, UINT usage);
+typedef int  (WINAPI *fnStretchDIBits)(HDC hdc, int xDest, int yDest, int destW, int destH,
+	int xSrc, int ySrc, int srcW, int srcH, const void *bits,
+	const BITMAPINFO *bmi, UINT usage, DWORD rop);
 typedef HHOOK (WINAPI *fnSetWindowsHookExW)(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWORD dwThreadId);
 
 

@@ -55,7 +55,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261128-2230-inputprobe";
+static const wchar_t kBuildTag[] = L"20261128-2245-selfscale";
 
 #define DirectorySeparatorChar L'\\'
 #define AltDirectorySeparatorChar  L'/'
@@ -274,6 +274,8 @@ fnBitBlt fpBitBlt = NULL;
 fnPrintWindow faPrintWindow = NULL;
 fnGetDIBits faGetDIBits = NULL;
 fnStretchBlt faStretchBlt = NULL;
+fnSetDIBitsToDevice faSetDIBitsToDevice = NULL;
+fnStretchDIBits faStretchDIBits = NULL;
 fnSetWindowsHookExW faSetWindowsHookExW = NULL;
 fnGetForegroundWindow faGetForegroundWindow = NULL;
 fnCreateDCW faCreateDCW = NULL;
@@ -521,6 +523,8 @@ BOOL hk63 = 0;
 BOOL hk64 = 0;
 // hk65：SetWindowLongPtrW（x64 宿主改样式的真实入口）。
 BOOL hk65 = 0;
+// hk66/hk67：自绘广播窗口的 DIB 贴图，只在强制窗口化时装。
+BOOL hk66 = 0, hk67 = 0;
 
 volatile LONG jpegHookAttempted = 0;
 volatile LONG jpegHookLogPending = 0;
@@ -3313,6 +3317,8 @@ void VInstallHooks(VirusMode mode) {
 	// 调用方从哪条路径进来都会命中。
 	faPrintWindow = (fnPrintWindow)GetProcAddress(hUser32, "PrintWindow");
 	faStretchBlt = (fnStretchBlt)GetProcAddress(hGdi32, "StretchBlt");
+	faSetDIBitsToDevice = (fnSetDIBitsToDevice)GetProcAddress(hGdi32, "SetDIBitsToDevice");
+	faStretchDIBits = (fnStretchDIBits)GetProcAddress(hGdi32, "StretchDIBits");
 	faGetDIBits = (fnGetDIBits)GetProcAddress(hGdi32, "GetDIBits");
 	faSetWindowsHookExW = (fnSetWindowsHookExW)GetProcAddress(hUser32, "SetWindowsHookExW");
 
@@ -3477,6 +3483,17 @@ static void VEnsureFrameReplacementHooks()
 		|| forceWindowed;
 	if (needBitBlt && fpBitBlt && !hk41)
 		hk41 = VSetHookLogged(L"BitBlt(video-modify)", (PVOID*)&fpBitBlt, (PVOID)Hook_BitBlt);
+
+	// 自绘广播窗口还有两条不走 BitBlt 的路：解出一帧 DIB 直接糊到窗口 DC 上
+	// （SetDIBitsToDevice / StretchDIBits）。联想传奇的 Student.exe 就在这两条上，
+	// 只装 BitBlt 的话它一次都不会命中，窗口缩了画面还是原大。
+	// 只在强制窗口化时装，挡屏那条线用不到它们；重入有 !hkNN 守卫。
+	if (forceWindowed) {
+		if (faSetDIBitsToDevice && !hk66)
+			hk66 = VSetHookLogged(L"SetDIBitsToDevice(scale)", (PVOID*)&faSetDIBitsToDevice, (PVOID)hkSetDIBitsToDevice);
+		if (faStretchDIBits && !hk67)
+			hk67 = VSetHookLogged(L"StretchDIBits(scale)", (PVOID*)&faStretchDIBits, (PVOID)hkStretchDIBits);
+	}
 }
 
 void VUnInstallHooks() {

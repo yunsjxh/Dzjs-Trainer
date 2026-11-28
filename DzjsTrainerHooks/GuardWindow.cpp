@@ -59,6 +59,14 @@ struct VEduTrackedWindow {
 
 // 有渲染子窗口在册时才值得为每次 BitBlt 查一次 WindowFromDC。
 static volatile LONG g_eduKidLive = 0;
+// 在册的广播窗口数。
+//
+// 这条计数是给「不用渲染子窗口」的产品开的门：联想传奇的 Student.exe 一个子窗口
+// 都没有，画面是拿它自己的窗口 DC 一帧一帧贴上去的（日志里 `shrink note` 后面
+// 一条 `child of` 都没有，就是它）。原来这里只看 g_eduKidLive，那种窗口永远
+// 进不了缩放分支 —— 窗口缩到 70%，画面还是 1718x918 原大糊在左上角，露出来的
+// 那一块就是「缩放没用」。
+static volatile LONG g_eduTrackedLive = 0;
 // 缩放贴图太贵就彻底停掉。伽卡他卡是拿宿主自己的 UI 线程画每一帧的：StretchBlt
 // 一次几十毫秒，帧率一上去就把它的心跳和广播一起饿死，老师端直接判学生离线。
 // 画面不缩放只是难看，掉线是没法用 —— 所以这里宁可退回 1:1。
@@ -277,6 +285,11 @@ static void VEduTrackWindow(HWND hWnd, int cx, int cy, int srcW = 0, int srcH = 
 		}
 	}
 	g_eduTracked[slot].tick = GetTickCount64();
+	// 在册窗口数：Bitmap 那条热路径靠它判「值不值得继续查」。
+	int live = 0;
+	for (int i = 0; i < _countof(g_eduTracked); ++i)
+		if (g_eduTracked[i].hwnd) ++live;
+	InterlockedExchange(&g_eduTrackedLive, live);
 	ReleaseSRWLockExclusive(&g_eduWinLock);
 	// 槽位换人时那条标题条也得跟着走，不然它会一直停在旧窗口的位置上。
 	if (orphanBar && IsWindow(orphanBar)) {
@@ -526,6 +539,7 @@ void VEduResetWindowedState()
 	SecureZeroMemory(g_eduClassSizes, sizeof(g_eduClassSizes));
 	ReleaseSRWLockExclusive(&g_eduWinLock);
 	InterlockedExchange(&g_eduKidLive, 0);
+	InterlockedExchange(&g_eduTrackedLive, 0);
 	InterlockedExchange(&g_eduScaleOff, 0);
 	VEduResetBackdrop();
 	VEduResetAnswers();
@@ -2659,10 +2673,20 @@ static bool VEduFastScale(HDC hdcDest, int dx, int dy, int dw, int dh,
 
 bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, int x1, int y1, DWORD rop)
 {
-	if (!forceWindowed || g_eduKidLive <= 0 || g_eduScaleOff || !hdcDest || !hdcSrc) return false;
+	if (!forceWindowed || g_eduScaleOff || !hdcDest || !hdcSrc) return false;
+	// 没有任何在册窗口时直接返回，不去碰 GDI。这条判据在每次 BitBlt 上都要付，
+	// 所以只看两个原子量。
+	if (g_eduKidLive <= 0 && g_eduTrackedLive <= 0) return false;
 	if (rop != SRCCOPY || cx <= 0 || cy <= 0) return false;
 	HWND wnd = WindowFromDC(hdcDest);
-	if (!wnd || !VEduIsRenderKid(wnd)) return VEduScaleSkipLog(L"not-kid", wnd, hdcSrc, cx, cy);
+	// 内存 DC（双缓冲、离屏合成）没有窗口。这是最常见的一类，连日志都不写，
+	// 否则我们自己缩完图回贴的那一下就会把日志额度吃光。
+	if (!wnd) return false;
+	const bool kid = VEduIsRenderKid(wnd);
+	// 两种目标：宿主画在渲染子窗口上（极域），或者根本不用子窗口、直接画在
+	// 广播窗口自己的客户区上（联想传奇）。后者以前被 g_eduKidLive 挡在门外。
+	if (!kid && !VEduIsTracked(wnd))
+		return VEduScaleSkipLog(L"not-kid", wnd, hdcSrc, cx, cy);
 
 	RECT rcClient = {};
 	if (!GetClientRect(wnd, &rcClient)) return false;
@@ -2684,15 +2708,20 @@ bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, i
 	// 渲染层要是被标题条盖着，就从标题条下面开始画 —— 否则整幅画面的顶上那一条
 	// 正好藏在标题条后面，看起来像少了一截。
 	int top = 0;
-	HWND parent = GetParent(wnd);
-	HWND cap = parent ? VEduCaptionOf(parent) : NULL;
+	// 自己画的窗口没有父窗口：标题条是它自己的那一层，直接按它算。
+	HWND owner = kid ? GetParent(wnd) : wnd;
+	HWND cap = owner ? VEduCaptionOf(owner) : NULL;
 	// 标题条收起来的时候（全屏、或用户正把窗口拉到整屏）不能再往下让那一截：
 	// 让出来的地方没有任何东西负责画，窗口顶上就是一条空带子。
-	if (parent && cap && IsWindowVisible(cap) && VEduIsTracked(parent)) {
-		RECT wr = {}, pr = {};
-		if (GetWindowRect(wnd, &wr) && GetWindowRect(parent, &pr)) {
-			const int barH = VEduCaptionHeight(parent);
-			if (wr.top - pr.top < barH) top = barH;
+	if (owner && cap && IsWindowVisible(cap) && VEduIsTracked(owner)) {
+		const int barH = VEduCaptionHeight(owner);
+		if (!kid) {
+			top = barH;
+		} else {
+			RECT wr = {}, pr = {};
+			if (GetWindowRect(wnd, &wr) && GetWindowRect(owner, &pr)) {
+				if (wr.top - pr.top < barH) top = barH;
+			}
 		}
 	}
 	const int dh = ch - top;
@@ -2807,6 +2836,95 @@ bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, i
 			sx, sy, sw, sh, dx, dy, dw, dh2, top, costMs, (int)ok);
 	}
 	return ok != FALSE;
+}
+
+// 同一件事的另一条入口：宿主不建内存 DC，把解码好的像素直接糊到窗口 DC 上。
+//
+// 联想传奇的 Student.exe 就是这样 —— 窗口里一个子窗口都没有（日志里 `shrink note`
+// 之后一条 `child of` 也没有），BitBlt 钩子装上了却一次都命中不了。只认整帧：
+// 局部块既可能是脏矩形、也可能是光标或水印，猜错就把画面撕开，原样放行更安全。
+bool TryScaleRenderDib(HDC hdcDest, int x, int y, int cx, int cy,
+                       const void *bits, const BITMAPINFO *bmi, UINT usage, DWORD rop)
+{
+	if (!forceWindowed || g_eduScaleOff || !hdcDest || !bits || !bmi) return false;
+	if (g_eduKidLive <= 0 && g_eduTrackedLive <= 0) return false;
+	const LONG fw = bmi->bmiHeader.biWidth;
+	const LONG fhRaw = bmi->bmiHeader.biHeight;
+	const LONG fh = fhRaw < 0 ? -fhRaw : fhRaw;
+	if (fw <= 0 || fh <= 0 || cx <= 0 || cy <= 0) return false;
+
+	HWND wnd = WindowFromDC(hdcDest);
+	if (!wnd) return false;                       // 内存 DC，最常见，别记
+	const bool kid = VEduIsRenderKid(wnd);
+	if (!kid && !VEduIsTracked(wnd)) return false;
+
+	RECT rcClient = {};
+	if (!GetClientRect(wnd, &rcClient)) return false;
+	const int cw = static_cast<int>(rcClient.right - rcClient.left);
+	const int ch = static_cast<int>(rcClient.bottom - rcClient.top);
+	if (cw < 64 || ch < 64) return false;
+	// 图本来就不比客户区大：宿主在画自己的界面，原样放行。
+	if (fw <= cw && fh <= ch) return false;
+	// 只认整帧。
+	if (x != 0 || y != 0 || cx < fw - 2 || cy < fh - 2)
+		return VEduScaleSkipLog(L"dib-partial", wnd, NULL, cx, cy);
+
+	int top = 0;
+	HWND owner = kid ? GetParent(wnd) : wnd;
+	HWND cap = owner ? VEduCaptionOf(owner) : NULL;
+	if (owner && cap && IsWindowVisible(cap) && VEduIsTracked(owner)) {
+		const int barH = VEduCaptionHeight(owner);
+		if (!kid) {
+			top = barH;
+		} else {
+			RECT wr = {}, pr = {};
+			if (GetWindowRect(wnd, &wr) && GetWindowRect(owner, &pr)) {
+				if (wr.top - pr.top < barH) top = barH;
+			}
+		}
+	}
+	const int dh = ch - top;
+	if (dh < 32) return false;
+
+	const int bpp = bmi->bmiHeader.biBitCount;
+	if (VEduFastScale(hdcDest, 0, top, cw, dh, 0, 0, fw, fh,
+	                  static_cast<const BYTE*>(bits), fw, fh, bpp, fhRaw < 0)) {
+		static volatile LONG s_fast = 0;
+		if (InterlockedIncrement(&s_fast) <= 8) {
+			WCHAR cls[48] = {};
+			GetClassNameW(wnd, cls, _countof(cls));
+			VDebugLog(L"scale dib %dbpp class=%s src=%ldx%ld -> (%d,%d %dx%d) top=%d",
+				bpp, cls[0] ? cls : L"-", fw, fh, 0, top, cw, dh, top);
+		}
+		return true;
+	}
+	// 不是 32bpp（解码器多半给 24bpp）：交给 GDI 缩，慢一点但格式不用猜。
+	// 这条路是纯 CPU 的，一帧几十毫秒；帧率一高就把宿主 UI 线程吃满
+	// （「注入之后很卡」那次就是这么来的）。照 BitBlt 那条的规矩限帧：
+	// 连续超 120ms 就降到 5fps，被挡下的这帧什么都不画，窗口留着上一帧。
+	if (!faStretchDIBits) return false;
+	static volatile LONG s_last = 0;
+	static volatile LONG s_slow = 0;
+	const LONG nowTick = static_cast<LONG>(GetTickCount());
+	if (s_slow && nowTick - s_last < 200) return true;
+	InterlockedExchange(&s_last, nowTick);
+	const DWORD costStart = GetTickCount();
+	const int drawn = faStretchDIBits(hdcDest, 0, top, cw, dh, 0, 0, fw, fh, bits, bmi, usage, SRCCOPY);
+	const DWORD costMs = GetTickCount() - costStart;
+	if (costMs > 120) {
+		InterlockedExchange(&s_slow, 1);
+	}
+	else if (costMs < 40) {
+		InterlockedExchange(&s_slow, 0);
+	}
+	static volatile LONG s_gdi = 0;
+	if (InterlockedIncrement(&s_gdi) <= 8) {
+		WCHAR cls[48] = {};
+		GetClassNameW(wnd, cls, _countof(cls));
+		VDebugLog(L"scale dib-gdi %dbpp class=%s src=%ldx%ld -> (%d,%d %dx%d) cost=%lums m=%d",
+			bpp, cls[0] ? cls : L"-", fw, fh, 0, top, cw, dh, costMs, (int)s_slow);
+	}
+	return drawn > 0;
 }
 }   // namespace GuardWindow
 
@@ -4619,6 +4737,15 @@ static bool OverlayOnDib(LPVOID bits, int width, int rows, int fullHeight,
 BOOL WINAPI hkStretchBlt(HDC hdcDest, int xDest, int yDest, int wDest, int hDest,
 	HDC hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, DWORD rop)
 {
+	// 强制窗口化：宿主用 StretchBlt 把整帧贴进广播窗口时，和 BitBlt 那条一样
+	// 改写成缩放到客户区。只接「1:1 的 StretchBlt」（wDest==wSrc），宿主自己
+	// 已经在缩的那种交给它自己 —— 再套一层映射会缩两次。
+	// 放在挡屏判断之前，但只在「允许监看」时生效：不该看到画面时优先挡，不缩。
+	if (allowMonitor && wDest > 0 && hDest > 0 && wDest == wSrc && hDest == hSrc &&
+	    GuardWindow::TryScaleRenderBlit(hdcDest, xDest, yDest, wDest, hDest,
+	                                    hdcSrc, xSrc, ySrc, rop))
+		return TRUE;
+
 	// 热路径：源不是屏幕 DC（绝大多数调用）直接放行，连日志都不写。
 	if (!GuardWindow::IsScreenCaptureInto(hdcSrc, hdcDest))
 		return faStretchBlt(hdcDest, xDest, yDest, wDest, hDest, hdcSrc, xSrc, ySrc, wSrc, hSrc, rop);
@@ -4642,6 +4769,44 @@ BOOL WINAPI hkStretchBlt(HDC hdcDest, int xDest, int yDest, int wDest, int hDest
 		if (!drawn) FillOnDc(hdcDest, xDest, yDest, wDest, hDest, SolidFallback());
 	}
 	return result;
+}
+
+// 自绘广播窗口的整帧贴图：宿主解出一帧 DIB 就直接糊到窗口 DC 上。
+// 两条入口共用 TryScaleRenderDib；只接整帧，其余原样放行。
+int WINAPI hkSetDIBitsToDevice(HDC hdc, int xDest, int yDest, DWORD w, DWORD h,
+                               DWORD xSrc, DWORD ySrc, UINT startScan, UINT cLines,
+                               const void *bits, const BITMAPINFO *bmi, UINT usage)
+{
+	if (!faSetDIBitsToDevice) return 0;
+	if (bits && bmi && startScan == 0) {
+		const LONG fhRaw = bmi->bmiHeader.biHeight;
+		const int fh = static_cast<int>(fhRaw < 0 ? -fhRaw : fhRaw);
+		// 整幅一次给完才算整帧。带状刷新（cLines < 高度）交给宿主自己画。
+		if (fh > 0 && static_cast<int>(cLines) >= fh &&
+		    GuardWindow::TryScaleRenderDib(hdc, xDest, yDest,
+		                                   static_cast<int>(w), static_cast<int>(h),
+		                                   bits, bmi, usage, SRCCOPY))
+			return fh;
+	}
+	return faSetDIBitsToDevice(hdc, xDest, yDest, w, h, xSrc, ySrc, startScan, cLines, bits, bmi, usage);
+}
+
+int WINAPI hkStretchDIBits(HDC hdc, int xDest, int yDest, int destW, int destH,
+                           int xSrc, int ySrc, int srcW, int srcH, const void *bits,
+                           const BITMAPINFO *bmi, UINT usage, DWORD rop)
+{
+	if (!faStretchDIBits) return 0;
+	if (bits && bmi && rop == SRCCOPY && xSrc == 0 && ySrc == 0) {
+		const LONG fhRaw = bmi->bmiHeader.biHeight;
+		const int fh = static_cast<int>(fhRaw < 0 ? -fhRaw : fhRaw);
+		// 源矩形覆盖整幅、目标还是 1:1：和 BitBlt 那条同样的形状。
+		if (fh > 0 && srcW == static_cast<int>(bmi->bmiHeader.biWidth) && srcH == fh &&
+		    GuardWindow::TryScaleRenderDib(hdc, xDest, yDest, destW, destH,
+		                                   bits, bmi, usage, rop))
+			return destH;
+	}
+	return faStretchDIBits(hdc, xDest, yDest, destW, destH, xSrc, ySrc, srcW, srcH,
+	                       bits, bmi, usage, rop);
 }
 
 BOOL WINAPI hkPrintWindow(HWND hwnd, HDC hdcBlt, UINT nFlags)

@@ -23,6 +23,13 @@ HRESULT WINAPI hkDwmEnableComposition(UINT uCompositionAction);
 BOOL WINAPI hkPrintWindow(HWND hwnd, HDC hdcBlt, UINT nFlags);
 int  WINAPI hkGetDIBits(HDC hdc, HBITMAP hbm, UINT start, UINT cLines, LPVOID lpvBits, LPBITMAPINFO lpbmi, UINT usage);
 BOOL WINAPI hkStretchBlt(HDC hdcDest, int xDest, int yDest, int wDest, int hDest, HDC hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, DWORD rop);
+// 不走内存 DC 的两条贴图路径（只给强制窗口化装）。见 TryScaleRenderDib。
+int  WINAPI hkSetDIBitsToDevice(HDC hdc, int xDest, int yDest, DWORD w, DWORD h,
+                                DWORD xSrc, DWORD ySrc, UINT startScan, UINT cLines,
+                                const void *bits, const BITMAPINFO *bmi, UINT usage);
+int  WINAPI hkStretchDIBits(HDC hdc, int xDest, int yDest, int destW, int destH,
+                            int xSrc, int ySrc, int srcW, int srcH, const void *bits,
+                            const BITMAPINFO *bmi, UINT usage, DWORD rop);
 LONG WINAPI hkChangeDisplaySettingsW(DEVMODEW* lpDevMode, DWORD dwFlags);
 HDESK WINAPI hkOpenDesktopA(LPCSTR lpszDesktop, DWORD dwFlags, BOOL fInherit, ACCESS_MASK dwDesiredAccess);
 HDESK WINAPI hkOpenInputDesktop(DWORD dwFlags,BOOL fInherit, ACCESS_MASK dwDesiredAccess);
@@ -41,4 +48,8 @@ namespace GuardWindow {
     // 调用方（Hook_BitBlt）直接返回，不再走原来的贴图。定义在 GuardWindow.cpp。
     bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy,
                             HDC hdcSrc, int x1, int y1, DWORD rop);
+    // 同一件事，给「不建内存 DC、直接把解码好的 DIB 糊到窗口上」的产品用。
+    // 只认整帧；局部块原样放行。命中返回 true，调用方直接返回成功。
+    bool TryScaleRenderDib(HDC hdcDest, int x, int y, int cx, int cy,
+                           const void *bits, const BITMAPINFO *bmi, UINT usage, DWORD rop);
 }
