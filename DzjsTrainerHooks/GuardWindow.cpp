@@ -1129,23 +1129,27 @@ static void VEduCaptionGlyph(HDC dc, RECT r, int kind, COLORREF color, int dpi, 
 	}
 	else if (kind == 1) {
 		if (full) {
-			// 全屏状态下画「还原」：两个叠着的小方框。
-			Rectangle(dc, cx - s, cy - s + 2, cx + s - 2, cy + s + 1);
-			MoveToEx(dc, cx - s + 2, cy - s + 2, NULL);
-			LineTo(dc, cx - s + 2, cy - s);
+			// 全屏状态下画「还原」：两个同尺寸小方框错开叠放，前框在左下、画完整，
+			// 后框只露上边和右边 —— 它左下的两条边被前框压着，画出来会叠成一条粗线。
+			// 原来两个框一大一小、前框还缺下边左段，看着像一个框套着半个框。
+			MoveToEx(dc, cx - s + 2, cy - s, NULL);
 			LineTo(dc, cx + s + 1, cy - s);
 			LineTo(dc, cx + s + 1, cy + s - 2);
-			LineTo(dc, cx + s - 2, cy + s - 2);
+			Rectangle(dc, cx - s, cy - s + 2, cx + s - 1, cy + s + 1);
 		}
 		else {
 			Rectangle(dc, cx - s, cy - s, cx + s + 1, cy + s + 1);
 		}
 	}
 	else {
+		// 两条对角线要盖住同一段区间，叉才是对称的。GDI 的 LineTo 不含终点像素，
+		// 所以「倒着画」的那条（从左下往右上收）得补到 cx-s-1 才对得上：
+		// 原来两条都写 +1，一条覆盖 [cx-s, cx+s]，另一条只到 [cx-s+2, cx+s]，
+		// 左下一个角短两像素，看着就是叉画歪了。
 		MoveToEx(dc, cx - s, cy - s, NULL);
 		LineTo(dc, cx + s + 1, cy + s + 1);
 		MoveToEx(dc, cx + s, cy - s, NULL);
-		LineTo(dc, cx - s + 1, cy + s + 1);
+		LineTo(dc, cx - s - 1, cy + s + 1);
 	}
 	SelectObject(dc, oldBrush);
 	SelectObject(dc, oldPen);
