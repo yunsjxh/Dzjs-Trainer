@@ -117,6 +117,15 @@ const HookSpec kFullSet[] = {
 	// 伽卡他卡（Smonitor.exe）注入后两分钟静默消失，日志里一条记录都没有、
 	// 也没有卸载调用。加这一条不是为了拦，是为了下次能写出「谁让它退的、退出码多少」。
 	HOOK_ITEM(63, Process, "ExitProcess",               faExitProcess,               hkExitProcess,               hk63),
+	// ---- hk64：跨进程藏桌面 --------------------------------------------------
+	// 同步的 ShowWindow 要等对方窗口线程，跨进程隐藏别人的桌面更常走这一条。
+	// 「小窗后面一片黑」就是桌面被藏了，这条以前完全没设防。
+	HOOK_IF_ORIGINAL(64, Window, "ShowWindowAsync",     faShowWindowAsync,           hkShowWindowAsync,           hk64),
+	// ---- hk65：64 位宿主的样式入口 --------------------------------------------
+	// SetWindowLongPtrW 在 x64 上是独立导出，SetWindowLongW 拦不到它。宿主恢复
+	// 自己那套样式（WS_POPUP / WS_EX_TOOLWINDOW，没有 WS_THICKFRAME）走的正是这条，
+	// 结果就是边框忽有忽无、拖不动。32 位没有这个导出，InstallIfOriginal 自动跳过。
+	HOOK_IF_ORIGINAL(65, Window, "SetWindowLongPtrW",   faSetWindowLongPtrW,         hkSetWindowLongPtrW,         hk65),
 };
 
 const size_t kFullSetCount = sizeof(kFullSet) / sizeof(kFullSet[0]);

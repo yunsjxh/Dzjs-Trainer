@@ -164,13 +164,38 @@ static void VBalanceShowCursor(fnShowCursor p)
 		if (p(TRUE) >= 0) break;
 }
 
+// IDC_ARROW 是系统共享资源，句柄进程内固定，取一次留着就行。伽卡他卡在
+// 消息循环里每帧都 SetCursor(NULL)，一次 LoadCursor 看着不贵，乘上每秒几十次
+// 就够看了 —— 何况这调用点本来就在热路径上。
+static HCURSOR VArrowCursor()
+{
+	static HCURSOR s_arrow = NULL;
+	HCURSOR a = s_arrow;
+	if (!a) {
+		a = LoadCursorW(NULL, IDC_ARROW);
+		s_arrow = a;
+	}
+	return a;
+}
+
+// 「挡下来」的日志按调用点采样。前 24 条全记，之后每 256 条记一条，带上累计次数。
+// 全局计数不够用：SetCursor 这类每帧一次的调用会很快吃满 VRecordBlock 的 500 条额度，
+// 之后整份日志都按 1/100 采样，反而把别的记录点一起稀释了。
+static LONG VCursorBlockTick()
+{
+	static volatile LONG total = 0;
+	const LONG n = InterlockedIncrement(&total);
+	if (n <= 24 || (n % 256) == 0) return n;
+	return 0;
+}
+
 // 藏光标还有一条路：SetCursor(NULL) 把形状清掉。清掉之后宿主往往不再调
 // SetCursor —— 它只在自己那套 WM_SETCURSOR 里补，而那时轮次已经过去了。
 // 所以「挡掉」还不够，得在同一个线程里把箭头塞回去。
 static void VRestoreArrowCursor()
 {
 	if (!faSetCursor) return;
-	HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
+	HCURSOR arrow = VArrowCursor();
 	if (arrow) faSetCursor(arrow);
 }
 
@@ -224,12 +249,13 @@ HCURSOR WINAPI hkSetCursor(HCURSOR hCursor)
 	VTraceHook(L"hkSetCursor");
 	if (!keepCursorVisible || !loaded) return faSetCursor(hCursor);
 	if (!hCursor) {
-		VRecordBlock(L"SetCursor", L"null blocked");
+		const LONG seen = VCursorBlockTick();
+		if (seen) VRecordBlock(L"SetCursor", L"null blocked #%ld", seen);
 		// 只挡不补等于什么都没做：指针在注入前可能已经是 NULL 了，这次挡掉
 		// 之后屏幕上照旧没有光标。顺手换回箭头，返回值仍然按「原光标」给。
 		HCURSOR previous = hCursor;
 		if (faSetCursor) {
-			HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
+			HCURSOR arrow = VArrowCursor();
 			if (arrow) previous = faSetCursor(arrow);
 		}
 		return previous;

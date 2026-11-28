@@ -147,6 +147,8 @@ void VNotifyWindowed(HWND hWnd, const WCHAR* cls, int fromW, int fromH, int toW,
 void VNotifyFullScreenAsk(const WCHAR* cls, bool allow, int cx, int cy);
 // 诊断用：把任意一行短文本送进主日志（hkb:diag）。异步，不阻塞调用方。
 void VNotifyDiag(const WCHAR* text);
+// 让主程序把帮助文档打开（被控窗口右键菜单里的「DzjsTrainer 帮助」）。
+void VNotifyShowHelp();
 // 告诉主程序「刚刚挡下了一次关机」。内部会起线程走 WM_COPYDATA，不阻塞调用方。
 void VNotifyShutdownBlocked(const wchar_t* api);
 // 只记录模式下的动作记录：按总量采样，避免热路径刷爆日志文件。
@@ -201,7 +203,10 @@ extern fnChangeDisplaySettingsW faChangeDisplaySettingsW;
 extern fnTDDeskCreateInstance faTDDeskCreateInstance;
 extern fnSetWindowLongA faSetWindowLongA;
 extern fnSetWindowLongW faSetWindowLongW;
+// x64 宿主改样式的真实入口。32 位没有这个导出，钩子自动跳过。
+extern fnSetWindowLongPtrW faSetWindowLongPtrW;
 extern fnShowWindow faShowWindow;
+extern fnShowWindowAsync faShowWindowAsync;
 // 光标与输入封锁（GuardInput.cpp）。allowControl 关着的时候一律不生效。
 extern fnShowCursor faShowCursor;
 extern fnClipCursor faClipCursor;
@@ -278,6 +283,10 @@ extern BOOL hk53, hk54, hk55, hk56, hk57;
 extern BOOL hk58, hk59, hk60, hk61, hk62;
 // hk63：ExitProcess。只记录 —— 宿主闪退时要能看出是它自己退的，还是被谁结束的。
 extern BOOL hk63;
+// hk64：ShowWindowAsync。跨进程藏桌面的那条路，见 hkShowWindowAsync。
+extern BOOL hk64;
+// hk65：SetWindowLongPtrW。64 位宿主改样式只走这一条。
+extern BOOL hk65;
 
 extern volatile LONG inputHookLogCount;
 extern volatile LONG captureHelperProcessLogCount;

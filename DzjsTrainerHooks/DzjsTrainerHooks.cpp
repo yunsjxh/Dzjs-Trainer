@@ -55,7 +55,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261128-1020-ownwindow";
+static const wchar_t kBuildTag[] = L"20261128-1745-generic";
 
 #define DirectorySeparatorChar L'\\'
 #define AltDirectorySeparatorChar  L'/'
@@ -232,7 +232,9 @@ fnChangeDisplaySettingsW faChangeDisplaySettingsW = NULL;
 fnTDDeskCreateInstance faTDDeskCreateInstance = NULL;
 fnSetWindowLongA faSetWindowLongA = NULL;
 fnSetWindowLongW faSetWindowLongW = NULL;
+fnSetWindowLongPtrW faSetWindowLongPtrW = NULL;
 fnShowWindow faShowWindow = NULL;
+fnShowWindowAsync faShowWindowAsync = NULL;
 fnShowCursor faShowCursor = NULL;
 fnClipCursor faClipCursor = NULL;
 fnSetCursorPos faSetCursorPos = NULL;
@@ -296,6 +298,46 @@ static LONG WINAPI VTrainerUnhandledException(EXCEPTION_POINTERS* info)
 		VDebugLog(L"unhandled exception code=0x%08X flags=0x%X pid=%lu",
 			info->ExceptionRecord->ExceptionCode, info->ExceptionRecord->ExceptionFlags,
 			GetCurrentProcessId());
+		// 崩溃报告写在宿主自己的目录里，出事时常常只拷回来这一份主日志。把能定案的
+		// 几项也镜像进来：这次是读还是写、访问了哪个地址、栈指针在哪、外层是谁调的。
+		const EXCEPTION_RECORD* er = info->ExceptionRecord;
+		const CONTEXT* ctx = info->ContextRecord;
+		const unsigned long long p0 = er->NumberParameters > 0
+			? (unsigned long long)er->ExceptionInformation[0] : 0ull;
+		const unsigned long long p1 = er->NumberParameters > 1
+			? (unsigned long long)er->ExceptionInformation[1] : 0ull;
+#ifdef _M_IX86
+		VDebugLog(L"crash detail write=%llu access=0x%llX eip=%p esp=%p ebp=%p",
+			p0, p1,
+			ctx ? (PVOID)(ULONG_PTR)ctx->Eip : NULL,
+			ctx ? (PVOID)(ULONG_PTR)ctx->Esp : NULL,
+			ctx ? (PVOID)(ULONG_PTR)ctx->Ebp : NULL);
+		if (ctx) {
+			DWORD frame = ctx->Ebp;
+			for (int i = 0; i < 8 && frame >= 0x10000; ++i) {
+				DWORD ret = 0;
+				DWORD next = 0;
+				__try {
+					ret = *(const DWORD*)(frame + 4);
+					next = *(const DWORD*)frame;
+				}
+				__except (EXCEPTION_EXECUTE_HANDLER) {
+					break;
+				}
+				if (ret < 0x10000) break;
+				VLogAddressModule(L"crash frame", (PVOID)(ULONG_PTR)ret);
+				// 帧指针只许往上走：往下就是环，立刻停。
+				if (next <= frame) break;
+				frame = next;
+			}
+		}
+#else
+		VDebugLog(L"crash detail write=%llu access=0x%llX rip=%p rsp=%p rbp=%p",
+			p0, p1,
+			ctx ? (PVOID)(ULONG_PTR)ctx->Rip : NULL,
+			ctx ? (PVOID)(ULONG_PTR)ctx->Rsp : NULL,
+			ctx ? (PVOID)(ULONG_PTR)ctx->Rbp : NULL);
+#endif
 	}
 	if (g_prevExceptionFilter) return g_prevExceptionFilter(info);
 	return EXCEPTION_CONTINUE_SEARCH;
@@ -460,6 +502,10 @@ BOOL hk53 = 0, hk54 = 0, hk55 = 0, hk56 = 0, hk57 = 0;
 BOOL hk58 = 0, hk59 = 0, hk60 = 0, hk61 = 0, hk62 = 0;
 // hk63：ExitProcess（只记录）。
 BOOL hk63 = 0;
+// hk64：ShowWindowAsync。
+BOOL hk64 = 0;
+// hk65：SetWindowLongPtrW（x64 宿主改样式的真实入口）。
+BOOL hk65 = 0;
 
 volatile LONG jpegHookAttempted = 0;
 volatile LONG jpegHookLogPending = 0;
@@ -470,6 +516,8 @@ volatile LONG frameReplacementLogWidth = 0;
 volatile LONG frameReplacementLogHeight = 0;
 volatile LONG frameReplacementLogStride = 0;
 volatile LONG debugLogWriting = 0;
+// 持闸的那一刻（GetTickCount，毫秒）。用来判断闸是不是卡死了 —— 见 VDebugLog。
+static volatile DWORD debugLogGateTick = 0;
 volatile LONG inputHookLogCount = 0;
 volatile LONG captureHelperProcessLogCount = 0;
 volatile LONG bitBltCallCount = 0;
@@ -497,7 +545,19 @@ struct CommandContext
 void VDebugLog(const wchar_t* str, ...)
 {
 	if (InterlockedCompareExchange(&debugLogWriting, 1, 0) != 0)
-		return;
+	{
+		// 闸被别人占着就丢这条 —— 但**不能永远丢**。WriteFile 卡在杀软的文件
+		// 扫描上、或者持闸的线程正好崩在半路，闸就永远停在 1：之后的日志一行
+		// 都不写，连心跳都停，现场看着像「进程死了」。超过两秒强制收回。
+		const DWORD held = debugLogGateTick;
+		if (held && GetTickCount() - held > 2000)
+			InterlockedExchange(&debugLogWriting, 0);
+		else
+			return;
+		if (InterlockedCompareExchange(&debugLogWriting, 1, 0) != 0)
+			return;
+	}
+	debugLogGateTick = GetTickCount();
 
 	if (debugLogPath[0] == L'\0')
 	{
@@ -1880,6 +1940,13 @@ void VNotifyDiag(const WCHAR* text)
 	VNotifyLine(L"hkb:diag:%s", text ? text : L"-");
 }
 
+// 被控窗口右键菜单里的「DzjsTrainer 帮助」：还是走老菜单那条 hkb:showhelp，
+// 主程序收到后打开帮助文档。
+void VNotifyShowHelp()
+{
+	VSendMessageBack(L"hkb:showhelp", hWndMsgCenter);
+}
+
 void VNotifyWindowed(HWND hWnd, const WCHAR* cls, int fromW, int fromH, int toW, int toH)
 {
 	UNREFERENCED_PARAMETER(hWnd);
@@ -3113,7 +3180,11 @@ void VInstallHooks(VirusMode mode) {
 	famouse_event = (fnmouse_event)GetProcAddress(hUser32, "mouse_event");
 	faSetWindowLongA = (fnSetWindowLongA)GetProcAddress(hUser32, "SetWindowLongA");
 	faSetWindowLongW = (fnSetWindowLongW)GetProcAddress(hUser32, "SetWindowLongW");
+	// 32 位 user32 没有这个导出（SetWindowLongPtrW 只是宏），取不到就保持 NULL，
+	// 注册表里那条用 InstallIfOriginal，会自动跳过。
+	faSetWindowLongPtrW = (fnSetWindowLongPtrW)GetProcAddress(hUser32, "SetWindowLongPtrW");
 	faShowWindow = (fnShowWindow)GetProcAddress(hUser32, "ShowWindow");
+	faShowWindowAsync = (fnShowWindowAsync)GetProcAddress(hUser32, "ShowWindowAsync");
 	faShowCursor = (fnShowCursor)GetProcAddress(hUser32, "ShowCursor");
 	faClipCursor = (fnClipCursor)GetProcAddress(hUser32, "ClipCursor");
 	faSetCursorPos = (fnSetCursorPos)GetProcAddress(hUser32, "SetCursorPos");
@@ -3289,7 +3360,9 @@ void VInstallHooks(VirusMode mode) {
 		// 电子教室宿主在「禁止教师看屏」时也要装 BitBlt：它们的抓屏就是裸 BitBlt，
 		// 假桌面只能拦住 GetDesktopWindow / CreateDCW 这两条，GetDC(NULL) 拦不住。
 	const bool needFrameHooks = !g_skipFrameHooks && (g_VideoProps.m_EnableModifyVideoStream
-		|| (g_eduHost && whitePreviewOnly));
+		|| (g_eduHost && whitePreviewOnly)
+		// 强制窗口化：自绘滚动框的产品（伽卡他卡）要借 BitBlt 把整帧改成缩放贴图。
+		|| forceWindowed);
 	if (g_customHost && needFrameHooks && !g_customHookMinimal)
 		VEnsureFrameReplacementHooks();
 
@@ -3341,7 +3414,10 @@ static void VEnsureFrameReplacementHooks()
 		return;
 	}
 	const bool needBitBlt = g_VideoProps.m_EnableModifyVideoStream
-		|| (g_eduHost && whitePreviewOnly);
+		|| (g_eduHost && whitePreviewOnly)
+		// 强制窗口化要借这张钩子把「整帧 1:1 贴进渲染子窗口」改成缩放贴图 ——
+		// 伽卡他卡那类自己画滚动框的产品，只改窗口尺寸画面是不缩的。
+		|| forceWindowed;
 	if (needBitBlt && fpBitBlt && !hk41)
 		hk41 = VSetHookLogged(L"BitBlt(video-modify)", (PVOID*)&fpBitBlt, (PVOID)Hook_BitBlt);
 }
@@ -4379,6 +4455,11 @@ BOOL WINAPI Hook_BitBlt(HDC hdc, int x, int y, int cx, int cy,
 	// 线程内重入保护:同一线程递归调用 BitBlt 直接透传,避免自嵌套死循环。
 	if (bitBltHookActive)
 		return fpBitBlt(hdc, x, y, cx, cy, hdcSrc, x1, y1, rop);
+
+	// 强制窗口化：宿主把整帧按 1:1 贴进渲染子窗口时，改写成缩放到客户区。
+	// 只在目标是记录在案的渲染子窗口时命中，其余（UI、双缓冲回贴）原样放行。
+	if (GuardWindow::TryScaleRenderBlit(hdc, x, y, cx, cy, hdcSrc, x1, y1, rop))
+		return TRUE;
 
 	// 快速路径:未启用视频流修改,或正在卸载 —— 纯透传,不做任何额外 GDI 调用,
 	// 把对进程内其它 BitBlt(UI 绘制等)的影响降到最低,避免无谓开销与潜在卡死。

@@ -147,8 +147,20 @@ typedef LONG (WINAPI  *fnSetWindowLongW)(
 	__in HWND hWnd,
 	__in int nIndex,
 	__in LONG dwNewLong);
+// 64 位进程改样式走的是 SetWindowLongPtrW，SetWindowLongW 只是 32 位的名字。
+// 不钩这一条，宿主的样式恢复在 x64 宿主上就完全拦不住。
+typedef LONG_PTR(WINAPI *fnSetWindowLongPtrW)(
+	__in HWND hWnd,
+	__in int nIndex,
+	__in LONG_PTR dwNewLong);
 typedef HRESULT(__cdecl *fnTDAjustCreateInstance)(CLSID *rclsid, LPUNKNOWN pUnkOuter, DWORD dwClsContext, IID *riid, LPVOID *ppv);
 typedef BOOL (WINAPI *fnShowWindow)(
+	_In_ HWND hWnd,
+	_In_ int nCmdShow);
+// 跨进程 ShowWindow 要等对方窗口线程处理，会阻塞调用方。所以「藏别人的桌面」这件事
+// 更常走 ShowWindowAsync —— 它投递完就返回。这条以前没钩，桌面的 SW_HIDE 从这里
+// 溜过去，日志里一点痕迹都不留。
+typedef BOOL (WINAPI *fnShowWindowAsync)(
 	_In_ HWND hWnd,
 	_In_ int nCmdShow);
 // 光标与输入封锁。极域锁键鼠不只靠 SetWindowsHookEx：ShowCursor(FALSE) 把光标
@@ -305,6 +317,10 @@ LONG WINAPI hkSetWindowLongW(
 	__in HWND hWnd,
 	__in int nIndex,
 	__in LONG dwNewLong);
+LONG_PTR WINAPI hkSetWindowLongPtrW(
+	__in HWND hWnd,
+	__in int nIndex,
+	__in LONG_PTR dwNewLong);
 BOOL WINAPI hkShowWindow(
 	_In_ HWND hWnd,
 	_In_ int nCmdShow);

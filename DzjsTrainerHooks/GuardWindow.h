@@ -10,6 +10,7 @@ BOOL WINAPI hkBringWindowToTop(HWND hWnd);
 LONG WINAPI hkSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong);
 LONG WINAPI hkSetWindowLongW(HWND hWnd, int nIndex, LONG dwNewLong);
 BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow);
+BOOL WINAPI hkShowWindowAsync(HWND hWnd, int nCmdShow);
 BOOL WINAPI hkEnableMenuItem(HMENU hMenu, UINT uIDEnableItem, UINT uEnable);
 DWORD WINAPI hkSetClassLongA(HWND hWnd, int nIndex, LONG dwNewLong);
 DWORD WINAPI hkSetClassLongW(HWND hWnd, int nIndex, LONG dwNewLong);
@@ -36,4 +37,8 @@ namespace GuardWindow {
     bool IsScreenCaptureInto(HDC src, HDC dest);
     // GetDIBits 专用：hdc 只是格式上下文，像素来自 hbm，所以要按位图尺寸把关。
     bool IsScreenDibSource(HDC hdc, HBITMAP hbm);
+    // 把「整帧 1:1 贴进渲染子窗口」改写成「整帧缩放到客户区」。命中返回 true，
+    // 调用方（Hook_BitBlt）直接返回，不再走原来的贴图。定义在 GuardWindow.cpp。
+    bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy,
+                            HDC hdcSrc, int x1, int y1, DWORD rop);
 }
