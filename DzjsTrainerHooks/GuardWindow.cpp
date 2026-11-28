@@ -237,6 +237,8 @@ static void VEduTrackWindow(HWND hWnd, int cx, int cy, int srcW = 0, int srcH = 
 		g_eduTracked[slot].pinW = 0;
 		g_eduTracked[slot].pinH = 0;
 		g_eduTracked[slot].pinHits = 0;
+		// 新窗口，缩放从正常档开始：上一个窗口留下的降档不该算到它头上。
+		InterlockedExchange(&g_eduScaleOff, 0);
 		orphanBar = g_eduTracked[slot].capBar;
 		g_eduTracked[slot].capBar = NULL;
 	}
@@ -766,6 +768,8 @@ static bool g_dragProxyReady = false;
 static bool g_dragProxyTried = false;
 
 static const UINT_PTR kEduDragSubclassId = 0x4A54;  // 'JT'
+// 「这层子类已经装过」的标记。挂在窗口属性上，比再调一次 SetWindowSubclass 便宜。
+static const WCHAR kEduDragPropName[] = L"DzjsTrainerDragProxy";
 
 static HWND  g_dragHwnd = NULL;
 static POINT g_dragCursor = {};   // 按下时的屏幕坐标
@@ -849,9 +853,8 @@ static int VEduEdgeHitTest(HWND parent, LPARAM screenPt)
 // 这一点是不是该归父窗口管。lParam 按 WM_NCHITTEST 的约定给屏幕坐标。
 static bool VEduEdgeBelongsToParent(HWND child, LPARAM screenPt)
 {
-	// 边缘让路默认关：它挂在鼠标移动的热路径上，让路之后父窗口的命中测试要
-	// 从头再跑一遍，是这条链上最容易重入的地方。边框改由标题条自己转发
-	// （见 VEduForwardNcButton），那条路只碰我们自己的窗口。
+	// 只对窗口四周那一圈让路，画面中部的点击照常留在渲染层。
+	// 让路之后父窗口的命中测试要再跑一遍，所以判得越早越省。
 	if (!forceWindowed || !edgeResizeKid || !child) return false;
 	HWND parent = GetParent(child);
 	if (!parent || !VEduIsTracked(parent)) return false;
@@ -1636,8 +1639,12 @@ static void VEduInstallDragProxy(HWND hWnd)
 	if (!hWnd) return;
 	VEduLoadDragProxy();
 	if (!g_dragProxyReady) return;
+	// 装过就不要再摘了重装：VEduTickOnOwner 每 60ms 会走到这里，而
+	// SetWindowSubclass 对同一个 (proc,id) 返回 FALSE，下面那一步就变成先摘后装 ——
+	// 窗口在这中间没有子类过程，命中测试和钉尺寸全都漏掉，还白花两次全局锁。
+	if (GetPropW(hWnd, kEduDragPropName)) return;
 	if (!pSetWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId, 0)) {
-		// 同一个 id 已经装过：先摘掉再装，保证过程是最新的。
+		// 别的路径装过同一个 id：摘掉重装一次。
 		pRemoveWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId);
 		if (!pSetWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId, 0)) {
 			// 跨线程子类化有可能被拒。拒了就没有命中测试和钉位置，边框照样拖不动，
@@ -1646,13 +1653,17 @@ static void VEduInstallDragProxy(HWND hWnd)
 			if (InterlockedIncrement(&s_fail) <= 6)
 				VDebugLog(L"drag proxy failed hwnd=%p owner=%lu self=%lu err=%lu",
 					hWnd, GetWindowThreadProcessId(hWnd, NULL), GetCurrentThreadId(), GetLastError());
+			return;
 		}
 	}
+	SetPropW(hWnd, kEduDragPropName, reinterpret_cast<HANDLE>(1));
 }
 
 static void VEduRemoveDragProxy(HWND hWnd)
 {
-	if (!hWnd || !g_dragProxyReady) return;
+	if (!hWnd) return;
+	RemovePropW(hWnd, kEduDragPropName);
+	if (!g_dragProxyReady) return;
 	pRemoveWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId);
 }
 
@@ -2305,6 +2316,31 @@ bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, i
 		if (sw <= 0 || sh <= 0) return false;
 	}
 
+	// 帧预算。StretchBlt 是纯 CPU 的：1718x918 缩到 779x584 一次 30-200ms，而宿主
+	// 一帧里不止贴一刀（整幅 + 若干脏矩形）。全做下来绘制线程被吃满，整台机器跟着卡。
+	// 大块按目标尺寸限帧：正常 33ms（30fps 上限），连续几次超过 120ms 之后降到 200ms
+	// （5fps）。被挡下的这一帧返回 true 但什么都不画 —— 窗口留着上一帧，画面滞一点，
+	// 系统不卡。小块（脏矩形）开销只有零点几毫秒，不挡，否则画面会冻住不更新。
+	static volatile LONG s_lastTick = 0;
+	static volatile LONG s_lastCw = 0;
+	static volatile LONG s_lastCh = 0;
+	static volatile LONG s_slowCount = 0;
+	static volatile LONG s_slowMode = 0;
+	if (s_lastCw != cw || s_lastCh != ch) {
+		// 目标尺寸变了（用户刚拖完边框）：从正常档重新试，别带着上次的降档。
+		InterlockedExchange(&s_lastCw, cw);
+		InterlockedExchange(&s_lastCh, ch);
+		InterlockedExchange(&s_slowCount, 0);
+		InterlockedExchange(&s_slowMode, 0);
+	}
+	const bool bigFrame = (cx >= cw / 2 && cy >= ch / 2);
+	if (bigFrame) {
+		const LONG nowTick = static_cast<LONG>(GetTickCount());
+		const LONG frameGap = s_slowMode ? 200 : 33;
+		if (nowTick - s_lastTick < frameGap) return true;
+		InterlockedExchange(&s_lastTick, nowTick);
+	}
+
 	const int oldMode = SetStretchBltMode(hdcDest, COLORONCOLOR);
 	const DWORD costStart = GetTickCount();
 	const BOOL ok = faStretchBlt
@@ -2312,16 +2348,16 @@ bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, i
 		: StretchBlt(hdcDest, dx, dy, dw, dh2, hdcSrc, sx, sy, sw, sh, SRCCOPY);
 	SetStretchBltMode(hdcDest, oldMode);
 	const DWORD costMs = GetTickCount() - costStart;
-	// 连着几次都超过 40ms 就别再缩了：这几帧已经够把宿主的心跳挤掉了。
-	static volatile LONG s_slow = 0;
-	if (costMs > 40) {
-		if (InterlockedIncrement(&s_slow) >= 5 && !g_eduScaleOff) {
-			InterlockedExchange(&g_eduScaleOff, 1);
-			VDebugLog(L"scale off: %lums per frame, 退回 1:1 以免拖垮宿主", costMs);
+	// 一帧超过 120ms 连着三次就降档（5fps），**不再永久关掉缩放** —— 以前那版一熔断
+	// 就再也没画面缩放，用户看到的就是「开头缩了，后面不缩了」。
+	if (costMs > 120) {
+		if (InterlockedIncrement(&s_slowCount) >= 3 && !s_slowMode) {
+			InterlockedExchange(&s_slowMode, 1);
+			VDebugLog(L"scale slow: %lums per frame, 降到 5fps", costMs);
 		}
 	}
-	else if (s_slow) {
-		InterlockedExchange(&s_slow, 0);
+	else if (costMs < 40) {
+		InterlockedExchange(&s_slowCount, 0);
 	}
 	static volatile LONG s_log = 0;
 	if (InterlockedIncrement(&s_log) <= 24) {
