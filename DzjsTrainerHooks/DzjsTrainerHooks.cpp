@@ -52,6 +52,11 @@
 // 强制窗口化后每隔一会儿看一眼窗口尺寸：用户手动拖过的按窗口类记下来。
 #define TIMER_WINDOWED_SAMPLE 10017
 
+// 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
+// 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
+// 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
+static const wchar_t kBuildTag[] = L"20261128-1110-safetitle2";
+
 #define DirectorySeparatorChar L'\\'
 #define AltDirectorySeparatorChar  L'/'
 #define VolumeSeparatorChar  L':'
@@ -690,8 +695,8 @@ void VCrashReportWrite(EXCEPTION_POINTERS* info)
 {
 	__try {
 		VCrashLine(L"===== crash begin =====");
-		VCrashLine(L"build=20261128-0950-crashlog customHost=%d eduHost=%d videoModify=%d skipDisplay=%d skipFrame=%d",
-			g_customHost ? 1 : 0, g_eduHost ? 1 : 0,
+		VCrashLine(L"build=%s customHost=%d eduHost=%d videoModify=%d skipDisplay=%d skipFrame=%d",
+			kBuildTag, g_customHost ? 1 : 0, g_eduHost ? 1 : 0,
 			g_VideoProps.m_EnableModifyVideoStream ? 1 : 0,
 			g_skipDisplayHooks ? 1 : 0, g_skipFrameHooks ? 1 : 0);
 		if (!info || !info->ExceptionRecord) {
@@ -935,7 +940,7 @@ void VRunMain() {
 		mainIniPath, allowMonitor, whitePreviewOnly, allowAllRunOp, g_VideoProps.m_EnableModifyVideoStream);
 	// 构建标记：日志里有这一行才说明跑的是本次构建的 DLL。
 	// 排查"改了没生效"时先看它，省得在部署问题上兜圈子。
-	VDebugLog(L"hooks build=20261128-1045-safetitle");
+	VDebugLog(L"hooks build=%s", kBuildTag);
 	// 走 minimal 还是全量集，由上面两个标志决定；全量集会接管极域的窗口/进程/网络接口，
 	// 把它记下来，出问题时一眼能看出走的是哪条分支。
 	VDebugLog(L"hooks mode=%s", (whitePreviewOnly || g_VideoProps.m_EnableModifyVideoStream) ? L"minimal" : L"full");
