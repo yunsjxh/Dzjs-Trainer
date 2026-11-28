@@ -222,6 +222,7 @@ typedef BOOL (WINAPI *fnUnhookWindowsHookEx)(HHOOK hhk);
 typedef BOOL (WINAPI *fnPostMessageW)(__in_opt HWND hWnd, __in UINT Msg, __in WPARAM wParam, __in LPARAM lParam);
 typedef LRESULT (WINAPI *fnSendMessageW)(__in HWND hWnd, __in UINT Msg, __in WPARAM wParam, __in LPARAM lParam);
 typedef BOOL (WINAPI *fnTerminateProcess)(__in HANDLE hProcess,	__in UINT uExitCode);
+typedef VOID (WINAPI *fnExitProcess)(__in UINT uExitCode);
 typedef HRESULT (WINAPI *fnFilterConnectCommunicationPort)(LPCWSTR lpPortName, DWORD dwOptions, LPCVOID lpContext, WORD wSizeOfContext, LPSECURITY_ATTRIBUTES lpSecurityAttributes, HANDLE *hPort);
 typedef BOOL (WINAPI *fnBitBlt)(HDC hdc, int x, int y, int cx, int cy, HDC hdcSrc, int x1, int y1, DWORD rop);
 typedef BOOL (WINAPI *fnPrintWindow)(HWND hwnd, HDC hdcBlt, UINT nFlags);
@@ -350,6 +351,7 @@ BOOL WINAPI hkUnhookWindowsHookEx(HHOOK hhk);
 BOOL WINAPI hkPostMessageW(	__in_opt HWND hWnd,	__in UINT Msg,	__in WPARAM wParam,	__in LPARAM lParam);
 LRESULT WINAPI hkSendMessageW(	__in HWND hWnd,	__in UINT Msg,	__in WPARAM wParam,	__in LPARAM lParam);
 BOOL WINAPI hkTerminateProcess(__in HANDLE hProcess,	__in UINT uExitCode);
+VOID WINAPI hkExitProcess(__in UINT uExitCode);
 HRESULT WINAPI hkFilterConnectCommunicationPort(LPCWSTR lpPortName,	DWORD dwOptions,	LPCVOID lpContext,	WORD wSizeOfContext,	LPSECURITY_ATTRIBUTES lpSecurityAttributes,	HANDLE *hPort);
 BOOL WINAPI Hook_BitBlt(HDC hdc, int x, int y, int cx, int cy, HDC hdcSrc, int x1, int y1, DWORD rop);
 

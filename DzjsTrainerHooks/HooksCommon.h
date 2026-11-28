@@ -153,6 +153,8 @@ void VNotifyShutdownBlocked(const wchar_t* api);
 void VRecordHook(const wchar_t* name, const wchar_t* fmt, ...);
 // 与 VRecordHook 相同，但日志写「BLOCK ...」，表示这次真的挡下来了。
 void VRecordBlock(const wchar_t* name, const wchar_t* fmt, ...);
+// 把地址翻成所属模块的名字写进 debug 日志（ExitProcess / 未处理异常用）。
+void VLogAddressModule(const wchar_t* tag, PVOID address);
 // 视频流替换是否开启（g_VideoProps 定义在 DzjsTrainerHooks.cpp，guard 模块看不到它）。
 bool VVideoReplacementEnabled();
 extern bool doNotShowVirusWindow, forceDisableWatchDog;
@@ -239,6 +241,7 @@ extern fnUnhookWindowsHookEx faUnhookWindowsHookEx;
 extern fnPostMessageW faPostMessageW;
 extern fnSendMessageW faSendMessageW;
 extern fnTerminateProcess faTerminateProcess;
+extern fnExitProcess faExitProcess;
 extern fnFilterConnectCommunicationPort faFilterConnectCommunicationPort;
 
 extern bool loaded;
@@ -264,6 +267,8 @@ extern BOOL hk46, hk47, hk48, hk49, hk50, hk51, hk52;
 extern BOOL hk53, hk54, hk55, hk56, hk57;
 // hk58..hk62：底层 NtUser* 入口（win32u，Win7 退到 user32）。
 extern BOOL hk58, hk59, hk60, hk61, hk62;
+// hk63：ExitProcess。只记录 —— 宿主闪退时要能看出是它自己退的，还是被谁结束的。
+extern BOOL hk63;
 
 extern volatile LONG inputHookLogCount;
 extern volatile LONG captureHelperProcessLogCount;

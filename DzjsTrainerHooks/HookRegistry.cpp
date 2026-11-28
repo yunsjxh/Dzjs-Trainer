@@ -113,6 +113,10 @@ const HookSpec kFullSet[] = {
 	HOOK_IF_ORIGINAL(60, Input, "NtUserSetCursorPos",   faNtUserSetCursorPos,   hkNtUserSetCursorPos,   hk60),
 	HOOK_IF_ORIGINAL(61, Input, "NtUserBlockInput",     faNtUserBlockInput,     hkNtUserBlockInput,     hk61),
 	HOOK_IF_ORIGINAL(62, Input, "NtUserSetCursor",      faNtUserSetCursor,      hkNtUserSetCursor,      hk62),
+	// ---- hk63：退出留痕 ------------------------------------------------------
+	// 伽卡他卡（Smonitor.exe）注入后两分钟静默消失，日志里一条记录都没有、
+	// 也没有卸载调用。加这一条不是为了拦，是为了下次能写出「谁让它退的、退出码多少」。
+	HOOK_ITEM(63, Process, "ExitProcess",               faExitProcess,               hkExitProcess,               hk63),
 };
 
 const size_t kFullSetCount = sizeof(kFullSet) / sizeof(kFullSet[0]);

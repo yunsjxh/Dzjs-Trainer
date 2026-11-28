@@ -1,8 +1,24 @@
 ﻿#include "HooksCommon.h"
 #include "GuardProcess.h"
+#include <intrin.h>
 
 // ===== GuardProcess ============================================================
 // 从 DzjsTrainerHooks.cpp 机械迁出，函数体逐字节保持原样。
+
+// 把地址翻成模块名。排查「宿主自己没了」时，光有一个返回地址没用 ——
+// 得知道那一跳是从宿主自己、还是从某个系统 DLL 出来的。
+void VLogAddressModule(const wchar_t* tag, PVOID address)
+{
+	WCHAR path[MAX_PATH] = L"-";
+	HMODULE mod = NULL;
+	if (address && GetModuleHandleExW(
+		GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		reinterpret_cast<LPCWSTR>(address), &mod) && mod)
+	{
+		GetModuleFileNameW(mod, path, _countof(path));
+	}
+	VDebugLog(L"%s address=%p module=%s", tag, address, path);
+}
 
 BOOL WINAPI hkDeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, LPVOID lpInBuffer, DWORD nInBufferSize, LPVOID lpOutBuffer, DWORD nOutBufferSize, LPDWORD lpBytesReturned,  LPOVERLAPPED lpOverlapped) {
 	VTraceHook(L"hkDeviceIoControl");
@@ -475,12 +491,28 @@ UINT WINAPI hkWinExec(LPCSTR lpCmdLine, UINT uCmdShow) {
 BOOL WINAPI hkTerminateProcess(HANDLE hProcess, UINT uExitCode)
 {
 	VTraceHook(L"hkTerminateProcess");
+	// 结束自己的进程和「别人结束我」是两件事。前者一定要留痕：宿主闪退时日志
+	// 往往只剩一条心跳，看日志的人分不清是崩了、被杀了，还是它自己走的。
+	if (hProcess == GetCurrentProcess()) {
+		VLogAddressModule(L"TerminateProcess self", _ReturnAddress());
+		VDebugLog(L"TerminateProcess self exitCode=%u", uExitCode);
+	}
 	if (loaded && ProhibitKillProcess  && hProcess != GetCurrentProcess()) {
 		VRecordHook(L"TerminateProcess", L"handle=%p exitCode=%u", hProcess, uExitCode);
 		SetLastError(ERROR_ACCESS_DENIED);
 		return FALSE;
 	}
 	return faTerminateProcess(hProcess, uExitCode);
+}
+
+// ExitProcess 只记不拦。宿主决定退出时拦下来只会变成半死不活的进程，
+// 但「谁按的退出、退出码多少」是排查闪退唯一能拿到的东西。
+VOID WINAPI hkExitProcess(UINT uExitCode)
+{
+	VTraceHook(L"hkExitProcess");
+	VLogAddressModule(L"ExitProcess called", _ReturnAddress());
+	VDebugLog(L"ExitProcess code=%u pid=%lu", uExitCode, GetCurrentProcessId());
+	faExitProcess(uExitCode);
 }
 
 HRESULT WINAPI hkFilterConnectCommunicationPort(LPCWSTR lpPortName, DWORD dwOptions, LPCVOID lpContext, WORD wSizeOfContext, LPSECURITY_ATTRIBUTES lpSecurityAttributes, HANDLE * hPort)

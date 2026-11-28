@@ -263,10 +263,29 @@ fnUnhookWindowsHookEx faUnhookWindowsHookEx = NULL;
 fnPostMessageW  faPostMessageW = NULL;
 fnSendMessageW faSendMessageW = NULL;
 fnTerminateProcess faTerminateProcess = NULL;
+fnExitProcess faExitProcess = NULL;
 fnFilterConnectCommunicationPort faFilterConnectCommunicationPort = NULL;
 
 
 bool loaded = false;
+
+// 「闪退」的另一种死法是未处理异常：进程直接没了，我们的卸载逻辑一次都不会跑，
+// 日志停在最后一条心跳。这个过滤器只写日志，判断权还给宿主原来的那个。
+static LPTOP_LEVEL_EXCEPTION_FILTER g_prevExceptionFilter = NULL;
+static bool g_exceptionFilterSet = false;
+
+static LONG WINAPI VTrainerUnhandledException(EXCEPTION_POINTERS* info)
+{
+	if (info && info->ExceptionRecord)
+	{
+		VLogAddressModule(L"unhandled exception", info->ExceptionRecord->ExceptionAddress);
+		VDebugLog(L"unhandled exception code=0x%08X flags=0x%X pid=%lu",
+			info->ExceptionRecord->ExceptionCode, info->ExceptionRecord->ExceptionFlags,
+			GetCurrentProcessId());
+	}
+	if (g_prevExceptionFilter) return g_prevExceptionFilter(info);
+	return EXCEPTION_CONTINUE_SEARCH;
+}
 
 HHOOK g_hhook = NULL;
 
@@ -425,6 +444,8 @@ BOOL hk46 = 0, hk47 = 0, hk48 = 0, hk49 = 0, hk50 = 0, hk51 = 0, hk52 = 0;
 BOOL hk53 = 0, hk54 = 0, hk55 = 0, hk56 = 0, hk57 = 0;
 // hk58..hk62：同一批判据的底层导出（win32u / Win7 的 user32 NtUser*）。
 BOOL hk58 = 0, hk59 = 0, hk60 = 0, hk61 = 0, hk62 = 0;
+// hk63：ExitProcess（只记录）。
+BOOL hk63 = 0;
 
 volatile LONG jpegHookAttempted = 0;
 volatile LONG jpegHookLogPending = 0;
@@ -535,6 +556,12 @@ void VUnloadAll() {
 		// 极域锁过键鼠之后不会自己解：光标计数器可能停在负数、裁剪区可能还钉着。
 		// 卸载前先把这三样复位，不然「训练器退出了鼠标还是看不见」。
 		VRestoreInputState();
+		// 异常过滤器指向本 DLL 的代码，DLL 一卸载它就成了野指针 —— 之后宿主真
+		// 崩一下，跳过去就是二次崩溃，还看不出是谁干的。
+		if (g_exceptionFilterSet) {
+			SetUnhandledExceptionFilter(g_prevExceptionFilter);
+			g_exceptionFilterSet = false;
+		}
 		VCloseMsgCenter();
 		VCloseFuckDrivers();
 		{ VWndListGuard guard; jiYuWnds.clear(); }
@@ -635,6 +662,10 @@ void VLoad()
 }
 void VRunMain() {
 	VDebugLog(L"VRunMain begin");
+	if (!g_exceptionFilterSet) {
+		g_prevExceptionFilter = SetUnhandledExceptionFilter(VTrainerUnhandledException);
+		g_exceptionFilterSet = true;
+	}
 	VNotifyLine(L"hkb:diag:runmain-begin");
 	desktopWindow = GetDesktopWindow();
 
@@ -697,7 +728,7 @@ void VRunMain() {
 		mainIniPath, allowMonitor, whitePreviewOnly, allowAllRunOp, g_VideoProps.m_EnableModifyVideoStream);
 	// 构建标记：日志里有这一行才说明跑的是本次构建的 DLL。
 	// 排查"改了没生效"时先看它，省得在部署问题上兜圈子。
-	VDebugLog(L"hooks build=20261128-0110-cursor2");
+	VDebugLog(L"hooks build=20261128-0920-exitlog");
 	// 走 minimal 还是全量集，由上面两个标志决定；全量集会接管极域的窗口/进程/网络接口，
 	// 把它记下来，出问题时一眼能看出走的是哪条分支。
 	VDebugLog(L"hooks mode=%s", (whitePreviewOnly || g_VideoProps.m_EnableModifyVideoStream) ? L"minimal" : L"full");
@@ -2800,6 +2831,7 @@ void VInstallHooks(VirusMode mode) {
 	faPostMessageW = (fnPostMessageW)GetProcAddress(hUser32, "PostMessageW");
 	faSendMessageW = (fnSendMessageW)GetProcAddress(hUser32, "SendMessageW");
 	faTerminateProcess = (fnTerminateProcess)GetProcAddress(hKernel32, "TerminateProcess");
+	faExitProcess = (fnExitProcess)GetProcAddress(hKernel32, "ExitProcess");
 
 	raDeviceIoControl = (fnDeviceIoControl)GetProcAddress(hKernel32, "DeviceIoControl");
 	faCreateFileA = (fnCreateFileA)GetProcAddress(hKernel32, "CreateFileA");
