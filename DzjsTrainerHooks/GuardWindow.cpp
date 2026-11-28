@@ -99,6 +99,8 @@ static void VEduResetBackdrop();
 static void VEduToggleFullScreen(HWND hWnd);
 static HWND VEduCaptionOf(HWND parent);
 static int  VEduCaptionHeight(HWND hWnd);
+// 量画面本身的尺寸（客户区里铺满的那个渲染子窗口）。比例只能按它算。
+static bool VEduMeasureSource(HWND hWnd, int& sw, int& sh);
 
 // 「宿主自己的 WM_SIZE 已经跑完了，现在可以摆渲染子窗口」。子类过程在宿主窗口
 // 过程**之前**跑，所以收到 WM_SIZE 时宿主还没把画面铺回去，当场摆会被它覆盖；
@@ -201,7 +203,10 @@ LONG VEduMergeTrackedStyle(HWND hWnd, int nIndex, LONG want)
 		want &= ~(WS_CAPTION | WS_MAXIMIZE);
 	}
 	else if (nIndex == GWL_EXSTYLE) {
-		want = (want & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW;
+		// 任务栏上只留主程序那一个按钮：广播窗口设成工具窗口就不再单独占一条，
+		// 视觉上跟主程序的图标并成一个。TOOLWINDOW 只影响任务栏和 Alt+Tab，
+		// 最小化、系统菜单都不依赖它（自绘标题条那几个按钮自己处理）。
+		want = (want & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
 	}
 	return want;
 }
@@ -247,9 +252,17 @@ static void VEduTrackWindow(HWND hWnd, int cx, int cy, int srcW = 0, int srcH = 
 	g_eduTracked[slot].cx = cx;
 	g_eduTracked[slot].cy = cy;
 	// 源比例只记第一次：窗口化之后尺寸会一直变，比例不能跟着变。
+	// 优先量渲染子窗口 —— 传进来的 srcW/srcH 是「窗口化之前的窗口矩形」，含边框，
+	// 而且头一次窗口化时它可能还是宿主给的中间态（正方形就是这么来的）。
 	if (g_eduTracked[slot].srcW <= 0 || g_eduTracked[slot].srcH <= 0) {
-		g_eduTracked[slot].srcW = srcW;
-		g_eduTracked[slot].srcH = srcH;
+		int mw = 0, mh = 0;
+		if (VEduMeasureSource(hWnd, mw, mh)) {
+			g_eduTracked[slot].srcW = mw;
+			g_eduTracked[slot].srcH = mh;
+		} else {
+			g_eduTracked[slot].srcW = srcW;
+			g_eduTracked[slot].srcH = srcH;
+		}
 	}
 	g_eduTracked[slot].tick = GetTickCount64();
 	ReleaseSRWLockExclusive(&g_eduWinLock);
@@ -402,6 +415,38 @@ static bool VEduKidPinBudgetOk(HWND kid)
 	}
 	ReleaseSRWLockExclusive(&g_eduWinLock);
 	return ok;
+}
+
+// 画面本身的尺寸：客户区里铺满的那个渲染子窗口。窗口化之前它还是 1:1 原尺寸，
+// 这时候量最准。
+//
+// 不能拿窗口矩形当比例。它含边框（1718×918 这种），头一次窗口化时甚至可能还是
+// 宿主给的中间态 —— 用户看到「一上来是个正方形窗口」，就是比例从这里取的。
+static bool VEduMeasureSource(HWND hWnd, int& sw, int& sh)
+{
+	if (!hWnd) return false;
+	RECT cr = {};
+	if (!GetClientRect(hWnd, &cr)) return false;
+	const int cw = static_cast<int>(cr.right - cr.left);
+	const int ch = static_cast<int>(cr.bottom - cr.top);
+	if (cw < 64 || ch < 64) return false;
+	int bw = 0, bh = 0;
+	for (HWND k = GetWindow(hWnd, GW_CHILD); k; k = GetWindow(k, GW_HWNDNEXT)) {
+		RECT kr = {};
+		if (!GetWindowRect(k, &kr)) continue;
+		const int kw = static_cast<int>(kr.right - kr.left);
+		const int kh = static_cast<int>(kr.bottom - kr.top);
+		// 只认铺满客户区的：渲染层、全屏遮罩都长这样；按钮、工具栏不够大。
+		if (kw < cw * 8 / 10 || kh < ch * 6 / 10) continue;
+		if (static_cast<long long>(kw) * kh > static_cast<long long>(bw) * bh) {
+			bw = kw;
+			bh = kh;
+		}
+	}
+	if (bw < 64 || bh < 64) return false;
+	sw = bw;
+	sh = bh;
+	return true;
 }
 
 // 查这个窗口的源宽高比。广播画面是按客户区拉伸渲染的，窗口比例一变画面就变形。
@@ -716,12 +761,13 @@ static void VEduWindowedRect(HWND hWnd, int& x, int& y, int& cx, int& cy)
 	// 宽高比跟着广播画面走。按工作区百分比直接摆出来的窗口一般不是画面的比例，
 	// 缩放贴图铺进去会把鹰拉扁 —— 这里以宽度为准重算高度（扣掉标题条那一截）。
 	int sw = 0, sh = 0;
-	if (!VEduSourceAspect(hWnd, sw, sh)) {
-		RECT rcNow = {};
-		if (GetWindowRect(hWnd, &rcNow)) {
-			sw = static_cast<int>(rcNow.right - rcNow.left);
-			sh = static_cast<int>(rcNow.bottom - rcNow.top);
-		}
+	if (!VEduSourceAspect(hWnd, sw, sh) && !VEduMeasureSource(hWnd, sw, sh)) {
+		// 两样都拿不到（画面还没出来）：按工作区比例摆，这是此刻离真相最近的
+		// 东西。绝不能退回窗口矩形 —— 它含边框，而且这会儿它可能还是宿主给的
+		// 中间态，按它算出来就是个不方不长的错误比例，也就是「一上来是正方形」
+		// 那个现象的来源。
+		sw = ww;
+		sh = wh;
 	}
 	if (sw > 0 && sh > 0) {
 		// nativeFrame 下标题栏和边框是系统画的，占的高度跟自绘那条不一样。
@@ -751,7 +797,7 @@ static void VEduWindowedRect(HWND hWnd, int& x, int& y, int& cx, int& cy)
 	if (nativeFrame) {
 		RECT rc = { 0, 0, nw, nh };
 		const LONG st = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-		if (AdjustWindowRectEx(&rc, st, FALSE, WS_EX_APPWINDOW)) {
+		if (AdjustWindowRectEx(&rc, st, FALSE, WS_EX_TOOLWINDOW)) {
 			nw = static_cast<int>(rc.right - rc.left);
 			nh = static_cast<int>(rc.bottom - rc.top);
 		}
@@ -1924,9 +1970,12 @@ static void VEduRemoveKidProxy(HWND kid)
 // 补上标题栏和可缩放的边框。全屏窗口多半是 WS_POPUP，没有边框的话即使改小了
 // 也没法拖 —— 等于把用户困在一个小窗口里。
 //
-// 扩展样式也得动：广播窗口基本都是 WS_EX_TOOLWINDOW，工具窗口的标题栏是小号的，
-// 只有一颗关闭按钮，没有最小化/最大化、标题栏上也没有图标，任务栏和 Alt+Tab 都
-// 看不见它。换成 WS_EX_APPWINDOW 之后才是一颗能最小化、能右键出系统菜单的普通窗口。
+// 扩展样式也得动，但方向和之前相反：广播窗口现在设成 WS_EX_TOOLWINDOW，
+// 摘掉 WS_EX_APPWINDOW。理由是任务栏 —— APPWINDOW 会让它在任务栏上单独占一条，
+// 用户看到的就是「窗口化之后任务栏多了一个图标」。设成工具窗口之后任务栏和
+// Alt+Tab 里都只剩主程序那一个，两个窗口视觉上并成一个。
+// 代价是广播窗口自己不再有条目可点，最小化之后要从主程序或标题条上恢复 ——
+// 自绘标题条的最小化按钮就是干这个的，不依赖任务栏。
 //
 // WS_EX_TRANSPARENT 必须摘掉：分层窗口带这个位时鼠标整个穿透过去，点在标题栏上
 // 消息落到后面那个黑窗口，用户看到的就是「改小了但拖不动」。
@@ -1949,7 +1998,7 @@ static void VEduEnsureResizable(HWND hWnd)
 	if (nativeFrame) want |= WS_CAPTION | WS_SYSMENU;
 	else want &= ~WS_CAPTION;
 	const LONG exStyle = GetWindowLongW(hWnd, GWL_EXSTYLE);
-	const LONG exWant = ((exStyle & ~(WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) | WS_EX_APPWINDOW);
+	const LONG exWant = ((exStyle & ~(WS_EX_APPWINDOW | WS_EX_TRANSPARENT)) | WS_EX_TOOLWINDOW);
 	const bool styleChanged = (want != style);
 	const bool exChanged = (exWant != exStyle);
 	if (!styleChanged && !exChanged) {
@@ -3479,7 +3528,7 @@ void VEduSampleTrackedWindows()
 				continue;
 			}
 			if ((st & WS_THICKFRAME) == 0 || (st & WS_CAPTION) != 0
-				|| (ex & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW)) != WS_EX_APPWINDOW) {
+				|| (ex & WS_EX_APPWINDOW) != 0 || (ex & WS_EX_TOOLWINDOW) == 0) {
 				VDebugLog(L"window style restored hwnd=%p style=%08X ex=%08X", hWnd, st, ex);
 				VEduEnsureResizable(hWnd);
 			}
