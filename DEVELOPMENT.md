@@ -180,6 +180,12 @@ AES 那半边的拆分明文（partA / partB 异或还原）**硬编码在三处
 
 `SyncCustomHosts()` 是给「界面改了显示开关」用的。`ApplyTemporaryVideoProtection()` 改完媒体和 `EnableVideoModify` 之后要广播一次 `hk:reset`，否则宿主还按旧的 ini 值拦或放 —— 极域那几条 `hk:` 命令它们不认。
 
+**伽卡他卡会在注入后几十秒内自己死一次。** 异常地址落在 `Student.exe` 自己的 `.text`（`0x66B4A`，`0xC0000005`），日志停在最后一条心跳；`Smonitor.exe` 有时早、有时晚。跟光标那批钩子无关 —— 00:45 那版还没有 `hk53..hk62`，照样死。它的守护进程会把 `Student.exe` 拉起来，所以看起来像"一直崩"。
+
+分不清是我们改坏了它的状态、还是它自己发现被注入后寻死，所以未处理异常过滤器现在把现场写进 DLL 旁边的 `DzjsTrainerHooks-crash.log`：寄存器、出错指令的原始字节、栈上落在可执行页里的值（等于一份粗栈）、最近 32 次钩子调用。句柄在初始化时就开着，崩溃路径上只 `WriteFile`，不碰 `CreateFile` 和日志锁。
+
+两个 ini 开关用来切范围，不用重编：`SkipFrameHooks=1` 让 BitBlt / GetDIBits / StretchBlt / PrintWindow 只透传，`SkipDisplayHooks=1` 连整个显示域都不装。
+
 ### 强制窗口化（2026-11-22）
 
 其他教室的「全屏」都是 `SetWindowPos(0, 0, 屏宽, 屏高)` 加一个 TOPMOST。以前的做法是把请求整个吞掉，问题在于宿主那边仍然以为自己是全屏：底下的绘制层照旧按整屏铺，屏幕上就只剩一片黑，中间嵌一个窗口化的小窗。现在的做法是**把请求改小再放行**，宿主收到的是真实的小窗口，画面跟着重排。
