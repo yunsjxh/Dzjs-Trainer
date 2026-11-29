@@ -143,9 +143,9 @@ BOOL WINAPI hkExitWindowsEx(UINT uFlags, DWORD dwReason) {
 	if((uFlags & EWX_POWEROFF) == EWX_POWEROFF) op = L"关闭您的计算机";
 	else if ((uFlags & EWX_REBOOT) == EWX_REBOOT) op = L"重启您的计算机";
 	else if ((uFlags & EWX_LOGOFF) == EWX_LOGOFF) op = L"注销您的计算机";
-	wchar_t str[37];
-	swprintf_s(str, L"极域电子教室试图%s，是否允许极域继续操作？", op);
-	if (MessageBox(NULL, str, L"JiYu Killer 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDYES) 
+	wchar_t str[64];
+	swprintf_s(str, L"教室软件试图%s，是否允许它继续操作？", op);
+	if (MessageBox(NULL, str, L"Dzjs Trainer - 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDYES) 
 		return faExitWindowsEx(uFlags, dwReason);
 	SetLastError(ERROR_ACCESS_DENIED);
 	return FALSE;
@@ -367,7 +367,7 @@ BOOL WINAPI hkCreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LP
 
 	LPCWSTR lowStr = StringHlp::StrLoW(exePath);
 	if (StringHlp::StrContainsW(lowStr, L"shutdown.exe", NULL)) {
-		if (MessageBox(NULL, L"极域电子教室试图关机或重启，是否允许极域继续操作？", L"JiYu Killer 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
+		if (MessageBox(NULL, L"教室软件试图关机或重启，是否允许它继续操作？", L"Dzjs Trainer - 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
 	} 
 	else if (StringHlp::StrContainsW(lowStr, L"dzjstrainer.exe", NULL)
 		|| StringHlp::StrContainsW(lowStr, L"explorer", NULL)
@@ -436,7 +436,7 @@ BOOL WINAPI hkCreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSE
 	LPCWSTR lowStrW = StringHlp::AnsiToUnicode(lowStr);
 
 	if (StringHlp::StrContainsA(lowStr, "shutdown.exe", NULL)) {
-		if (MessageBox(NULL, L"极域电子教室试图关机或重启，是否允许极域继续操作？", L"JiYu Killer 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
+		if (MessageBox(NULL, L"教室软件试图关机或重启，是否允许它继续操作？", L"Dzjs Trainer - 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
 	}
 	else if (StringHlp::StrContainsA(lowStr, "dzjstrainer.exe", NULL)
 		|| StringHlp::StrContainsA(lowStr, "explorer", NULL)
@@ -472,7 +472,7 @@ UINT WINAPI hkWinExec(LPCSTR lpCmdLine, UINT uCmdShow) {
 	LPCWSTR uniStr = StringHlp::AnsiToUnicode(lpCmdLine);
 	LPCWSTR lowStr = StringHlp::StrLoW(uniStr);
 	if (StringHlp::StrContainsW(lowStr, L"shutdown.exe", NULL)) {
-		if (MessageBox(NULL, L"极域电子教室试图关机或重启，是否允许极域继续操作？", L"JiYu Killer 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
+		if (MessageBox(NULL, L"教室软件试图关机或重启，是否允许它继续操作？", L"Dzjs Trainer - 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
 	}
 	else if (StringHlp::StrContainsW(lowStr, L"dzjstrainer.exe", NULL)
 		|| StringHlp::StrContainsW(lowStr, L"explorer", NULL)

@@ -55,7 +55,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261129-1425-close";
+static const wchar_t kBuildTag[] = L"20261129-1445-closeask";
 
 #define DirectorySeparatorChar L'\\'
 #define AltDirectorySeparatorChar  L'/'
@@ -4177,7 +4177,14 @@ INT_PTR CALLBACK JiYuWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 			break;
 		}
 		case SC_CLOSE: {
-			if (MessageBox(hWnd, L"您真的要关闭广播窗口吗？", L"DzjsTrainer - 提示", MB_YESNO | MB_ICONEXCLAMATION) == IDYES)
+			// 菜单那条路已经弹过「关闭之后无法恢复」，这里不再问第二遍。
+			if (GuardWindow::ConsumeCloseConfirm(hWnd)) {
+				CloseWindow(hWnd);
+				DestroyWindow(hWnd);
+				break;
+			}
+			if (MessageBox(hWnd, L"关闭之后无法恢复。\n\n确定要关闭广播窗口吗？",
+				L"Dzjs Trainer - 提示", MB_YESNO | MB_ICONEXCLAMATION | MB_DEFBUTTON2) == IDYES)
 			{
 				CloseWindow(hWnd);
 				DestroyWindow(hWnd);

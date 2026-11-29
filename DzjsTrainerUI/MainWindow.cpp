@@ -1729,7 +1729,7 @@ void PaintExitConfirm(HWND window, ExitConfirmContext* context)
 	Text(graphics, L"退出 Dzjs Trainer？", panelX + kExitPadX, panelY + kExitTitleY,
 		static_cast<float>(kExitContentWidth), 30, 19, FontStyleBold,
 		C(d, 30, 36, 33, 225, 233, 229));
-	Text(graphics, L"退出后训练器停止拦截，教室软件可以重新接管这台电脑。",
+	Text(graphics, L"退出后 Dzjs Trainer 停止拦截，教室软件可以重新接管这台电脑。",
 		panelX + kExitPadX, panelY + kExitSubtitleY,
 		static_cast<float>(kExitContentWidth), 22, 11, FontStyleRegular,
 		C(d, 81, 91, 86, 171, 183, 177));
@@ -5815,7 +5815,7 @@ bool MainWindow::HandleProcessPickerClick(POINT point)
 			const size_t entryIndex = static_cast<size_t>(processPicker.visible[static_cast<size_t>(index)]);
 			const ProcessPickerEntry& item = processPicker.entries[entryIndex];
 			if (item.self) {
-				processPicker.status = L"\u4e0d\u80fd\u6ce8\u5165\u8bad\u7ec3\u5668\u81ea\u8eab";
+				processPicker.status = L"\u4e0d\u80fd\u6ce8\u5165 Dzjs Trainer \u81ea\u8eab";
 				InvalidateRect(_hWnd, nullptr, FALSE);
 				return true;
 			}

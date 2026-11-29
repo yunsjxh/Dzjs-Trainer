@@ -1289,7 +1289,7 @@ bool TrainerWorkerInternal::ResolveCustomTarget(LPCWSTR target, DWORD* outPid,
 bool TrainerWorkerInternal::IsSelfCustomTarget(DWORD pid, LPCWSTR name, std::wstring* status)
 {
 	if (pid == GetCurrentProcessId()) {
-		SetCustomInjectStatus(status, L"不能注入训练器自身");
+		SetCustomInjectStatus(status, L"不能注入 Dzjs Trainer 自身");
 		return false;
 	}
 	return true;

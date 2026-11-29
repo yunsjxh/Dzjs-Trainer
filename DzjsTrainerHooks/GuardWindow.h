@@ -58,4 +58,8 @@ namespace GuardWindow {
     // 都返回改完之后的状态：是否全屏、是否置顶。
     bool ToggleFullScreen(HWND hWnd);
     bool ToggleTopmost(HWND hWnd);
+
+    // 菜单里关窗口之前已经弹过「无法恢复」的确认。取走即清，返回 true 表示
+    // 这个 hwnd 刚确认过，调用方的 SC_CLOSE 处理不必再问第二遍。
+    bool ConsumeCloseConfirm(HWND hWnd);
 }

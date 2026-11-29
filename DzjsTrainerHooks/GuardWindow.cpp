@@ -662,7 +662,7 @@ struct VEduWinState {
 static VEduWinState g_eduStates[24] = {};
 static SRWLOCK g_eduStateLock = SRWLOCK_INIT;
 static volatile LONG g_eduAsking = 0;
-static const WCHAR kEduAskTitle[] = L"极宇训练器 - 全屏请求";
+static const WCHAR kEduAskTitle[] = L"Dzjs Trainer - 全屏请求";
 // 框要是没人答，宿主就一直停在那儿。这里等多久，宿主那条线程就死多久 ——
 // 框是盖在广播层上面弹的，用户常常根本看不见，于是「点什么都没反应」。
 // 实测最长的一次停了 41 秒。默认已经不问（AskFullScreen=FALSE），只有用户
@@ -3999,7 +3999,7 @@ static void VEduMenuInit()
 	AppendMenuW(g_eduMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(g_eduMenuSize), L"窗口大小");
 	AppendMenuW(g_eduMenu, MF_SEPARATOR, 0, NULL);
 	AppendMenuW(g_eduMenu, MF_STRING, kEduMenuClose, L"关闭广播窗口");
-	AppendMenuW(g_eduMenu, MF_STRING, kEduMenuHelp, L"DzjsTrainer 帮助");
+	AppendMenuW(g_eduMenu, MF_STRING, kEduMenuHelp, L"Dzjs Trainer 帮助");
 }
 
 // 窗口现在占工作区的百分之多少，用来在菜单里打勾。宽高各算一个取小的 ——
@@ -4146,17 +4146,38 @@ static bool VEduToggleTopmost(HWND hWnd)
 //
 // 同线程直接 SendMessage，异线程只投递 —— 宿主的 SC_CLOSE 处理里可能弹确认框，
 // 从消息中心线程同步等它，整个巡查都会停在那一个框上。
+// 关闭是不可逆的：窗口一销毁，Dzjs Trainer 没有能力把它叫回来，只能等宿主
+// 重新发起广播。所以每次从菜单关都要先说清楚这一点，默认按钮落在「否」上。
+// 菜单已经问过一次，宿主自己的 SC_CLOSE 处理不该再问第二遍 —— 记下这次
+// 确认过的窗口，由 ConsumeCloseConfirm 取走。
+static volatile PVOID g_eduCloseConfirmed = nullptr;
+
 static void VEduRequestClose(HWND hWnd)
 {
 	if (!hWnd || !IsWindow(hWnd)) return;
+	WCHAR cls[48] = {};
+	VEduClassNameOf(hWnd, cls, _countof(cls));
+	const INT_PTR answer = MessageBoxW(hWnd,
+		L"关闭之后无法恢复。\n\n"
+		L"Dzjs Trainer 没法把这个窗口再叫回来，要重新看到它，"
+		L"只能重新开始课堂广播，或者重启教室软件。\n\n"
+		L"确定要关闭吗？",
+		L"Dzjs Trainer - 关闭广播窗口",
+		MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST);
+	if (answer != IDYES) {
+		VDebugLog(L"close cancelled hwnd=%p class=%s", hWnd, cls[0] ? cls : L"-");
+		return;
+	}
+	// 只给紧接着的那一次 SC_CLOSE 用，取走即清。
+	InterlockedExchangePointer(&g_eduCloseConfirmed, hWnd);
 	const bool sameThread = GetWindowThreadProcessId(hWnd, nullptr) == GetCurrentThreadId();
 	if (sameThread) SendMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
 	else PostMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
 	// 宿主完全不接这个命令时再补一条 WM_CLOSE。两步都发过还活着就只记日志，
 	// 不再往下强拆 —— 那是别人的窗口，硬 DestroyWindow 只会把宿主带崩。
 	if (IsWindow(hWnd)) PostMessageW(hWnd, WM_CLOSE, 0, 0);
-	VDebugLog(L"close request hwnd=%p sameThread=%d alive=%d",
-		hWnd, sameThread ? 1 : 0, IsWindow(hWnd) ? 1 : 0);
+	VDebugLog(L"close request hwnd=%p class=%s sameThread=%d alive=%d",
+		hWnd, cls[0] ? cls : L"-", sameThread ? 1 : 0, IsWindow(hWnd) ? 1 : 0);
 }
 
 static void VEduMenuCommand(HWND hWnd, int cmd)
@@ -5042,6 +5063,11 @@ namespace GuardWindow {
 	bool ToggleTopmost(HWND hWnd)
 	{
 		return VEduToggleTopmost(hWnd);
+	}
+
+	bool ConsumeCloseConfirm(HWND hWnd)
+	{
+		return InterlockedCompareExchangePointer(&g_eduCloseConfirmed, nullptr, hWnd) == hWnd;
 	}
 }
 
