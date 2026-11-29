@@ -99,6 +99,9 @@ static void VEduRemoveKidProxy(HWND kid);
 static int  VEduLayoutCaption(HWND parent);
 // 补可拖边框（定义在拖动代理之后）。命中测试里要用它把宿主改回去的样式补回来。
 static void VEduEnsureResizable(HWND hWnd);
+// 判「这块尺寸是不是铺满整块监视器」（定义在询问框那一段后面）。
+// 拖标题条时要靠它把宿主那个整屏尺寸挡在 pin 外面。
+static bool VEduCoversMonitor(HWND hWnd, int cx, int cy);
 static void VEduDestroyCaption(HWND parent);
 static void VEduBindCaption(HWND parent, HWND bar);
 static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH, bool show);
@@ -342,11 +345,33 @@ static void VEduSetPinnedPos(HWND hWnd, int x, int y)
 {
 	// 只挪位置的地方（拖标题条、拖客户区）把当时的尺寸一起记下来：宿主接下来
 	// 不只挪位置，还会顺手按它的布局改尺寸，不记就挡不住那一半。
+	//
+	// 但「当时的尺寸」不一定是用户要的。极域的保活定时器每秒都把窗口撑回
+	// 整屏一次，按下鼠标那一刻正撞上就量到整屏 —— 那样钉下去，之后每次搬
+	// 位置都顺带把窗口恢复成全屏，用户看到的是「一拖标题条就变全屏」。
+	// 量到整屏时尺寸沿用上一次的 pin，只更新位置。
 	RECT rc = {};
 	int cx = 0, cy = 0;
 	if (hWnd && GetWindowRect(hWnd, &rc)) {
 		cx = static_cast<int>(rc.right - rc.left);
 		cy = static_cast<int>(rc.bottom - rc.top);
+		if (cx > 0 && cy > 0 && VEduCoversMonitor(hWnd, cx, cy)) {
+			RECT old = {};
+			if (VEduPinnedRect(hWnd, old) && old.right > old.left && old.bottom > old.top) {
+				const int px = static_cast<int>(old.right - old.left);
+				const int py = static_cast<int>(old.bottom - old.top);
+				static volatile LONG s_n = 0;
+				if (InterlockedIncrement(&s_n) <= 12)
+					VDebugLog(L"pin pos keep size hwnd=%p cur=%dx%d pin=%dx%d", hWnd, cx, cy, px, py);
+				cx = px;
+				cy = py;
+				// 窗口这会儿已经是整屏了，光把 pin 记回小尺寸没用：下一帧拖的还是
+				// 这块整屏，用户看到的就是「一拖就铺满」。这里直接把尺寸改回去。
+				// raSetWindowPos 是原函数，不再进钩子，不会递归。
+				if (raSetWindowPos)
+					raSetWindowPos(hWnd, NULL, x, y, px, py, SWP_NOZORDER | SWP_NOACTIVATE);
+			}
+		}
 	}
 	VEduSetPinnedRect(hWnd, x, y, cx, cy);
 }
@@ -1307,8 +1332,12 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 		g_eduCap.dragRect = rc;
 		g_eduCap.dragCursor = pt;
 		ClientToScreen(hWnd, &g_eduCap.dragCursor);
-		// 从按下的这一刻起就钉住：宿主可能正好在这时候把窗口挪回中央。
+		// 从按下的这一刻起就钉住：宿主可能正好在这时候把窗口挪回中央，
+		// 也可能刚把它撑回整屏 —— 后一种 VEduSetPinnedPos 会顺手把尺寸改回来。
 		VEduSetPinnedPos(parent, rc.left, rc.top);
+		// 拖动基准必须是窗口此刻真实的样子。上面那句可能刚把它从整屏缩回来，
+		// 还用按下去之前量到的矩形算偏移，窗口会跟着鼠标飞到屏幕外面去。
+		GetWindowRect(parent, &g_eduCap.dragRect);
 		VDebugLog(L"drag begin hwnd=%p rect=%d,%d %dx%d",
 			parent, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
 		SetCapture(hWnd);
@@ -1717,7 +1746,10 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		if (!wp) break;
 		// 用户正在拖边框：这一段里所有的尺寸变化都是他要的，一个都不钉。
 		// 松手走 WM_EXITSIZEMOVE，那时把新矩形钉上。
-		if (g_eduUserSizing) break;
+		// 唯一的例外是「撑回整屏」：宿主每 1.2 秒一次的保活也会落在这一段里，
+		// 放行就等于拖到一半窗口突然铺满屏幕。那种请求尺寸一定覆盖整块监视器，
+		// 和用户自己拉出来的中间态很好区分。
+		if (g_eduUserSizing && (((wp->flags & SWP_NOSIZE) != 0) || !VEduCoversMonitor(hWnd, wp->cx, wp->cy))) break;
 		if ((wp->flags & SWP_NOMOVE) && (wp->flags & SWP_NOSIZE)) break;
 		{
 			// 宿主每次想把窗口摆成什么，这里留一条。极域把自己的广播窗口每 1.2 秒
@@ -1816,10 +1848,29 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		// 松手这一次的位置和尺寸就是用户要的，钉上；后面宿主再往回摆就挡掉。
 		RECT rc = {};
 		if (GetWindowRect(hWnd, &rc)) {
-			const int nw = static_cast<int>(rc.right - rc.left);
-			const int nh = static_cast<int>(rc.bottom - rc.top);
+			int nw = static_cast<int>(rc.right - rc.left);
+			int nh = static_cast<int>(rc.bottom - rc.top);
+			// 拖动这段时间里宿主有机会把窗口撑回整屏。真按当前矩形钉下去，
+			// 之后每一次都钉子整屏，用户再也没法把它拖小 —— 标题条和边框
+			// 各拖一次就中一次，看起来就是「一拖就变全屏」。尺寸覆盖整屏时
+			// 只取位置，尺寸沿用上一次的 pin。
+			RECT old = {};
+			bool needShrink = false;
+			if (VEduCoversMonitor(hWnd, nw, nh) && VEduPinnedRect(hWnd, old)
+				&& old.right > old.left && old.bottom > old.top) {
+				const int pw = static_cast<int>(old.right - old.left);
+				const int ph = static_cast<int>(old.bottom - old.top);
+				VDebugLog(L"size done keep hwnd=%p cur=%dx%d pin=%dx%d", hWnd, nw, nh, pw, ph);
+				nw = pw;
+				nh = ph;
+				needShrink = true;
+			}
 			VEduSetPinnedRect(hWnd, rc.left, rc.top, nw, nh);
 			VEduTrackWindow(hWnd, nw, nh);
+			// 松手时窗口还是整屏的，就按刚钉下来的矩形摆回去。只改 pin 不动窗口，
+			// 下次宿主撑回之前它一直是全屏，用户会以为「拖完了还是满屏」。
+			if (needShrink && raSetWindowPos)
+				raSetWindowPos(hWnd, NULL, rc.left, rc.top, nw, nh, SWP_NOZORDER | SWP_NOACTIVATE);
 			VDebugLog(L"size done hwnd=%p %d,%d %dx%d", hWnd, rc.left, rc.top, nw, nh);
 		}
 		// 拖边框期间跨线程的 SetWindowPos 是排队执行的，松手那一刻标题条可能
@@ -2236,7 +2287,13 @@ static bool VEduLockWindowGeometry(HWND hWnd, int& x, int& y, int& cx, int& cy, 
 {
 	if (!forceWindowed || !hWnd) return false;
 	// 我们自己摆的、用户正在拖的、询问框自己的操作，一律放行。
-	if (g_eduPermitMove || g_eduUserSizing) return false;
+	// 我们自己发起的挪动（拖标题条、拖客户区那条路）一律放行。
+	if (g_eduPermitMove) return false;
+	// 用户正在拖边框：他自己的缩放要放行，但宿主的保活撑回也在这段时间里 ——
+	// 那一下会把窗口顶成整屏，松手时 WM_EXITSIZEMOVE 再把这个尺寸记成新的 pin，
+	// 之后每一次都按整屏钉，窗口再也回不到小尺寸。只有「请求尺寸覆盖整块
+	// 监视器」这一种继续往下走，交给钉尺寸那段改回去。
+	if (g_eduUserSizing && (((uFlags & SWP_NOSIZE) != 0) || !VEduCoversMonitor(hWnd, cx, cy))) return false;
 	if (g_eduAsking && VEduIsAskBox(hWnd)) return false;
 	if ((uFlags & SWP_NOMOVE) && (uFlags & SWP_NOSIZE)) return false;
 
