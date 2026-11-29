@@ -76,6 +76,13 @@ static volatile bool g_eduPermitMove = false;
 // 用户正在拖边框（WM_ENTERSIZEMOVE 到 WM_EXITSIZEMOVE 之间）。这段里所有尺寸
 // 变化都是用户的意思，一个都不许钉；松手时把新矩形（位置 + 尺寸）钉上。
 static volatile bool g_eduUserSizing = false;
+// 拖边框期间「用户最后一次拉到的矩形」。宿主的保活撑回也落在这段时间里，
+// 拿拖动前的 pin 去挡，就是把用户刚拉出来的尺寸按回去 —— 松手时量到的还是
+// 旧尺寸，用户看到的是「拖完自己恢复原状」。撑回时改用这里记的矩形。
+// 只在 WM_ENTERSIZEMOVE 到 WM_EXITSIZEMOVE 之间有效。
+static HWND g_eduSizingHwnd = NULL;
+static RECT g_eduSizingRect = {};
+static volatile bool g_eduSizingRectValid = false;
 // 我们自己的巡查线程（消息中心）。建标题条这种「创建窗口 + 同步拉回一堆消息」的
 // 动作只在它上面做：宿主线程的钩子栈上建子窗口，会把宿主的布局循环看到半成品，
 // 之前整进程崩在 VEduCaptionButtons 的第一条写内存指令上就是这么来的。
@@ -413,6 +420,47 @@ static void VEduClearPinnedPos(HWND hWnd)
 		break;
 	}
 	ReleaseSRWLockExclusive(&g_eduWinLock);
+}
+
+// ===== 拖边框期间的尺寸基准 ==================================================
+// 进入拖动时先量一次当前矩形；之后每一个「用户自己拉出来」的中间态都记下来。
+// 宿主那套保活撑回（尺寸覆盖整块监视器）落在这段里时，用它顶回去，而不是用
+// 拖动前的 pin —— 否则每来一次撑回就把用户的拖动进度抹掉一格。
+static void VEduSizingBegin(HWND hWnd)
+{
+	g_eduSizingHwnd = hWnd;
+	g_eduSizingRectValid = false;
+	RECT rc = {};
+	if (hWnd && GetWindowRect(hWnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+		g_eduSizingRect = rc;
+		g_eduSizingRectValid = true;
+	}
+}
+
+static void VEduSizingEnd()
+{
+	g_eduSizingHwnd = NULL;
+	g_eduSizingRectValid = false;
+}
+
+static void VEduSizingNote(HWND hWnd, int x, int y, int cx, int cy, UINT flags)
+{
+	if (hWnd != g_eduSizingHwnd || !g_eduSizingRectValid) return;
+	if ((flags & SWP_NOMOVE) == 0) {
+		g_eduSizingRect.left = x;
+		g_eduSizingRect.top = y;
+	}
+	if ((flags & SWP_NOSIZE) == 0 && cx > 0 && cy > 0) {
+		g_eduSizingRect.right = g_eduSizingRect.left + cx;
+		g_eduSizingRect.bottom = g_eduSizingRect.top + cy;
+	}
+}
+
+static bool VEduSizingKeep(HWND hWnd, RECT& rc)
+{
+	if (hWnd != g_eduSizingHwnd || !g_eduSizingRectValid) return false;
+	rc = g_eduSizingRect;
+	return rc.right > rc.left && rc.bottom > rc.top;
 }
 
 // 这个窗口是不是记录在案的渲染子窗口（广播画面那一层）。
@@ -1757,7 +1805,32 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		// 唯一的例外是「撑回整屏」：宿主每 1.2 秒一次的保活也会落在这一段里，
 		// 放行就等于拖到一半窗口突然铺满屏幕。那种请求尺寸一定覆盖整块监视器，
 		// 和用户自己拉出来的中间态很好区分。
-		if (g_eduUserSizing && (((wp->flags & SWP_NOSIZE) != 0) || !VEduCoversMonitor(hWnd, wp->cx, wp->cy))) break;
+		if (g_eduUserSizing) {
+			if ((wp->flags & SWP_NOSIZE) != 0) break;   // 只挪位置，放行
+			if (!VEduCoversMonitor(hWnd, wp->cx, wp->cy)) {
+				// 用户自己拉出来的中间态：记下来，撑回时用它顶。
+				VEduSizingNote(hWnd, wp->x, wp->y, wp->cx, wp->cy, wp->flags);
+				break;
+			}
+			// 覆盖整屏的请求：换成「用户最后拉到的矩形」。
+			// 用拖动前那个 pin 会把用户刚拉出来的一格按回去 —— 宿主每 40ms
+			// 来一次，等于把整段拖动抹平，松手时量的还是拖动前的尺寸，
+			// 用户看到的就是「拖完自己恢复原状」。
+			RECT keep = {};
+			if (!VEduSizingKeep(hWnd, keep)) break;
+			static volatile LONG s_szLog = 0;
+			if (InterlockedIncrement(&s_szLog) <= 20)
+				VDebugLog(L"sizing hold hwnd=%p host=%d,%d %dx%d keep=%d,%d %dx%d",
+					hWnd, wp->x, wp->y, wp->cx, wp->cy,
+					static_cast<int>(keep.left), static_cast<int>(keep.top),
+					static_cast<int>(keep.right - keep.left),
+					static_cast<int>(keep.bottom - keep.top));
+			wp->x = keep.left;
+			wp->y = keep.top;
+			wp->cx = keep.right - keep.left;
+			wp->cy = keep.bottom - keep.top;
+			break;
+		}
 		if ((wp->flags & SWP_NOMOVE) && (wp->flags & SWP_NOSIZE)) break;
 		{
 			// 宿主每次想把窗口摆成什么，这里留一条。极域把自己的广播窗口每 1.2 秒
@@ -1848,9 +1921,16 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 	}
 	// 拖边框的整段：从这里到 WM_EXITSIZEMOVE 之间谁都不许钉尺寸。
 	case WM_ENTERSIZEMOVE:
-		if (forceWindowed) g_eduUserSizing = true;
+		if (forceWindowed) {
+			g_eduUserSizing = true;
+			VEduSizingBegin(hWnd);
+		}
 		break;
 	case WM_EXITSIZEMOVE: {
+		// 拖动期间记下的「用户最后拉到的矩形」，先取出来再清状态。
+		RECT dragRect = {};
+		const bool hasDragRect = VEduSizingKeep(hWnd, dragRect);
+		VEduSizingEnd();
 		if (!forceWindowed) break;
 		g_eduUserSizing = false;
 		// 松手这一次的位置和尺寸就是用户要的，钉上；后面宿主再往回摆就挡掉。
@@ -1861,17 +1941,26 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 			// 拖动这段时间里宿主有机会把窗口撑回整屏。真按当前矩形钉下去，
 			// 之后每一次都钉子整屏，用户再也没法把它拖小 —— 标题条和边框
 			// 各拖一次就中一次，看起来就是「一拖就变全屏」。尺寸覆盖整屏时
-			// 只取位置，尺寸沿用上一次的 pin。
+			// 优先用拖动期间记下的矩形（那才是用户的意思），没有就沿用上一次 pin。
 			RECT old = {};
 			bool needShrink = false;
-			if (VEduCoversMonitor(hWnd, nw, nh) && VEduPinnedRect(hWnd, old)
-				&& old.right > old.left && old.bottom > old.top) {
-				const int pw = static_cast<int>(old.right - old.left);
-				const int ph = static_cast<int>(old.bottom - old.top);
-				VDebugLog(L"size done keep hwnd=%p cur=%dx%d pin=%dx%d", hWnd, nw, nh, pw, ph);
-				nw = pw;
-				nh = ph;
-				needShrink = true;
+			if (VEduCoversMonitor(hWnd, nw, nh)) {
+				if (hasDragRect) {
+					const int dw = static_cast<int>(dragRect.right - dragRect.left);
+					const int dh = static_cast<int>(dragRect.bottom - dragRect.top);
+					VDebugLog(L"size done keep hwnd=%p cur=%dx%d drag=%dx%d", hWnd, nw, nh, dw, dh);
+					nw = dw;
+					nh = dh;
+					needShrink = true;
+				}
+				else if (VEduPinnedRect(hWnd, old) && old.right > old.left && old.bottom > old.top) {
+					const int pw = static_cast<int>(old.right - old.left);
+					const int ph = static_cast<int>(old.bottom - old.top);
+					VDebugLog(L"size done keep hwnd=%p cur=%dx%d pin=%dx%d", hWnd, nw, nh, pw, ph);
+					nw = pw;
+					nh = ph;
+					needShrink = true;
+				}
 			}
 			VEduSetPinnedRect(hWnd, rc.left, rc.top, nw, nh);
 			VEduTrackWindow(hWnd, nw, nh);
@@ -1945,6 +2034,13 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		break;
 	// 右键 / Ctrl+左键弹统一的控制菜单。宿主自己那套（极域 4.0 只认左上角
 	// 60×20 那一小块）在这里被顶掉，免得两份菜单叠着。
+	// 按下这一下也要吃掉：宿主是「按下」就开始准备自己的菜单（有的版本在
+	// WM_RBUTTONDOWN 里就 SetCapture/弹菜单），只挡抬起挡不住它 —— 两边的
+	// 菜单互相抢激活，看起来就是两个菜单在打架。
+	case WM_RBUTTONDOWN:
+	case WM_NCRBUTTONDOWN:
+		if (forceWindowed) return 0;
+		break;
 	case WM_RBUTTONUP: {
 		if (!forceWindowed) break;
 		POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
@@ -2125,6 +2221,10 @@ static bool VEduKidHandle(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, LRE
 	// 不要为了一次按下把父窗口的非客户区逻辑也拉进来。
 	case WM_LBUTTONDOWN:
 		if (edgeResizeKid && VEduForwardNcButton(hWnd, lParam)) { out = 0; return true; }
+		break;
+	case WM_RBUTTONDOWN:
+		// 和父窗口那边一致：按下就吃掉，别让宿主从这一下开始准备自己的菜单。
+		if (forceWindowed) { out = 0; return true; }
 		break;
 	case WM_RBUTTONUP: {
 		POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
@@ -2312,9 +2412,27 @@ static bool VEduLockWindowGeometry(HWND hWnd, int& x, int& y, int& cx, int& cy, 
 	if (g_eduPermitMove) return false;
 	// 用户正在拖边框：他自己的缩放要放行，但宿主的保活撑回也在这段时间里 ——
 	// 那一下会把窗口顶成整屏，松手时 WM_EXITSIZEMOVE 再把这个尺寸记成新的 pin，
-	// 之后每一次都按整屏钉，窗口再也回不到小尺寸。只有「请求尺寸覆盖整块
-	// 监视器」这一种继续往下走，交给钉尺寸那段改回去。
-	if (g_eduUserSizing && (((uFlags & SWP_NOSIZE) != 0) || !VEduCoversMonitor(hWnd, cx, cy))) return false;
+	// 之后每一次都按整屏钉，窗口再也回不到小尺寸。
+	if (g_eduUserSizing) {
+		if ((uFlags & SWP_NOSIZE) != 0) return false;
+		if (!VEduCoversMonitor(hWnd, cx, cy)) {
+			// 用户自己拉出来的中间态：记下来，撑回时用它顶。
+			VEduSizingNote(hWnd, x, y, cx, cy, uFlags);
+			return false;
+		}
+		// 覆盖整屏：换成「用户最后拉到的矩形」。用拖动前的 pin 会把用户刚拉
+		// 出来的一格按回去，整段拖动被抹平，松手时量的还是旧尺寸。
+		RECT keep = {};
+		if (!VEduSizingKeep(hWnd, keep)) return false;
+		x = keep.left;
+		y = keep.top;
+		cx = keep.right - keep.left;
+		cy = keep.bottom - keep.top;
+		static volatile LONG s_szLockLog = 0;
+		if (InterlockedIncrement(&s_szLockLog) <= 12)
+			VDebugLog(L"sizing lock hwnd=%p -> %d,%d %dx%d", hWnd, x, y, cx, cy);
+		return true;
+	}
 	if (g_eduAsking && VEduIsAskBox(hWnd)) return false;
 	if ((uFlags & SWP_NOMOVE) && (uFlags & SWP_NOSIZE)) return false;
 
@@ -3670,6 +3788,9 @@ static void VEduShrinkBread(const wchar_t* step, HWND hWnd, int a = 0, int b = 0
 static bool VEduShrinkFullScreenWindow(HWND hWnd, bool allowAsk)
 {
 	if (!loaded || !forceWindowed || !hWnd) return false;
+	// 用户正在拖边框：这一段的尺寸都是中间态，拉着拉着盖住监视器是过程而不是
+	// 结果。巡查这时候插一手把窗口缩回去，等于把用户的拖动进度抹掉。
+	if (g_eduUserSizing) return false;
 	const LONG style = GetWindowLongW(hWnd, GWL_STYLE);
 	if (style & WS_CHILD) return false;
 	// 训练器自己建的窗口（壁纸垫片、标题条）不能窗口化：垫片本来就是铺满整屏
@@ -3807,7 +3928,20 @@ static bool VEduShowMenuAt(HWND hWnd, POINT pt)
 	// 屏幕上就是两个菜单叠着闪。这里只放第一个进来，后来的当「已经处理」返回，
 	// 调用方就不会再把它交给宿主。
 	static volatile LONG s_open = 0;
+	// 单开闸只在菜单还开着时有效。宿主那边一有动作（激活、保活）菜单就关，
+	// 紧接着同一按键的第二个入口又把它打开 —— 日志里同一坐标连着两条
+	// `menu show`，间隔只有二十来毫秒。再加一道时间闸：400ms 内落点几乎相同
+	// 的当同一次点击，直接吃掉。
+	static ULONGLONG s_lastTick = 0;
+	static POINT s_lastPt = { 0, 0 };
+	const ULONGLONG nowTick = GetTickCount64();
+	if (nowTick - s_lastTick < 400
+		&& pt.x - s_lastPt.x <= 8 && s_lastPt.x - pt.x <= 8
+		&& pt.y - s_lastPt.y <= 8 && s_lastPt.y - pt.y <= 8)
+		return true;
 	if (InterlockedCompareExchange(&s_open, 1, 0) != 0) return true;
+	s_lastTick = nowTick;
+	s_lastPt = pt;
 	WCHAR showCls[48] = {};
 	VEduClassNameOf(hWnd, showCls, _countof(showCls));
 	static volatile LONG s_show = 0;
@@ -3832,12 +3966,18 @@ static bool VEduShowMenuAt(HWND hWnd, POINT pt)
 
 	// 菜单要挂在当前前台窗口上，不然点空白处不消失。
 	SetForegroundWindow(hWnd);
+	const ULONGLONG t0 = GetTickCount64();
 	const int cmd = TrackPopupMenu(g_eduMenu,
 		TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
 		pt.x, pt.y, 0, hWnd, NULL);
 	// 不补这一下，菜单关掉之后宿主的第一个点击会被吃掉。
 	PostMessageW(hWnd, WM_NULL, 0, 0);
 	InterlockedExchange(&s_open, 0);
+	// 菜单如果只活了十几毫秒就回来，说明是被人抢了激活而不是用户关的 ——
+	// 这条能把「菜单一闪就没」和「用户自己点了」分开。
+	static volatile LONG s_done = 0;
+	if (InterlockedIncrement(&s_done) <= 24)
+		VDebugLog(L"menu done cmd=%d elapsedMs=%d", cmd, static_cast<int>(GetTickCount64() - t0));
 	if (cmd) VEduMenuCommand(hWnd, cmd);
 	return true;
 }
