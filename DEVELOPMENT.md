@@ -17,7 +17,7 @@ README 写给使用者：怎么跑起来、什么系统能跑、驱动为什么�
 | `JiYuAvKernel/`、`JiYuAvCtl/`、`JiYuAvShared/` | 辅助 AV 驱动及其控制端 |
 | `CaptureProbe/` | 抓屏路径验证器，不进解决方案，见下面的「验证工具」 |
 | `tools/` | 驱动签名、令牌生成、发布打包脚本 |
-| `update-server/` | 更新通道服务端（PHP） |
+| `update-server/` | 更新通道服务端（PHP），不在本仓库 |
 | `website/` | 站点静态资源 |
 
 依赖是单向的：`DzjsTrainer` 依赖 `DzjsTrainerUI` 和 `DzjsTrainerHooks`，反过来不成立。UI 通过 `TrainerWorkerCallback` 拿状态，不直接碰驱动。
@@ -305,18 +305,14 @@ AES 那半边的拆分明文（partA / partB 异或还原）**硬编码在三处
 上传不在主程序里做。主进程里 WinHTTP/Schannel 起不来（`SEC_E_SECPKG_NOT_FOUND`），所以照旧借 `DzjsTrainerUpdater.exe` 子进程跑：`--feedback <包> --meta <文件> --result <文件> --no-elevate`，结果文件第一行 `ok` / `fail`，第二行起是服务端原话或失败原因。父进程等结果文件，最多 90 秒。
 
 - **包里有什么**：`logs/DzjsTrainer-YYYY-MM-DD.log`（超过 1.5 MB 只取尾部）、`logs/DzjsTrainerHooks-debug.log`（384 KB 尾部）、`system.txt`（版本、构建时间、运行环境、窗口 DPI、分辨率、CPU、内存、驱动状态、自我保护、拦截策略、日志目录）、`feedback.txt`（用户填的三段，给人看）。zip 是自己写的 store-only 实现，`XZip.cpp` 不在任何工程里，链接会报 LNK2001。
-- **接口**：`update-server/feedback.php`，multipart 两个 part（`meta` / `bundle`），单包上限 8 MB。限流按真实来源 IP 算：一小时内 1 次、24 小时内 2 次，都是滚动窗口，不按自然日重置。落盘 `feedback/<日期>/<时分秒>-<8hex>/`，`meta.json` 里追加一段 `_server`（收件时间、客户端 IP、边缘节点 IP、UA、实际字节数、客户端时间）。
-- **请求必须签名，这是"只收官方客户端"的唯一依据。** 接口在公网上，User-Agent 谁都能抄，限流换个 IP 就绕过去了。客户端拿内嵌的 RSA-2048 私钥签 `DZJS-FEEDBACK/1|<ts>|<nonce>|<metaSha>|<bundleSha>`，服务端用 `feedback-pub.php` 里的公钥验。两个摘要都对着服务端**实收的字节**算，header 里声称的值不作数 —— 中途改一个字节就验不过。
+- **接口**：multipart 两个 part（`meta` / `bundle`），单包上限 8 MB。限流、落盘和验签都在服务端，实现不在本仓库。
+- **请求必须签名，这是"只收官方客户端"的唯一依据。** 接口在公网上，User-Agent 谁都能抄，限流换个 IP 就绕过去了。客户端拿内嵌的 RSA-2048 私钥签 `DZJS-FEEDBACK/1|<ts>|<nonce>|<metaSha>|<bundleSha>`，服务端用对应公钥验。两个摘要都对着服务端**实收的字节**算，header 里声称的值不作数 —— 中途改一个字节就验不过。
 - **回复也签名，方向相反。** 成功响应带 `X-Dzjs-Reply: 1|<ts>|<sha256(body)>|<sig>`，客户端用编进 exe 的票据公钥验。这条挡的是"企业代理换张根证书伪造一个 200"：TLS 只证明连到了一个证书合法的对端，证明不了那是我们。两个方向合起来才算双向。
 - **私钥加密存放，但别当成保密措施。** `tools/make-feedback-key.py` 把 PKCS#1 DER 用 AES-256-CBC 包成 `FeedbackSignKey.h`。AES 密钥与密文必然同处一个文件，它把"`grep` 一下就有"抬成"要真正逆向"，仅此而已。真正的防线是服务端那四道：验签、时间窗、nonce、限流。
-- **四道的顺序不能乱。** 签名格式和时间窗先看（纯字符串判断），再查限流记录（读一个小文件），然后才是 meta / bundle 校验，最后验签，**验签通过后才写 nonce**。写早了，一个随机 nonce 就能把 `.nonce/` 撑满；nonce 用 `fopen(..., 'x')` 原子创建，两个并发的相同请求只有一个能过。
-- **换钥必须两边一起改。** 换私钥 → 重跑脚本 → 重编发版，同时替换服务端的 `feedback-pub.php`。只改一半的表现是所有反馈 403「签名验证失败」。开源构建用 `FeedbackSignKey.h.example`（示例私钥，公开），它的请求会被正式服务端拒掉 —— 客户端在签名前就报「当前为开源示例构建」，不用等服务器。
+- **换钥必须两边一起改。** 换私钥 → 重跑脚本 → 重编发版，同时替换服务端的验签公钥。只改一半的表现是所有反馈 403「签名验证失败」。开源构建用 `FeedbackSignKey.h.example`（示例私钥，公开），它的请求会被正式服务端拒掉 —— 客户端在签名前就报「当前为开源示例构建」，不用等服务器。
 - **换私钥之后必须 `-t:Rebuild`，`touch` 不管用。** `__has_include` 的切换不被增量构建感知：把 `FeedbackSignKey.h` 移走编一次（走 `.example`），再放回来，MSBuild 的 tlog 里没有这个文件的依赖记录，`-t:Build` 会一路"成功"却继续用示例私钥。现象是产物能跑、体积略小，但每次提交都报「当前为开源示例构建」。跟 rc 里那个令牌的坑是一类。
 - **`BCryptImportKeyPair` 这条路走不通。** 自拼的 `BCRYPT_RSAKEY_BLOB`（magic、位长、e/n/p1/p2 全对，密钥的数学关系也验过）一直回 `STATUS_UNSUCCESSFUL(0xC0000001)`。最终用 CryptoAPI：`CryptDecodeObjectEx(PKCS_RSA_PRIVATE_KEY)` 一步把 DER 变成它认的 `PRIVATEKEYBLOB`，导入一个临时 key container 再 `CryptSignHash`。注意 `CryptSignHash` 只认 `AT_SIGNATURE` / `AT_KEYEXCHANGE`，不接收导入的句柄，所以那两个槽要先 `CryptGetUserKey` 探一遍 —— 猜错就是 `NTE_BAD_KEYSET(0x80090016)`，从错误码看不出是猜错槽位还是压根没导入。容器签完立刻 `CRYPT_DELETEKEYSET`，不在用户 profile 里留东西。
-- **nginx 那两道比 PHP 早。** 站点配了 CF 网段的 `set_real_ip_from` + `real_ip_header CF-Connecting-IP`（直连源站伪造这个头不会被采信），`limit_req` 打在 `location = /update-server/feedback.php` 上：20 次/分钟、突发 5 个。`limit_req` 在 preaccess 阶段生效，早于 nginx 读请求体 —— 被拒的请求连那 8 MB 都不会开始收，PHP 也就不会落临时文件。这个 location 不能 `include enable-php-82.conf`（那本身是个 location 块），是抄了一份进去的；换 PHP 版本要改两处。
 - **429 只回一个 `429`。** 还剩多久是客户端该说的话，服务端报个数就够；客户端把这一档翻译成「提交太频繁，过一会儿再试」再显示。其余 4xx 的正文才原样当提示用，所以那边写的都是给人看的中文、不带状态码。
-- **看反馈在 `admin.php` 下半页。** 登录后有一个「用户反馈」区块：按时间倒序列出最近 40 条，点开看描述、复现、联系方式、版本构建、真实 IP 与边缘 IP、系统信息快照；`bundle.zip` 走后台下载（链接带 csrf），旁边还有删除。总数与总大小照实算，超过 40 条会写「只列最近 N 条」。
-- **`feedback/` 不让直接访问。** nginx 里一条 `location ^~ /update-server/feedback/ { return 404; }` 就挡掉了，下载统一走后台；`admin.php` 读的是文件系统，不受影响。加这条之前，知道完整路径的人能直接把别人的日志包拖走。
 - 输入框是真 `EDIT`（两个多行带 `ES_WANTRETURN`，一个单行），不是画出来的 —— 理由和进程选择器那条一样。
 
 三个坑，加别的弹窗时会再遇到：
@@ -367,7 +363,7 @@ AES 那半边的拆分明文（partA / partB 异或还原）**硬编码在三处
 
 ### 更新通道公钥
 
-`DzjsTrainerUpdater` 需要一把内嵌的 RSA 公钥来验证服务器返回的时效票据。仓库里不放真实公钥，只有 `UpdaterTicketKey.h.example`（对应私钥 `update-server/ticket-sign.pem.example`，是公开的示例）。
+`DzjsTrainerUpdater` 需要一把内嵌的 RSA 公钥来验证服务器返回的时效票据。仓库里不放真实公钥，只有 `UpdaterTicketKey.h.example`，对应一把公开的示例私钥。服务端的签发材料不在本仓库，只在构建机上。
 
 `UpdaterTicket.h` 用 `__has_include` 回退到 `.example`，所以克隆下来直接就能编。代价是编出来的程序连不上正式更新服务器，会提示「此版本内置的是开源示例公钥」。
 
@@ -377,7 +373,7 @@ AES 那半边的拆分明文（partA / partB 异或还原）**硬编码在三处
 python tools\make-ticket-key.py
 ```
 
-脚本读 `update-server/ticket-sign.pub.der`，生成被 Git 忽略的 `DzjsTrainerUpdater/UpdaterTicketKey.h`。加 `--check` 可以确认现有头文件有没有和 DER 脱节。
+脚本读 `update-server/ticket-sign.pub.der`（构建机上的目录，不在仓库），生成被 Git 忽略的 `DzjsTrainerUpdater/UpdaterTicketKey.h`。加 `--check` 可以确认现有头文件有没有和 DER 脱节。
 
 这份 DER 也不进版本库，否则任何人都能一键编出一个连得上正式服务器的客户端，占位符就白做了。它从私钥导出：
 

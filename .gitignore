@@ -81,3 +81,9 @@ unlock-key-material/
 /Release-v*/
 /mtest.txt
 /.workbuddy/
+
+# 官网后端、部署脚本与下载代理不进开源仓库，只留在构建机上。
+# 仓库里的 website/ 是官网前端页面的镜像，以线上那份为准；update-server/
+# 和 website/download/ 是服务端实现，clone 下来没有它们也能构建客户端。
+/update-server/
+/website/download/
