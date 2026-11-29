@@ -114,7 +114,8 @@ static void VEduBindCaption(HWND parent, HWND bar);
 static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH, bool show);
 static void VEduResetCaptionState();
 static void VEduResetBackdrop();
-static void VEduToggleFullScreen(HWND hWnd);
+static bool VEduToggleFullScreen(HWND hWnd);
+static bool VEduToggleTopmost(HWND hWnd);
 static HWND VEduCaptionOf(HWND parent);
 static void VEduGuardCaught(const wchar_t* where, EXCEPTION_POINTERS* info);
 static int  VEduCaptionHeight(HWND hWnd);
@@ -4088,9 +4089,9 @@ static bool VEduShowMenuAt(HWND hWnd, POINT pt)
 	return true;
 }
 
-static void VEduToggleFullScreen(HWND hWnd)
+static bool VEduToggleFullScreen(HWND hWnd)
 {
-	if (!hWnd || !IsWindow(hWnd)) return;
+	if (!hWnd || !IsWindow(hWnd)) return false;
 	RECT rc = {};
 	GetWindowRect(hWnd, &rc);
 	const bool full = VEduCoversMonitor(hWnd,
@@ -4116,9 +4117,25 @@ static void VEduToggleFullScreen(HWND hWnd)
 				mi.rcMonitor.right - mi.rcMonitor.left,
 				mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOACTIVATE);
 	}
-	VDebugLog(L"menu full hwnd=%p -> %s", hWnd, full ? L"windowed" : L"full");
+	VDebugLog(L"full toggle hwnd=%p -> %s", hWnd, full ? L"windowed" : L"full");
 	// 标题条该收就收、该回来就回来，渲染层也要跟着重摆。
 	PostMessageW(hWnd, VEduFitChildMsg(), 0, 0);
+	return !full;
+}
+
+// 置顶开关也收成一处：右键菜单、宿主自己的系统菜单项、工具条按钮都调它。
+// 记录表必须跟着改 —— 宿主下一帧把 WS_EX_TOPMOST 摘回去时，钩子要按记录纠回来。
+static bool VEduToggleTopmost(HWND hWnd)
+{
+	if (!hWnd || !IsWindow(hWnd)) return false;
+	const bool on = (GetWindowLongW(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+	VEduSetTopMode(hWnd, on ? kEduTopOff : kEduTopOn);
+	if (on) VEduDropTopmost(hWnd);
+	else if (raSetWindowPos)
+		raSetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0,
+			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	VDebugLog(L"top toggle hwnd=%p -> %d", hWnd, on ? 0 : 1);
+	return !on;
 }
 
 static void VEduMenuCommand(HWND hWnd, int cmd)
@@ -4129,14 +4146,7 @@ static void VEduMenuCommand(HWND hWnd, int cmd)
 		return;
 	}
 	if (cmd == kEduMenuTopmost) {
-		const bool on = (GetWindowLongW(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-		// 记下来：宿主后面再把它改回去，钩子按这条记录纠回来。
-		VEduSetTopMode(hWnd, on ? kEduTopOff : kEduTopOn);
-		if (on) VEduDropTopmost(hWnd);
-		else if (raSetWindowPos)
-			raSetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0,
-				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-		VDebugLog(L"menu topmost hwnd=%p -> %d", hWnd, on ? 0 : 1);
+		VEduToggleTopmost(hWnd);
 		return;
 	}
 	if (cmd == kEduMenuClose) {
@@ -4999,6 +5009,18 @@ namespace GuardWindow {
 		if (!hbm || GetObjectW(hbm, sizeof(bm), &bm) != sizeof(bm)) return false;
 		return bm.bmWidth >= GetDeviceCaps(hdc, HORZRES)
 			&& bm.bmHeight >= GetDeviceCaps(hdc, VERTRES);
+	}
+
+	// 宿主自己的那两个入口。它的系统菜单项、工具条按钮点了就走这里，
+	// 和右键菜单共用同一份记录，不另开一套判断。
+	bool ToggleFullScreen(HWND hWnd)
+	{
+		return VEduToggleFullScreen(hWnd);
+	}
+
+	bool ToggleTopmost(HWND hWnd)
+	{
+		return VEduToggleTopmost(hWnd);
 	}
 }
 

@@ -55,7 +55,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261129-1405-statemode";
+static const wchar_t kBuildTag[] = L"20261129-1415-onemenu";
 
 #define DirectorySeparatorChar L'\\'
 #define AltDirectorySeparatorChar  L'/'
@@ -72,11 +72,9 @@ static const wchar_t kBuildTag[] = L"20261129-1405-statemode";
 #define IDC_SW_STATUS_RB_FAIL_FLASH 20009
 #define IDC_SW_STATUS_RB_FLASH_FAST 20010
 
+// 极域工具条上那两个按钮转发过来用的命令 ID。它们不是我们加的菜单项。
 #define IDM_TOPMOST 25600
 #define IDM_FULL 25601
-#define IDM_HELP_GB 25602
-#define IDM_CLOSE_GB 25603
-#define IDM_HELP_GB2 25604
 
 // INVALID_HHOOK_MOUSE / INVALID_HHOOK_KEYBOARD 已移到 HooksCommon.h 供 guard 模块共用
 
@@ -145,8 +143,6 @@ static HWND FindControlWindow()
 HWND desktopWindow, fakeDesktopWindow;
 HWND mainWindow;
 
-HMENU hMenuGb = NULL;
-HMENU hMenuGbP;
 HANDLE hThreadMain = NULL;
 HANDLE hThreadInitialize = NULL;
 DWORD uiThreadId = 0;
@@ -858,7 +854,6 @@ void VUnloadAll() {
 		{ VWndListGuard guard; jiYuWnds.clear(); }
 		{ VWndListGuard guard; jiYuWndCanSize.clear(); }
 		runOPWhiteList.clear();
-		if (hMenuGb) DestroyMenu(hMenuGb);
 		VUnInstallHooks();
 		loaded = false;
 	}
@@ -1214,23 +1209,8 @@ void VParamInit() {
 	screenWidth = GetSystemMetrics(SM_CXSCREEN);
 	screenHeight = GetSystemMetrics(SM_CYSCREEN);
 	currentPid = GetCurrentProcessId();
-
-	//创建广播的右键菜单
-
-	HBITMAP hIconExit = LoadBitmap(hInst, MAKEINTRESOURCE(IDB_EXIT));
-	HBITMAP hIconHelp = LoadBitmap(hInst, MAKEINTRESOURCE(IDB_HELP));
-
-	hMenuGb = CreatePopupMenu();
-	AppendMenu(hMenuGb, MF_STRING , IDM_HELP_GB, L"DzjsTrainer 添加的菜单");
-	AppendMenu(hMenuGb, MF_STRING, IDM_HELP_GB2, L"DzjsTrainer 帮助");
-	AppendMenu(hMenuGb, MF_SEPARATOR, 0, NULL);
-	AppendMenu(hMenuGb, MF_STRING, IDM_FULL, L"广播窗口全屏");
-	AppendMenu(hMenuGb, MF_STRING, IDM_TOPMOST, L"广播窗口置顶");
-	AppendMenu(hMenuGb, MF_SEPARATOR, 0, NULL);
-	AppendMenu(hMenuGb, MF_STRING, IDM_CLOSE_GB, L"关闭广播窗口");
-
-	SetMenuItemBitmaps(hMenuGb, IDM_CLOSE_GB, MF_BITMAP, hIconExit, hIconExit);
-	SetMenuItemBitmaps(hMenuGb, IDM_HELP_GB2, MF_BITMAP, hIconHelp, hIconHelp);
+	// 这里原先建过一套极域专用的右键菜单。现在窗口上的右键统一由 GuardWindow
+	// 那份菜单提供，两套并存的后果是右键时谁先到谁弹，屏幕上看就是两个菜单打架。
 }
 void VInitSettings()
 {
@@ -1750,32 +1730,10 @@ void VFixGuangBoWindow(HWND hWnd)
 	if ((style & WS_SYSMENU) != WS_SYSMENU)
 		style |= WS_SYSMENU;
 	SetWindowLong(hWnd, GWL_STYLE, style);
-	//增加菜单
-	GetSystemMenu(gbWindow, TRUE);
-	HMENU hMenu = GetSystemMenu(gbWindow, FALSE);
-	AppendMenu(hMenu, MF_SEPARATOR, MF_SEPARATOR, L"");
-	AppendMenu(hMenu, MF_STRING, IDM_FULL, L"广播窗口全屏");
-	AppendMenu(hMenu, MF_STRING, IDM_TOPMOST, L"广播窗口置顶");
-
-	LONG oldLong = GetWindowLong(gbWindow, GWL_EXSTYLE);
-	if ((oldLong & WS_EX_TOPMOST) == WS_EX_TOPMOST) {
-		CheckMenuItem(hMenu, IDM_TOPMOST, MF_CHECKED);
-		CheckMenuItem(hMenuGb, IDM_TOPMOST, MF_CHECKED);
-		gbCurrentIsTop = true;
-	}
-	else {
-		CheckMenuItem(hMenu, IDM_TOPMOST, MF_UNCHECKED);
-		CheckMenuItem(hMenuGb, IDM_TOPMOST, MF_UNCHECKED);
-		gbCurrentIsTop = false;
-	}
-	if (gbFullManual) {
-		CheckMenuItem(hMenu, IDM_FULL, MF_CHECKED);
-		CheckMenuItem(hMenuGb, IDM_FULL, MF_CHECKED);
-	}
-	else {
-		CheckMenuItem(hMenu, IDM_FULL, MF_UNCHECKED);
-		CheckMenuItem(hMenuGb, IDM_FULL, MF_UNCHECKED);
-	}
+	// 不再往宿主的系统菜单里挂「广播窗口全屏 / 置顶」。那两项和窗口右键菜单是
+	// 同一件事的第二份入口，界面上就变成「菜单里还有一套 DzjsTrainer 的东西」。
+	// 全屏与置顶统一收在右键菜单里，动作走 GuardWindow 的记录表。
+	gbCurrentIsTop = (GetWindowLong(gbWindow, GWL_EXSTYLE) & WS_EX_TOPMOST) == WS_EX_TOPMOST;
 
 	//类属性
 	LONG oldWndClsLong = GetClassLong(gbWindow, GCL_STYLE);
@@ -4184,20 +4142,8 @@ INT_PTR CALLBACK JiYuWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 		isGbFounded = false;
 	}
 	else if (message == WM_COMMAND) {
-		switch (wParam)
-		{
-		case IDM_FULL:
-		case IDM_TOPMOST: return SendMessage(hWnd, WM_SYSCOMMAND, wParam, NULL);
-		case IDM_HELP_GB: {
-			MessageBox(hWnd, L"这个右键菜单是 DzjsTrainer 为方便您控制广播全屏和窗口添加的。\n如果您需要打开极域的右键菜单，请在窗口中心右键。\n关于更多帮助，请查看 DzjsTrainer 帮助文档。 ", L"DzjsTrainer 提示", MB_ICONINFORMATION);
-			return 0;
-		}
-		case IDM_HELP_GB2: {
-			VSendMessageBack(L"hkb:showhelp", hWndMsgCenter);
-			return 0;
-		}
-		case IDM_CLOSE_GB: return SendMessage(hWnd, WM_SYSCOMMAND, SC_CLOSE, NULL);
-		}
+		// 旧的那套极域右键菜单（hMenuGb）已经撤掉，它自己的几个命令 ID 也就不必
+		// 再处理。剩下要管的只有极域 4.2.016HH 工具条上的两个按钮。
 		if (jiYuVersion == jiYuVersions::jiYuVersions402016HH) {
 			switch (wParam)
 			{
@@ -4213,41 +4159,21 @@ INT_PTR CALLBACK JiYuWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 		switch (wParam)
 		{
 		case IDM_TOPMOST: {
-			LONG oldLong = GetWindowLong(hWnd, GWL_EXSTYLE);
-			if ((oldLong & WS_EX_TOPMOST) == WS_EX_TOPMOST)
-			{
-				gbCurrentIsTop = false;
-
-				CheckMenuItem(hMenuGb, IDM_TOPMOST, MF_UNCHECKED);
-				CheckMenuItem(GetSystemMenu(hWnd, FALSE), IDM_TOPMOST, MF_UNCHECKED);
-				VSendMessageBack(L"hkb:gbuntop", hWndMsgCenter);
-			}
-			else {
-				//通知允许置顶设置
-				if (!allowGbTop) VSendMessageBack(L"hkb:algbtop", hWndMsgCenter);
-				gbCurrentIsTop = true;
-
-				CheckMenuItem(hMenuGb, IDM_TOPMOST, MF_CHECKED);
-				CheckMenuItem(GetSystemMenu(hWnd, FALSE), IDM_TOPMOST, MF_CHECKED);
-				VSendMessageBack(L"hkb:gbtop", hWndMsgCenter);
-			}
+			// 极域工具条上的置顶按钮。状态以 GuardWindow 的记录为准，主程序
+			// 面板要的那两条通知照旧发，免得面板和实际窗口各说各的。
+			const bool wasTop = (GetWindowLong(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == WS_EX_TOPMOST;
+			const bool on = GuardWindow::ToggleTopmost(hWnd);
+			gbCurrentIsTop = on;
+			if (on && !wasTop && !allowGbTop) VSendMessageBack(L"hkb:algbtop", hWndMsgCenter);
+			VSendMessageBack(on ? L"hkb:gbtop" : L"hkb:gbuntop", hWndMsgCenter);
 			if (jiYuVersion == jiYuVersions::jiYuVersions402016HH)
 				CheckDlgButton(jiYuGBToolWnd, 0x07E5, gbCurrentIsTop);
 			break;
 		}
 		case IDM_FULL: {
-			HMENU hMenu = GetSystemMenu(hWnd, FALSE);
-			gbFullManual = !gbFullManual;
-			if (gbFullManual) {
-				CheckMenuItem(hMenuGb, IDM_FULL, MF_CHECKED);
-				CheckMenuItem(hMenu, IDM_FULL, MF_CHECKED);
-				VSendMessageBack(L"hkb:gbmfull", hWndMsgCenter);
-			}
-			else {
-				CheckMenuItem(hMenuGb, IDM_FULL, MF_UNCHECKED);
-				CheckMenuItem(hMenu, IDM_FULL, MF_UNCHECKED);
-				VSendMessageBack(L"hkb:gbmnofull", hWndMsgCenter);
-			}
+			// 同上。gbFullManual 只当「现在是不是全屏」的镜像，动作本身由记录表裁决。
+			gbFullManual = GuardWindow::ToggleFullScreen(hWnd);
+			VSendMessageBack(gbFullManual ? L"hkb:gbmfull" : L"hkb:gbmnofull", hWndMsgCenter);
 			break;
 		}
 		case SC_CLOSE: {
@@ -4265,21 +4191,10 @@ INT_PTR CALLBACK JiYuWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lPar
 		if (wParam == VK_ESCAPE && fakeFull)
 			SendMessage(hWnd, WM_SYSCOMMAND, IDM_FULL, NULL);
 	}
-	else if (message == WM_RBUTTONUP) {
-
-		bool showMenu = true;
-		POINT pos;
-		pos.x = GET_X_LPARAM(lParam);
-		pos.y = GET_Y_LPARAM(lParam);
-
-		if (jiYuVersion == jiYuVersions::jiYuVersions40 && (pos.x > 60 || pos.y > 20)) 
-			showMenu = false;
-		if (showMenu) {
-			ClientToScreen(hWnd, &pos);
-			int id = TrackPopupMenu(hMenuGb, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pos.x + 10, pos.y + 10, NULL, hWnd, NULL);
-			SendMessage(hWnd, WM_COMMAND, id, NULL);
-		}
-	}
+	// 右键菜单不在这里弹。原来这里 TrackPopupMenu(hMenuGb) 出来的是极域专用的
+	// 那一套（第一项就写着「DzjsTrainer 添加的菜单」），和 GuardWindow 里那份
+	// 通用菜单是两个入口 —— 同一次右键谁先到谁弹，看屏幕就是两个菜单抢焦点。
+	// 现在只留 GuardWindow 那份，消息原样交回宿主过程，由它的子类决定弹什么。
 JOUT:
 	if (jiYuWndProc) return jiYuWndProc(hWnd, message, wParam, lParam);
 	else return DefWindowProc(hWnd, message, wParam, lParam);

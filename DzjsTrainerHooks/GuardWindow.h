@@ -52,4 +52,10 @@ namespace GuardWindow {
     // 只认整帧；局部块原样放行。命中返回 true，调用方直接返回成功。
     bool TryScaleRenderDib(HDC hdcDest, int x, int y, int cx, int cy,
                            const void *bits, const BITMAPINFO *bmi, UINT usage, DWORD rop);
+
+    // 宿主自己的「全屏 / 置顶」入口（它的系统菜单项、工具条按钮）也走这套记录。
+    // 不接这两个口子的话，宿主那条老逻辑会绕过记录表各改各的，同一件事两种结果。
+    // 都返回改完之后的状态：是否全屏、是否置顶。
+    bool ToggleFullScreen(HWND hWnd);
+    bool ToggleTopmost(HWND hWnd);
 }
