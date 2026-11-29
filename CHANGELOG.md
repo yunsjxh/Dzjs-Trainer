@@ -2,6 +2,36 @@
 
 All notable changes to Dzjs Trainer are documented in this file.
 
+## [1.0.7] - 2026-11-29
+
+### Added
+
+- A classroom broadcast opens as a normal window: a title bar of our own with minimize, full
+  screen and close, edges you can drag, and the size you leave it at is kept.
+- The windowed picture scales to the window instead of being cropped, for hosts that paint the
+  frame themselves and for those that blit it.
+- Right-clicking a broadcast gives one menu: full screen, always on top, window size in percent,
+  close and help.
+- Closing a broadcast asks first, and says the window cannot be brought back afterwards.
+
+### Changed
+
+- Full screen and always on top are what you last picked. Clicking full screen stays full screen,
+  and the classroom pushing the window back does not undo it.
+- A windowed broadcast releases the keyboard and mouse lock the classroom put on the machine.
+- The old JiYu-only menu is gone. Its tool bar buttons still work and share the same state.
+
+### Fixed
+
+- Dragging the frame no longer snaps back. The classroom re-sends the old size every 40 ms and
+  the rectangle being dragged is held instead.
+- Dragging the frame no longer turns the window full screen when the mouse is released.
+- Full screen no longer flips straight back to windowed.
+- Closing the broadcast window works again; the host ignored the request the menu was sending.
+- A host no longer dies in its own window procedure because we read its window titles by sending
+  it messages.
+- A crash inside a host leaves a report on disk instead of taking the classroom down quietly.
+
 ## [1.0.6] - 2026-11-21
 
 ### Added
