@@ -2169,11 +2169,14 @@ static void VEduEnsureResizable(HWND hWnd)
 {
 	const LONG style = GetWindowLongW(hWnd, GWL_STYLE);
 	if (style & WS_CHILD) return;
-	// 拖动子类只能从窗口自己的线程装。巡查线程走到这里时不装 —— 装了也不会
-	// 生效，还会把「已经装过」记错；宿主线程下一次窗口 API 调用会补上
-	// （见 VEduTickOnOwner）。
-	if (GetWindowThreadProcessId(hWnd, NULL) == GetCurrentThreadId())
-		VEduInstallDragProxy(hWnd);
+	// 拖动子类以前只从窗口自己的线程装，理由是「跨线程装了也不生效」。
+	// 日志证明这条理由反了：子窗口那层壳一直是巡查线程跨线程装上的
+	// （kid proxy ok owner=8160，巡查在 9028），而极域开替换画面时走的是
+	// minimal 分支 —— VInstallHooks 只装 JPEG/BitBlt 就 return，SetWindowPos /
+	// MoveWindow / DeferWindowPos 一个都没钩，VEduTickOnOwner 永远不会跑，
+	// 于是父窗口这层壳从来没装上过：全日志 drag proxy ok 0 条、wpc host 0 条、
+	// nccalc 0 条，位置一个都钉不住，只剩 1.2 秒一次的巡查去补，每次都输。
+	VEduInstallDragProxy(hWnd);
 	// **默认不加 WS_CAPTION**。宿主把画面画在整个窗口矩形上，一旦有了非客户区，
 	// 同一幅画就会错开一个标题栏高度画两份（两个窗口叠在一起的由来）。这里只
 	// 补 WS_THICKFRAME：它是 SC_SIZE 的前提，边框命中测试由子类自己给。
