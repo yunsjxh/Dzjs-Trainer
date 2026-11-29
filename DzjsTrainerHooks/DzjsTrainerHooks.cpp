@@ -55,7 +55,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261129-1150-parentproxy";
+static const wchar_t kBuildTag[] = L"20261129-1300-minimalgeom";
 
 #define DirectorySeparatorChar L'\\'
 #define AltDirectorySeparatorChar  L'/'
@@ -3391,7 +3391,22 @@ void VInstallHooks(VirusMode mode) {
 			if (hRI) CloseHandle(hRI);
 			else InterlockedExchange(&g_remoteInjectStarted, 0);
 		}
-		VDebugLog(L"VInstallHooks end mode=minimal hk28=%d hk27=%d hk26=%d hk33=%d hk23=%d hk41=%d", hk28, hk27, hk26, hk33, hk23, hk41);
+		// 强制窗口化要用的三个摆放钩子。它们和帧替换没有任何关系，但 minimal 分支
+		// 原本一个 34 项表的钩子都不装 —— 于是窗口化退化成「巡查每 1.2 秒缩一次」，
+		// 而极域本来也是 1.2 秒撑回一次，两边同频，屏幕上一秒闪一下。
+		// 只有在这三个 API 被调用的那一刻才知道宿主想把窗口摆成多大，也才能当场
+		// 把参数改成窗口尺寸，让它那一次布局从一开始就不成立。
+		// 关掉窗口化时钩子里的 windowedMode 为假，走的是原样放行加记录。
+		if (forceWindowed) {
+			if (raSetWindowPos && !hk1)
+				hk1 = VSetHookLogged(L"SetWindowPos(windowed)", (PVOID*)&raSetWindowPos, (PVOID)hkSetWindowPos);
+			if (raMoveWindow && !hk2)
+				hk2 = VSetHookLogged(L"MoveWindow(windowed)", (PVOID*)&raMoveWindow, (PVOID)hkMoveWindow);
+			if (faDeferWindowPos && !hk9)
+				hk9 = VSetHookLogged(L"DeferWindowPos(windowed)", (PVOID*)&faDeferWindowPos, (PVOID)hkDeferWindowPos);
+		}
+		VDebugLog(L"VInstallHooks end mode=minimal hk28=%d hk27=%d hk26=%d hk33=%d hk23=%d hk41=%d windowed=%d hk1=%d hk2=%d hk9=%d",
+			hk28, hk27, hk26, hk33, hk23, hk41, forceWindowed, hk1, hk2, hk9);
 		return;
 		}
 

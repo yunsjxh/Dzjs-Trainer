@@ -4062,10 +4062,16 @@ BOOL WINAPI hkSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx
 			VRecordBlock(L"SetWindowPos", L"SWP_HIDEWINDOW on backdrop dropped");
 		}
 		const bool fakeAllowed = fakeFull && VIsWindowGbOrHp(hWnd);
+		// 已经钉住的窗口，后面每一次「撑回整屏」都只是宿主的保活定时器，不是新请求。
+		// 再走一遍 VEduForceWindowed 会把用户拖到的位置重新算成居中百分比，
+		// 看上去就是窗口每隔一秒往中间跳一次。这种交给下面的
+		// VEduLockWindowGeometry 改参数就够了。
+		RECT pinProbe = {};
+		const bool pinnedBefore = VEduPinnedRect(hWnd, pinProbe);
 		// 全屏请求：吞掉它只能让宿主以为自己是全屏，底下的绘制层照旧铺满，
 		// 屏幕上就剩一片黑。改成工作区里的窗口再放行，宿主会跟着重排画面。
 		// askFullScreen 打开时先问一句，答「是」就走原样放行的老路。
-		if (!fakeAllowed && windowedMode && (uFlags & SWP_NOSIZE) == 0
+		if (!fakeAllowed && !pinnedBefore && windowedMode && (uFlags & SWP_NOSIZE) == 0
 			&& VEduShouldWindow(hWnd, cx, cy, (uFlags & SWP_SHOWWINDOW) != 0)) {
 			VEduForceWindowed(hWnd, x, y, cx, cy);
 			// 位置一起重设：请求里可能带 SWP_NOMOVE，那样窗口会卡在旧角落。
@@ -4136,7 +4142,9 @@ HDWP WINAPI hkDeferWindowPos(HDWP hWinPosInfo, HWND hWnd, HWND hWndInsertAfter, 
 			VRecordBlock(L"DeferWindowPos", L"SWP_HIDEWINDOW on backdrop dropped");
 		}
 		const bool fakeAllowed = fakeFull && VIsWindowGbOrHp(hWnd);
-		if (!fakeAllowed && windowedMode && (uFlags & SWP_NOSIZE) == 0
+		RECT pinProbe = {};
+		const bool pinnedBefore = VEduPinnedRect(hWnd, pinProbe);
+		if (!fakeAllowed && !pinnedBefore && windowedMode && (uFlags & SWP_NOSIZE) == 0
 			&& VEduShouldWindow(hWnd, cx, cy, (uFlags & SWP_SHOWWINDOW) != 0)) {
 			VEduForceWindowed(hWnd, x, y, cx, cy);
 			const bool dropTop = VEduWindowedDropTopmost(hWnd);
@@ -4197,7 +4205,9 @@ BOOL WINAPI hkMoveWindow(HWND hWnd, int x, int y, int cx, int cy, BOOL bRepaint)
 	{
 		if (g_eduAsking && VEduIsAskBox(hWnd)) return raMoveWindow(hWnd, x, y, cx, cy, bRepaint);
 		const bool fakeAllowed = fakeFull && VIsWindowGbOrHp(hWnd);
-		if (!fakeAllowed && windowedMode && VEduShouldWindow(hWnd, cx, cy)) {
+		RECT pinProbe = {};
+		const bool pinnedBefore = VEduPinnedRect(hWnd, pinProbe);
+		if (!fakeAllowed && !pinnedBefore && windowedMode && VEduShouldWindow(hWnd, cx, cy)) {
 			VEduForceWindowed(hWnd, x, y, cx, cy);
 			const BOOL moved = raMoveWindow(hWnd, x, y, cx, cy, bRepaint);
 			// MoveWindow 不带 z 序，窗口化之后自己补一次普通置顶。
