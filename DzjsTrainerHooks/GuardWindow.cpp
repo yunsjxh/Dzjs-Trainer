@@ -116,6 +116,7 @@ static void VEduResetCaptionState();
 static void VEduResetBackdrop();
 static bool VEduToggleFullScreen(HWND hWnd);
 static bool VEduToggleTopmost(HWND hWnd);
+static void VEduRequestClose(HWND hWnd);
 static HWND VEduCaptionOf(HWND parent);
 static void VEduGuardCaught(const wchar_t* where, EXCEPTION_POINTERS* info);
 static int  VEduCaptionHeight(HWND hWnd);
@@ -1512,7 +1513,7 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 					VEduToggleFullScreen(parent);
 					return 0;
 				}
-				PostMessageW(parent, WM_CLOSE, 0, 0);
+				VEduRequestClose(parent);
 			}
 			return 0;
 		}
@@ -4138,6 +4139,26 @@ static bool VEduToggleTopmost(HWND hWnd)
 	return !on;
 }
 
+// 关窗口统一走这一条。直接投 WM_CLOSE 在极域这类产品上没反应：它的广播窗口
+// 是学生端被动显示的，对 WM_CLOSE 不理，窗口还在，用户看到的就是「点了没动静」。
+// WM_SYSCOMMAND / SC_CLOSE 才是「用户点标题栏 ×」那条标准路径，宿主自己接了
+// 这个命令去做确认、停流、销毁。
+//
+// 同线程直接 SendMessage，异线程只投递 —— 宿主的 SC_CLOSE 处理里可能弹确认框，
+// 从消息中心线程同步等它，整个巡查都会停在那一个框上。
+static void VEduRequestClose(HWND hWnd)
+{
+	if (!hWnd || !IsWindow(hWnd)) return;
+	const bool sameThread = GetWindowThreadProcessId(hWnd, nullptr) == GetCurrentThreadId();
+	if (sameThread) SendMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+	else PostMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+	// 宿主完全不接这个命令时再补一条 WM_CLOSE。两步都发过还活着就只记日志，
+	// 不再往下强拆 —— 那是别人的窗口，硬 DestroyWindow 只会把宿主带崩。
+	if (IsWindow(hWnd)) PostMessageW(hWnd, WM_CLOSE, 0, 0);
+	VDebugLog(L"close request hwnd=%p sameThread=%d alive=%d",
+		hWnd, sameThread ? 1 : 0, IsWindow(hWnd) ? 1 : 0);
+}
+
 static void VEduMenuCommand(HWND hWnd, int cmd)
 {
 	if (!hWnd || !IsWindow(hWnd)) return;
@@ -4150,7 +4171,7 @@ static void VEduMenuCommand(HWND hWnd, int cmd)
 		return;
 	}
 	if (cmd == kEduMenuClose) {
-		PostMessageW(hWnd, WM_CLOSE, 0, 0);
+		VEduRequestClose(hWnd);
 		return;
 	}
 	if (cmd == kEduMenuHelp) {
