@@ -1719,6 +1719,15 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		// 松手走 WM_EXITSIZEMOVE，那时把新矩形钉上。
 		if (g_eduUserSizing) break;
 		if ((wp->flags & SWP_NOMOVE) && (wp->flags & SWP_NOSIZE)) break;
+		{
+			// 宿主每次想把窗口摆成什么，这里留一条。极域把自己的广播窗口每 1.2 秒
+			// 撑回 1718x918，可我们这边一条 `pos pinned` 都没有 —— 只有这条能把
+			// 「子类没装上」和「请求不走这个窗口过程」分开。
+			static volatile LONG s_wpc = 0;
+			if (InterlockedIncrement(&s_wpc) <= 40)
+				VDebugLog(L"wpc host hwnd=%p %d,%d %dx%d flags=0x%X",
+					hWnd, wp->x, wp->y, wp->cx, wp->cy, wp->flags);
+		}
 		RECT pin = {};
 		if (!VEduPinnedRect(hWnd, pin)) break;
 		const int pw = static_cast<int>(pin.right - pin.left);
@@ -1750,6 +1759,13 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 	// 两份 —— 屏幕上看起来就是两个窗口叠在一起，右上角还露出一块没画到的黑。
 	// 标题条由我们自己的子窗口画（VEduCaptionProc），不占非客户区。
 	case WM_NCCALCSIZE:
+		{
+			// wParam 是 TRUE 才需要重算客户区。一条都不来，说明窗口创建之后没人
+			// 再算过非客户区 —— 客户区尺寸会停在创建时那一套（带边框的）。
+			static volatile LONG s_nc = 0;
+			if (InterlockedIncrement(&s_nc) <= 12)
+				VDebugLog(L"nccalc hwnd=%p wParam=%d", hWnd, static_cast<int>(wParam));
+		}
 		// nativeFrame：非客户区交回系统，客户区从标题栏下面开始，系统自己画边框
 		// 和标题栏，拖拽走 SC_SIZE。宿主的整窗绘制由 hkGetWindowDC 剪到客户区。
 		if (forceWindowed && wParam && !nativeFrame) return 0;
@@ -1949,6 +1965,13 @@ static void VEduInstallDragProxy(HWND hWnd)
 		}
 	}
 	SetPropW(hWnd, kEduDragPropName, reinterpret_cast<HANDLE>(1));
+	// 子类到底装没装，日志里得能直接看见。极域的广播窗口每 1.2 秒被撑回整屏一次，
+	// 而 `pos pinned` 一条都没有 —— 要么子类没装，要么宿主的请求没走这个窗口过程，
+	// 这两种原因要靠这条日志分开。
+	static volatile LONG s_ok = 0;
+	if (InterlockedIncrement(&s_ok) <= 8)
+		VDebugLog(L"drag proxy ok hwnd=%p owner=%lu self=%lu",
+			hWnd, GetWindowThreadProcessId(hWnd, NULL), GetCurrentThreadId());
 }
 
 static void VEduRemoveDragProxy(HWND hWnd)
