@@ -352,6 +352,7 @@ static void VEduSetPinnedPos(HWND hWnd, int x, int y)
 	// 量到整屏时尺寸沿用上一次的 pin，只更新位置。
 	RECT rc = {};
 	int cx = 0, cy = 0;
+	bool needShrink = false;
 	if (hWnd && GetWindowRect(hWnd, &rc)) {
 		cx = static_cast<int>(rc.right - rc.left);
 		cy = static_cast<int>(rc.bottom - rc.top);
@@ -365,15 +366,16 @@ static void VEduSetPinnedPos(HWND hWnd, int x, int y)
 					VDebugLog(L"pin pos keep size hwnd=%p cur=%dx%d pin=%dx%d", hWnd, cx, cy, px, py);
 				cx = px;
 				cy = py;
-				// 窗口这会儿已经是整屏了，光把 pin 记回小尺寸没用：下一帧拖的还是
-				// 这块整屏，用户看到的就是「一拖就铺满」。这里直接把尺寸改回去。
-				// raSetWindowPos 是原函数，不再进钩子，不会递归。
-				if (raSetWindowPos)
-					raSetWindowPos(hWnd, NULL, x, y, px, py, SWP_NOZORDER | SWP_NOACTIVATE);
+				needShrink = true;
 			}
 		}
 	}
+	// **先改 pin 再动窗口**。反过来的话，下面那次 SetWindowPos 会走自己的
+	// WM_WINDOWPOSCHANGING，拿的还是上一格的 pin，于是每拖一帧就被按回上一格 ——
+	// 日志里位置在 312/306/303/293 之间倒退，用户看到的是「拖不动、窗口在抖」。
 	VEduSetPinnedRect(hWnd, x, y, cx, cy);
+	if (needShrink && raSetWindowPos)
+		raSetWindowPos(hWnd, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 // 这次还挡不挡。预算用完返回 false，调用方就此放手。
@@ -695,7 +697,10 @@ static void VEduRememberAnswer(HWND hWnd, bool allow)
 static bool VEduFullScreenAllowed(HWND hWnd)
 {
 	bool allow = false;
-	if (!askFullScreen) return false;
+	// 这里原有一句 `if (!askFullScreen) return false;`，把「询问框答过是」和
+	// 「用户从菜单里点了全屏」两条路一起堵死了：不弹框的默认配置下这个函数
+	// 永远返回假，于是点一次全屏，窗口刚铺满就被自己的钩子缩回窗口化。
+	// 答没答过和「要不要问」是两件事，不该由 askFullScreen 决定。
 	return VEduLookupAnswer(hWnd, allow) && allow;
 }
 
@@ -763,6 +768,9 @@ static bool VEduShouldWindow(HWND hWnd, int cx, int cy, bool willShow = false)
 	// 「请求铺满整个屏幕」，答完还被改小，四周重新露出黑边。
 	if (VEduIsTrainerWindow(hWnd)) return false;
 	if (!VEduCoversMonitor(hWnd, cx, cy)) return false;
+	// 用户自己点过「全屏」（菜单那一项，或者询问框答了是）：这段时间照他的意思。
+	// 不认这条，菜单刚把窗口铺满，下一步就被这里判成「宿主要全屏」又缩回去。
+	if (VEduFullScreenAllowed(hWnd)) return false;
 	if (!IsWindowVisible(hWnd) && !willShow) return false;
 	// 已经在问：别叠第二层框，也别放行 —— 宿主这时候还会把广播窗口撑满、置顶，
 	// 放行就等于让广播层盖到框上面。直接按窗口摆好，等这一轮答完再说。
@@ -1950,6 +1958,12 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		if (VEduShowMenuAt(hWnd, pt)) return 0;
 		break;
 	}
+	// 宿主的右键菜单走的是 WM_CONTEXTMENU。WM_RBUTTONUP 那条路返回 0 之后
+	// 本来不该再走到这儿，但右键落在渲染层上会被转一次、宿主的窗口过程也可能
+	// 自己发一条 —— 两条各弹一个，屏幕上就是两个菜单。这里统一吃掉。
+	case WM_CONTEXTMENU:
+		if (forceWindowed && (VEduIsTracked(hWnd) || VIsWindowGb(hWnd))) return 0;
+		break;
 	case WM_LBUTTONUP:
 		if (g_dragHwnd == hWnd) {
 			g_dragHwnd = NULL;
@@ -2117,6 +2131,13 @@ static bool VEduKidHandle(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, LRE
 		ClientToScreen(hWnd, &pt);
 		HWND parent = GetParent(hWnd);
 		if (parent && VEduShowMenuAt(parent, pt)) { out = 0; return true; }
+		break;
+	}
+	// 渲染层的右键也会走 WM_CONTEXTMENU。父窗口那边已经弹了菜单，这里再让
+	// 宿主弹一个，屏幕上就是两份。
+	case WM_CONTEXTMENU: {
+		HWND parent = GetParent(hWnd);
+		if (forceWindowed && parent && VEduIsTracked(parent)) { out = 0; return true; }
 		break;
 	}
 	case WM_LBUTTONUP:
@@ -3666,6 +3687,9 @@ static bool VEduShrinkFullScreenWindow(HWND hWnd, bool allowAsk)
 		VEduNoteForeignFullScreen(hWnd, fromW, fromH);
 		return false;
 	}
+	// 用户主动要的全屏（菜单点的那一次，或询问框答了是）：巡查别再缩回去。
+	// 钩子那两条路看的是 VEduShouldWindow，这里补上，不然巡查一秒后又窗口化。
+	if (VEduFullScreenAllowed(hWnd)) return false;
 	// allowAsk 本身就是「这条路上可以问」的意思，不再看 IsWindowVisible：
 	// 电子教室的广播窗口是藏着摆好尺寸、最后一下才 ShowWindow 的，ShowWindow
 	// 发生在窗口变成可见之前 —— 拿可见性当门槛，问句永远不会弹出来。
@@ -3778,6 +3802,18 @@ static bool VEduShowMenuAt(HWND hWnd, POINT pt)
 	VEduMenuInit();
 	if (!g_eduMenu || !g_eduMenuSize) return false;
 
+	// 同一次右键会被好几个入口看到：标题条、渲染子窗口、父窗口，谁先到谁弹。
+	// TrackPopupMenu 在自己的模态循环里跑，第二个进来的会跟第一个抢焦点 ——
+	// 屏幕上就是两个菜单叠着闪。这里只放第一个进来，后来的当「已经处理」返回，
+	// 调用方就不会再把它交给宿主。
+	static volatile LONG s_open = 0;
+	if (InterlockedCompareExchange(&s_open, 1, 0) != 0) return true;
+	WCHAR showCls[48] = {};
+	VEduClassNameOf(hWnd, showCls, _countof(showCls));
+	static volatile LONG s_show = 0;
+	if (InterlockedIncrement(&s_show) <= 24)
+		VDebugLog(L"menu show hwnd=%p class=%s at %d,%d", hWnd, showCls[0] ? showCls : L"-", pt.x, pt.y);
+
 	RECT rc = {};
 	GetWindowRect(hWnd, &rc);
 	const bool full = VEduCoversMonitor(hWnd,
@@ -3801,6 +3837,7 @@ static bool VEduShowMenuAt(HWND hWnd, POINT pt)
 		pt.x, pt.y, 0, hWnd, NULL);
 	// 不补这一下，菜单关掉之后宿主的第一个点击会被吃掉。
 	PostMessageW(hWnd, WM_NULL, 0, 0);
+	InterlockedExchange(&s_open, 0);
 	if (cmd) VEduMenuCommand(hWnd, cmd);
 	return true;
 }
