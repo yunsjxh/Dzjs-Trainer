@@ -570,7 +570,7 @@ static bool VEduSourceAspect(HWND hWnd, int& sw, int& sh)
 	return sw > 0 && sh > 0;
 }
 
-static void VEduResetAnswers();
+static void VEduResetStates();
 
 void VEduResetWindowedState()
 {
@@ -617,33 +617,49 @@ void VEduResetWindowedState()
 	InterlockedExchange(&g_eduTrackedLive, 0);
 	InterlockedExchange(&g_eduScaleOff, 0);
 	VEduResetBackdrop();
-	VEduResetAnswers();
+	VEduResetStates();
 }
 
 static bool VEduCoversMonitor(HWND hWnd, int cx, int cy);
 static bool VEduIsOwnWindow(HWND hWnd);
 static bool VEduIsTrainerWindow(HWND hWnd);
 
-// ===== 全屏请求的询问 ========================================================
-// 「先问一句」这条路径按窗口记答案：广播时宿主会连着发一串全屏请求（改尺寸、
-// 再置顶、再改一次），每帧问一次没法用。同一个窗口在 10 分钟内沿用第一次的答案；
-// 窗口标题/用途变了、10 分钟过了会重新问。
+// ===== 一个窗口怎么摆：查记录，不猜 ==========================================
+// 只有两档，用户说了算：
+//   kEduModeWindowed  窗口化（默认值，「没有记录」就是这一档）
+//   kEduModeFull      全屏（用户点过菜单里的「全屏」，或询问框答了「是」）
 //
-// 框是从**调用线程**弹的，也就是宿主自己的 UI 线程 —— 它本来就是要抢屏幕，
-// 停下来等一句话不影响它。但在框里 pumping 消息会让同一路径重入，所以用
-// g_eduAsking 挡住重入：正在问的时候不叠第二层框，也不放行宿主的新请求 ——
-// 只让框自己的窗口操作过去，其余照常改小、摘置顶，免得广播层把框盖住。
-struct VEduAnswer {
-	HWND      hwnd;
-	bool      allow;
-	ULONGLONG tick;
+// 置顶也是一档记录：默认、强制开、强制关，用户点过就以他点的为准。
+//
+// 记录分两层：窗口级和窗口类级。宿主广播时经常一帧一个新窗口（HWND 变），类级
+// 记录让新窗口沿用上一帧的选择，用户不用每帧重新点。没有有效期 —— 点过一次就是
+// 那个意思，除非他再点一次。以前这里是 10 分钟 TTL 的「答案」，过期就忘，于是
+// 同一个窗口过一会儿又自己缩回去，看起来就是「点全屏没用」。
+//
+// 判断链也就只剩一句：记录说窗口化才窗口化，别的一律放行。
+//
+// 询问框还是从**调用线程**弹（宿主自己的 UI 线程）。在框里 pumping 消息会让同一
+// 路径重入，所以用 g_eduAsking 挡重入：正在问的时候不叠第二层框，也不放行宿主的
+// 新请求 —— 只让框自己的窗口操作过去，其余照常改小、摘置顶，免得框被盖住。
+enum : int {
+	kEduModeWindowed = 0,
+	kEduModeFull     = 1,
+	kEduTopDefault   = 0,
+	kEduTopOn        = 1,
+	kEduTopOff       = 2,
 };
 
-static VEduAnswer g_eduAnswers[8] = {};
-static SRWLOCK g_eduAnswerLock = SRWLOCK_INIT;
-static volatile LONG g_eduAsking = 0;
+struct VEduWinState {
+	HWND      hwnd;       // 非空 = 窗口级记录
+	WCHAR     cls[48];    // 窗口级记下当时的类名；类级记录靠它匹配
+	int       mode;
+	int       top;
+	ULONGLONG tick;       // 只用来淘汰最旧的槽，不是有效期
+};
 
-static const ULONGLONG kEduAnswerTtlMs = 10ULL * 60 * 1000;
+static VEduWinState g_eduStates[24] = {};
+static SRWLOCK g_eduStateLock = SRWLOCK_INIT;
+static volatile LONG g_eduAsking = 0;
 static const WCHAR kEduAskTitle[] = L"极宇训练器 - 全屏请求";
 // 框要是没人答，宿主就一直停在那儿。这里等多久，宿主那条线程就死多久 ——
 // 框是盖在广播层上面弹的，用户常常根本看不见，于是「点什么都没反应」。
@@ -695,68 +711,128 @@ static DWORD WINAPI VEduAskTimeoutThread(LPVOID param)
 	return 0;
 }
 
-static void VEduResetAnswers()
+static void VEduResetStates()
 {
-	AcquireSRWLockExclusive(&g_eduAnswerLock);
-	SecureZeroMemory(g_eduAnswers, sizeof(g_eduAnswers));
-	ReleaseSRWLockExclusive(&g_eduAnswerLock);
+	AcquireSRWLockExclusive(&g_eduStateLock);
+	SecureZeroMemory(g_eduStates, sizeof(g_eduStates));
+	ReleaseSRWLockExclusive(&g_eduStateLock);
 }
 
-// 查这个窗口上一次答的是什么。查不到返回 false（该问了）。
-static bool VEduLookupAnswer(HWND hWnd, bool& allow)
+// 查记录：先按窗口，再按窗口类。found = 查到了（否则就是默认档）。
+static bool VEduStateFind(HWND hWnd, int* mode, int* top)
 {
-	allow = false;
+	if (mode) *mode = kEduModeWindowed;
+	if (top) *top = kEduTopDefault;
 	if (!hWnd) return false;
-	const ULONGLONG now = GetTickCount64();
+
+	WCHAR cls[48] = {};
+	VEduClassNameOf(hWnd, cls, _countof(cls));
 	bool found = false;
-	AcquireSRWLockShared(&g_eduAnswerLock);
-	for (int i = 0; i < _countof(g_eduAnswers); ++i) {
-		if (g_eduAnswers[i].hwnd != hWnd) continue;
-		if (now - g_eduAnswers[i].tick > kEduAnswerTtlMs) break;
-		allow = g_eduAnswers[i].allow;
-		found = true;
-		break;
+	AcquireSRWLockShared(&g_eduStateLock);
+	for (int pass = 0; pass < 2 && !found; ++pass) {
+		for (int i = 0; i < _countof(g_eduStates); ++i) {
+			const VEduWinState& s = g_eduStates[i];
+			if (pass == 0) {
+				if (!s.hwnd || s.hwnd != hWnd) continue;
+			} else {
+				if (s.hwnd || !s.cls[0] || !cls[0]) continue;
+				if (wcscmp(s.cls, cls) != 0) continue;
+			}
+			if (mode) *mode = s.mode;
+			if (top) *top = s.top;
+			found = true;
+			break;
+		}
 	}
-	ReleaseSRWLockShared(&g_eduAnswerLock);
+	ReleaseSRWLockShared(&g_eduStateLock);
 	return found;
 }
 
-static void VEduRememberAnswer(HWND hWnd, bool allow)
+// 写记录。窗口级和类级各写一条：窗口级认这一个窗口，类级让下一帧新建的同款
+// 窗口沿用。setMode / setTop 分开，改置顶不该顺手把模式重置掉。
+static void VEduStateWrite(HWND hWnd, bool setMode, int mode, bool setTop, int top)
 {
 	if (!hWnd) return;
+	WCHAR cls[48] = {};
+	VEduClassNameOf(hWnd, cls, _countof(cls));
 	const ULONGLONG now = GetTickCount64();
-	AcquireSRWLockExclusive(&g_eduAnswerLock);
-	int slot = -1;
-	int oldest = 0;
-	for (int i = 0; i < _countof(g_eduAnswers); ++i) {
-		if (g_eduAnswers[i].hwnd == hWnd) { slot = i; break; }
-		if (!g_eduAnswers[i].hwnd) { slot = i; break; }
-		if (g_eduAnswers[i].tick < g_eduAnswers[oldest].tick) oldest = i;
+
+	AcquireSRWLockExclusive(&g_eduStateLock);
+	for (int pass = 0; pass < 2; ++pass) {
+		if (pass == 1 && !cls[0]) break;
+		int slot = -1;
+		bool isNew = false;
+		int oldest = 0;
+		for (int i = 0; i < _countof(g_eduStates); ++i) {
+			const VEduWinState& s = g_eduStates[i];
+			bool hit = false;
+			if (pass == 0) hit = (s.hwnd == hWnd);
+			else hit = (!s.hwnd && s.cls[0] && cls[0] && wcscmp(s.cls, cls) == 0);
+			if (hit) { slot = i; break; }
+			if (!s.hwnd && !s.cls[0]) {
+				if (slot < 0) { slot = i; isNew = true; }
+			} else if (s.tick < g_eduStates[oldest].tick) {
+				oldest = i;
+			}
+		}
+		if (slot < 0) { slot = oldest; isNew = true; }
+		VEduWinState& s = g_eduStates[slot];
+		// 淘汰出来的槽可能还带着上个窗口的档位：不清零的话，新窗口会继承
+		// 一个它没点过的「全屏」。
+		if (isNew) SecureZeroMemory(&s, sizeof(s));
+		s.hwnd = (pass == 0) ? hWnd : NULL;
+		if (cls[0]) wcscpy_s(s.cls, cls);
+		if (setMode) s.mode = mode;
+		if (setTop) s.top = top;
+		s.tick = now;
 	}
-	if (slot < 0) slot = oldest;
-	g_eduAnswers[slot].hwnd = hWnd;
-	g_eduAnswers[slot].allow = allow;
-	g_eduAnswers[slot].tick = now;
-	ReleaseSRWLockExclusive(&g_eduAnswerLock);
+	ReleaseSRWLockExclusive(&g_eduStateLock);
 }
 
-// 这个窗口是不是刚被「允许全屏」过。置顶拦截要认它：用户点了允许，再把人家的
-// 置顶摘掉，广播窗口就会缩到别的窗口后面去。
+static int VEduModeOf(HWND hWnd)
+{
+	int mode = kEduModeWindowed;
+	VEduStateFind(hWnd, &mode, nullptr);
+	return mode;
+}
+
+static int VEduTopModeOf(HWND hWnd)
+{
+	int top = kEduTopDefault;
+	VEduStateFind(hWnd, nullptr, &top);
+	return top;
+}
+
+static void VEduSetMode(HWND hWnd, int mode)
+{
+	if (!hWnd) return;
+	VEduStateWrite(hWnd, true, mode, false, kEduTopDefault);
+	WCHAR cls[48] = {};
+	VEduClassNameOf(hWnd, cls, _countof(cls));
+	VDebugLog(L"mode set hwnd=%p class=%s -> %s", hWnd, cls[0] ? cls : L"-",
+		mode == kEduModeFull ? L"full" : L"windowed");
+}
+
+static void VEduSetTopMode(HWND hWnd, int top)
+{
+	VEduStateWrite(hWnd, false, kEduModeWindowed, true, top);
+	VDebugLog(L"topmode set hwnd=%p -> %d", hWnd, top);
+}
+
+// 记录说全屏就是全屏。所有窗口操作入口共用这一句，不再各自判断。
+// 这里原有一版按 10 分钟 TTL 的「答案」判，过期就忘 —— 用户点一次全屏，
+// 十分钟后同样的窗口又自己缩回去，看起来就是「点了没用」。
 static bool VEduFullScreenAllowed(HWND hWnd)
 {
-	bool allow = false;
-	// 这里原有一句 `if (!askFullScreen) return false;`，把「询问框答过是」和
-	// 「用户从菜单里点了全屏」两条路一起堵死了：不弹框的默认配置下这个函数
-	// 永远返回假，于是点一次全屏，窗口刚铺满就被自己的钩子缩回窗口化。
-	// 答没答过和「要不要问」是两件事，不该由 askFullScreen 决定。
-	return VEduLookupAnswer(hWnd, allow) && allow;
+	return VEduModeOf(hWnd) == kEduModeFull;
 }
 
 // 返回值：true = 放行全屏，false = 改成窗口。
 static bool VEduAskFullScreen(HWND hWnd, int cx, int cy)
 {
-	bool allow = false;
-	if (VEduLookupAnswer(hWnd, allow)) return allow;
+	// 记录里已经有这一档就直接照办，不再问第二遍。
+	int mode = kEduModeWindowed;
+	if (VEduStateFind(hWnd, &mode, nullptr)) return mode == kEduModeFull;
 	if (InterlockedCompareExchange(&g_eduAsking, 1, 0) != 0) return true;
 
 	WCHAR cls[48] = {};
@@ -769,7 +845,8 @@ static bool VEduAskFullScreen(HWND hWnd, int cx, int cy)
 		L"「%s」请求铺满整个屏幕（%d × %d）。\n\n"
 		L"选「是」：照它说的全屏。\n"
 		L"选「否」：改成工作区 %d%% 的可拖动窗口，可以自己拉大小。\n\n"
-		L"同一个窗口 10 分钟内不再询问。",
+		L"答过就记住（这个窗口和它的同类窗口），以后不再问；\n"
+		L"要改回来，在窗口上右键，菜单里有「全屏」。",
 		title[0] ? title : (cls[0] ? cls : L"电子教室"), cx, cy, windowedPercent);
 
 	HANDLE timeout = CreateThread(NULL, 0, VEduAskTimeoutThread, NULL, 0, NULL);
@@ -784,8 +861,8 @@ static bool VEduAskFullScreen(HWND hWnd, int cx, int cy)
 		MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND | MB_DEFBUTTON1);
 	InterlockedExchange(&g_eduAsking, 0);
 
-	allow = (answer == IDYES);
-	VEduRememberAnswer(hWnd, allow);
+	const bool allow = (answer == IDYES);
+	VEduSetMode(hWnd, allow ? kEduModeFull : kEduModeWindowed);
 	VDebugLog(L"windowed ask hwnd=%p class=%s title=%s %dx%d -> %s",
 		hWnd, cls[0] ? cls : L"-", title[0] ? title : L"-", cx, cy,
 		allow ? L"allow" : L"windowed");
@@ -805,6 +882,10 @@ static bool VEduAskFullScreen(HWND hWnd, int cx, int cy)
 static bool VEduShouldWindow(HWND hWnd, int cx, int cy, bool willShow = false)
 {
 	if (!loaded || !forceWindowed || !hWnd) return false;
+	// 唯一裁决点：记录说全屏就是全屏，一个字的判断都不做。
+	// 窗口化、置顶、菜单、巡查全都问这一句，别处不再各判一遍 —— 以前每个入口
+	// 都自己攒一套条件，改一处忘一处，同样的窗口在不同入口拿到不同结论。
+	if (VEduModeOf(hWnd) == kEduModeFull) return false;
 	// 子窗口不是「窗口」。广播画面那层滚动框本身就是个子窗口，尺寸和整屏一样大，
 	// 早先被当成全屏窗口改小过一回：既没有标题栏也没法拖，还把父窗口的客户区
 	// 挖掉一块。只处理顶层窗口。
@@ -816,9 +897,6 @@ static bool VEduShouldWindow(HWND hWnd, int cx, int cy, bool willShow = false)
 	// 「请求铺满整个屏幕」，答完还被改小，四周重新露出黑边。
 	if (VEduIsTrainerWindow(hWnd)) return false;
 	if (!VEduCoversMonitor(hWnd, cx, cy)) return false;
-	// 用户自己点过「全屏」（菜单那一项，或者询问框答了是）：这段时间照他的意思。
-	// 不认这条，菜单刚把窗口铺满，下一步就被这里判成「宿主要全屏」又缩回去。
-	if (VEduFullScreenAllowed(hWnd)) return false;
 	if (!IsWindowVisible(hWnd) && !willShow) return false;
 	// 已经在问：别叠第二层框，也别放行 —— 宿主这时候还会把广播窗口撑满、置顶，
 	// 放行就等于让广播层盖到框上面。直接按窗口摆好，等这一轮答完再说。
@@ -2407,6 +2485,8 @@ static void VEduEnsureResizable(HWND hWnd)
 static bool VEduLockWindowGeometry(HWND hWnd, int& x, int& y, int& cx, int& cy, UINT& uFlags)
 {
 	if (!forceWindowed || !hWnd) return false;
+	// 记录为全屏：宿主要怎么摆就怎么摆，一个参数都不改。
+	if (VEduFullScreenAllowed(hWnd)) return false;
 	// 我们自己摆的、用户正在拖的、询问框自己的操作，一律放行。
 	// 我们自己发起的挪动（拖标题条、拖客户区那条路）一律放行。
 	if (g_eduPermitMove) return false;
@@ -2788,6 +2868,8 @@ static void VEduTickOnOwner(HWND hWnd)
 	HWND parent = hWnd;
 	if (VEduIsRenderKid(hWnd)) parent = GetParent(hWnd);
 	if (!parent || !VEduIsTracked(parent)) return;
+	// 记录为全屏：标题条、渲染层都按整屏走，不再按窗口化那一套摆。
+	if (VEduFullScreenAllowed(parent)) return;
 	if (GetWindowThreadProcessId(parent, NULL) != GetCurrentThreadId()) return;
 	static __declspec(thread) int s_inTick = 0;
 	if (s_inTick) return;
@@ -2911,8 +2993,11 @@ bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, i
 	const bool kid = VEduIsRenderKid(wnd);
 	// 两种目标：宿主画在渲染子窗口上（极域），或者根本不用子窗口、直接画在
 	// 广播窗口自己的客户区上（联想传奇）。后者以前被 g_eduKidLive 挡在门外。
-	if (!kid && !VEduIsTracked(wnd))
+	if (!kid && (!VEduIsTracked(wnd) || VEduFullScreenAllowed(wnd)))
 		return VEduScaleSkipLog(L"not-kid", wnd, hdcSrc, cx, cy);
+	// 记录为全屏：画面按整屏 1:1 画，缩了反而糊。
+	if (VEduFullScreenAllowed(wnd))
+		return VEduScaleSkipLog(L"full-mode", wnd, hdcSrc, cx, cy);
 
 	RECT rcClient = {};
 	if (!GetClientRect(wnd, &rcClient)) return false;
@@ -3179,6 +3264,13 @@ static bool VEduWindowedDropTopmost(HWND hWnd, bool becomingWindowed = false)
 	// 把桌面的 WS_EX_TOPMOST 也一起处理了。
 	if (!VEduIsOwnWindow(hWnd)) return false;
 	if (g_eduAsking || blockTopmost) return true;
+	// 用户在菜单里点过置顶开关：按他点的，宿主后面再改也按这条纠回来。
+	const int top = VEduTopModeOf(hWnd);
+	if (top == kEduTopOn) return false;
+	if (top == kEduTopOff) return true;
+	// 记录为全屏：这是用户要的前景窗口，铺满也不摘它的置顶。
+	// 铺满就摘那条只对背景层（黑底、遮罩）成立 —— 它们没有记录，走下面的几何判。
+	if (VEduFullScreenAllowed(hWnd)) return false;
 	if (becomingWindowed) return false;
 	RECT rc = {};
 	if (!GetWindowRect(hWnd, &rc)) return false;
@@ -3800,6 +3892,9 @@ static void VEduShrinkBread(const wchar_t* step, HWND hWnd, int a = 0, int b = 0
 static bool VEduShrinkFullScreenWindow(HWND hWnd, bool allowAsk)
 {
 	if (!loaded || !forceWindowed || !hWnd) return false;
+	// 记录里是全屏：巡查和 ShowWindow 两条兜底路径都不碰它。放在最前面，
+	// 后面那些判据只对「记录为窗口化」的窗口有意义。
+	if (VEduFullScreenAllowed(hWnd)) return false;
 	// 用户正在拖边框：这一段的尺寸都是中间态，拉着拉着盖住监视器是过程而不是
 	// 结果。巡查这时候插一手把窗口缩回去，等于把用户的拖动进度抹掉。
 	if (g_eduUserSizing) return false;
@@ -3820,9 +3915,6 @@ static bool VEduShrinkFullScreenWindow(HWND hWnd, bool allowAsk)
 		VEduNoteForeignFullScreen(hWnd, fromW, fromH);
 		return false;
 	}
-	// 用户主动要的全屏（菜单点的那一次，或询问框答了是）：巡查别再缩回去。
-	// 钩子那两条路看的是 VEduShouldWindow，这里补上，不然巡查一秒后又窗口化。
-	if (VEduFullScreenAllowed(hWnd)) return false;
 	// allowAsk 本身就是「这条路上可以问」的意思，不再看 IsWindowVisible：
 	// 电子教室的广播窗口是藏着摆好尺寸、最后一下才 ShowWindow 的，ShowWindow
 	// 发生在窗口变成可见之前 —— 拿可见性当门槛，问句永远不会弹出来。
@@ -4004,19 +4096,23 @@ static void VEduToggleFullScreen(HWND hWnd)
 	const bool full = VEduCoversMonitor(hWnd,
 		static_cast<int>(rc.right - rc.left), static_cast<int>(rc.bottom - rc.top));
 	if (full) {
-		// 从全屏回到窗口：这是用户自己的意思，不用再问一遍。
-		VEduRememberAnswer(hWnd, false);
+		// 从全屏回到窗口：记成窗口化，之后所有入口都按这一档办。
+		VEduSetMode(hWnd, kEduModeWindowed);
 		VEduShrinkFullScreenWindow(hWnd, false);
 	}
 	else {
-		// 用户主动要全屏：记住这条答案，10 分钟内巡查和钩子都别再缩。
-		VEduRememberAnswer(hWnd, true);
+		// 用户主动要全屏：记成全屏。之后巡查、钩子、ShowWindow 全部放行，
+		// 不再需要「记住刚才答过什么」那种带有效期的临时状态。
+		VEduSetMode(hWnd, kEduModeFull);
 		// 全屏是用户自己的意思，钉住的位置先放开，否则这次移动会被自己挡回去。
 		VEduClearPinnedPos(hWnd);
 		MONITORINFO mi = { sizeof(mi) };
 		HMONITOR mon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+		// 用户点过「取消置顶」就一直不置顶，没点过才给 TOPMOST。
+		const bool noTop = (VEduTopModeOf(hWnd) == kEduTopOff);
 		if (mon && GetMonitorInfoW(mon, &mi) && raSetWindowPos)
-			raSetWindowPos(hWnd, HWND_TOPMOST, mi.rcMonitor.left, mi.rcMonitor.top,
+			raSetWindowPos(hWnd, noTop ? HWND_NOTOPMOST : HWND_TOPMOST,
+				mi.rcMonitor.left, mi.rcMonitor.top,
 				mi.rcMonitor.right - mi.rcMonitor.left,
 				mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOACTIVATE);
 	}
@@ -4034,8 +4130,11 @@ static void VEduMenuCommand(HWND hWnd, int cmd)
 	}
 	if (cmd == kEduMenuTopmost) {
 		const bool on = (GetWindowLongW(hWnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-		if (raSetWindowPos)
-			raSetWindowPos(hWnd, on ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0,
+		// 记下来：宿主后面再把它改回去，钩子按这条记录纠回来。
+		VEduSetTopMode(hWnd, on ? kEduTopOff : kEduTopOn);
+		if (on) VEduDropTopmost(hWnd);
+		else if (raSetWindowPos)
+			raSetWindowPos(hWnd, HWND_TOPMOST, 0, 0, 0, 0,
 				SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 		VDebugLog(L"menu topmost hwnd=%p -> %d", hWnd, on ? 0 : 1);
 		return;
@@ -4276,7 +4375,7 @@ BOOL WINAPI hkSetForegroundWindow(HWND hWnd)
 	// 焦点」。广播窗口已经是普通窗口，没有理由继续霸占前台：这里回 TRUE
 	// （让宿主以为成功，别重试），实际不执行。
 	// 用户自己点窗口是系统行为，不经过这条 API，不受影响。
-	if (loaded && forceWindowed && VEduIsTracked(hWnd)) {
+	if (loaded && forceWindowed && VEduIsTracked(hWnd) && !VEduFullScreenAllowed(hWnd)) {
 		static volatile LONG s_n = 0;
 		if (InterlockedIncrement(&s_n) <= 8)
 			VRecordBlock(L"SetForegroundWindow", L"windowed target dropped");
@@ -4671,6 +4770,7 @@ BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow)
 	// 直接按监视器摆；下面的 VEduWindowIfFullScreen 判的是「此刻是不是整屏」，
 	// 而这时候它还是小窗，判据不成立，于是照旧铺满。这里直接换成普通显示。
 	if (loaded && forceWindowed && !fakeAllowed && VEduIsTracked(hWnd)
+		&& !VEduFullScreenAllowed(hWnd)
 		&& (nCmdShow == SW_MAXIMIZE || nCmdShow == SW_MAX || nCmdShow == SW_SHOWMAXIMIZED)) {
 		int x = 0, y = 0, cx = 0, cy = 0;
 		VEduWindowedRect(hWnd, x, y, cx, cy);
