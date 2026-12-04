@@ -68,6 +68,31 @@ UPEXPORT_CFUNC(BOOL) JUpdater_FetchManifest(JUpdaterManifestInfo* info)
 	return TRUE;
 }
 
+// 赞助者名单：同样只读，但上下行都要签名。正文原样带回，解析放在界面层 ——
+// 库里不需要知道"棒棒糖"和"奶茶"是什么意思。
+UPEXPORT_CFUNC(BOOL) JUpdater_FetchSponsors(char* bodyUtf8, size_t bodyChars,
+	wchar_t* errorText, size_t errorChars)
+{
+	if (errorText && errorChars) errorText[0] = L'\0';
+	if (!bodyUtf8 || bodyChars == 0) return FALSE;
+	bodyUtf8[0] = '\0';
+
+	std::string body;
+	std::wstring error;
+	const bool ok = UpdaterManifest::FetchSponsors(body, error);
+	if (errorText && errorChars) {
+		wcsncpy_s(errorText, errorChars, error.c_str(), _TRUNCATE);
+	}
+	if (!ok) return FALSE;
+
+	// 截断而不是失败：截断的名单仍然可读，直接丢空会让界面显示"暂无"，
+	// 那是在撒谎。留一个 NUL 结尾，调用方按 C 串用。
+	const size_t copy = body.size() < bodyChars - 1 ? body.size() : bodyChars - 1;
+	memcpy(bodyUtf8, body.data(), copy);
+	bodyUtf8[copy] = '\0';
+	return TRUE;
+}
+
 UPEXPORT_CFUNC(int) JUpdater_CompareVersion(const wchar_t* left, const wchar_t* right)
 {
 	return UpdaterManifest::CompareVersions(left ? left : L"", right ? right : L"");

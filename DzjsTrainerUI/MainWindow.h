@@ -383,6 +383,7 @@ private:
 	RECT networkProjectRect{};
 	RECT aboutUpdateRect{};
 	RECT aboutFeedbackRect{};
+	RECT aboutSponsorsRect{};
 	RECT aboutExitRect{};
 	HWND aboutExitButton = nullptr;
 	RECT teacherLaunchRect{};
@@ -487,7 +488,7 @@ private:
 	bool ProtectDialogVisible() const { return protectDialogVisible; }
 	bool ModalDialogVisible() const {
 		return UpdateDialogVisible() || ProcessPickerVisible() || ProtectDialogVisible() ||
-			FeedbackDialogVisible();
+			FeedbackDialogVisible() || SponsorDialogVisible();
 	}
 	void PaintProtectDialog(Gdiplus::Graphics& g, int width, int height);
 	void OpenProtectDialog();
@@ -512,6 +513,33 @@ private:
 	RECT feedbackSubmitRect{};
 	bool FeedbackDialogVisible() const { return feedbackDialogVisible; }
 	void PaintFeedbackDialog(Gdiplus::Graphics& g, int width, int height);
+	// 「赞助者」：名单由服务器签名下发（上下行都签），读完缓存在程序目录，
+	// 六小时内不重复拉。没有网络时显示上次缓存，从没拉到过就显示"暂无"。
+	struct SponsorEntry {
+		std::wstring name;
+		std::wstring note;
+	};
+	bool sponsorDialogVisible = false;
+	float sponsorDialogAppear = 0.0f;
+	bool sponsorLoading = false;
+	bool sponsorLoadFailed = false;
+	std::wstring sponsorStatus;
+	std::vector<SponsorEntry> sponsorLollipop;
+	std::vector<SponsorEntry> sponsorMilktea;
+	RECT sponsorCloseRect{};
+	RECT sponsorRefreshRect{};
+	RECT sponsorSupportRect{};
+	bool SponsorDialogVisible() const { return sponsorDialogVisible; }
+	void PaintSponsorDialog(Gdiplus::Graphics& g, int width, int height);
+	void OpenSponsorDialog();
+	void CloseSponsorDialog();
+	void StartSponsorRefresh(bool userInitiated);
+	void FinishSponsorRefresh(bool ok, const std::string& body, const std::wstring& error);
+	void ApplySponsorText(const std::string& utf8);
+	void SaveSponsorCache(const std::string& utf8);
+	std::wstring SponsorCachePath() const;
+	int HitSponsorDialogAt(POINT point) const;
+	bool HandleSponsorDialogClick(POINT point);
 	void OpenFeedbackDialog();
 	void CloseFeedbackDialog();
 	void EnsureFeedbackEdits();

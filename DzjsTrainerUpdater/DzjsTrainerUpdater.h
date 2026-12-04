@@ -47,6 +47,18 @@ UPEXPORT_CFUNC(VOID) JUpdater_DiagnoseSspi();
 // 被迫引入 JUpdater_ProbeManifest 子进程、进而闪黑窗口的原因）。
 UPEXPORT_CFUNC(BOOL) JUpdater_FetchManifest(JUpdaterManifestInfo* info);
 
+// 拉取赞助者名单。bodyUtf8 收服务器原样的 UTF-8 文本（每行
+// "lollipop=名字" / "milktea=名字|想说的话"，# 开头为注释），必须自己给足
+// 缓冲；超出部分截断并保证以 NUL 结尾。
+//
+// 这是唯一一个**双向签名**的读取接口：上行用内置私钥签 X-Dzjs-Sponsor-Sig，
+// 下行验 X-Dzjs-Ticket。原因写在 UpdaterManifest::FetchSponsors 的注释里 ——
+// 名单会显示在程序界面上，被改就等于能在别人的软件里署名。
+//
+// 同步阻塞，调用方要放到后台线程。失败时 errorText 里是原因。
+UPEXPORT_CFUNC(BOOL) JUpdater_FetchSponsors(char* bodyUtf8, size_t bodyChars,
+	wchar_t* errorText, size_t errorChars);
+
 // 旧路径：释放内嵌更新器、让它以 `--manifest <临时文件>` 代取清单。
 // WinHTTP 版本可用后它只作为兜底（代理/防火墙下 WinHTTP 不通时）。
 // 该模式下更新器已改成不建控制台，不会再闪黑窗口。

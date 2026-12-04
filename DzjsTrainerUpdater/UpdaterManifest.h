@@ -27,6 +27,18 @@ struct Info {
 // 失败时 info.error 里是最后一次的原因，可以直接展示给用户。
 bool Fetch(Info& info);
 
+// 拉取赞助者名单（DZJS-SPONSORS/1）。成功后 body 是服务器原样的 UTF-8 文本，
+// 每行 "lollipop=名字" 或 "milktea=名字|想说的话"，以 # 开头的是注释。
+//
+// 与清单不同，这个请求是双向签名的：
+//   上行  客户端用内置私钥签 X-Dzjs-Sponsor-Sig，服务端验
+//   下行  服务端用票据私钥签 X-Dzjs-Ticket，客户端验（同一套 Verify）
+//
+// 名单会出现在程序界面上，能被改就等于能在别人的软件里署名或挂收款码，
+// 所以下行真实性必须有；上行签名则是为了让接口不被当免费 CDN 刷。
+// 失败时 error 里是最后一次的原因，调用方可以原样显示。
+bool FetchSponsors(std::string& body, std::wstring& error);
+
 // 顶点域名下的服务器根，例如 https://host/update-server/
 // 清单里给相对路径时，内置更新用它补成绝对地址。
 std::wstring ApexBaseUrl();

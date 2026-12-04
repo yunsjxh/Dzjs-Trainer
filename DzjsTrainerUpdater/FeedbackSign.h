@@ -114,11 +114,11 @@ namespace jup_feedback_sign
 		// CryptDecodeObjectEx(PKCS_RSA_PRIVATE_KEY) 一步就能把 DER 变成它自己
 		// 认的 PRIVATEKEYBLOB，省掉这一整段易错的拼装。
 
-		// AES-256-CBC 解出私钥 DER。
+		// AES-256-CBC 解出私钥 DER（CNG 版）。
 		//
 		// 密钥与密文在同一个头文件里，作用仅是让私钥不以明文形态躺在 exe 中。
 		// 结构上就不可能保密，别把它当成保密措施。
-		inline bool DecryptKeyMaterial(std::vector<unsigned char>& der, std::wstring& error)
+		inline bool DecryptKeyMaterialCng(std::vector<unsigned char>& der, std::wstring& error)
 		{
 			der.clear();
 			error.clear();
@@ -163,6 +163,100 @@ namespace jup_feedback_sign
 				error = L"无法解出签名私钥（0x" + std::to_wstring(static_cast<unsigned long>(status)) + L"）";
 			}
 			return ok;
+		}
+
+		// AES-256-CBC 解出私钥 DER（CryptoAPI 版）。
+		//
+		// 为什么还要有这一份：CNG 在整个主程序进程里是坏的 —— 同一个进程里
+		// Schannel 报 SEC_E_SECPKG_NOT_FOUND，BCryptOpenAlgorithmProvider 连
+		// SHA-256 都开不出来。反馈签名一直只在更新器子进程里跑，所以只用 CNG
+		// 也没出过事；赞助名单要在主程序里签，就必须有一条 GUI 进程能用的路。
+		// CryptoAPI（advapi32 的 CSP）是独立实现，清单验签早就靠它。
+		inline bool DecryptKeyMaterialCryptoApi(std::vector<unsigned char>& der, std::wstring& error)
+		{
+			der.clear();
+			error.clear();
+
+			HCRYPTPROV provider = 0;
+			HCRYPTKEY key = 0;
+			bool ok = false;
+			DWORD failure = 0;
+
+			if (!CryptAcquireContextW(&provider, nullptr, MS_ENH_RSA_AES_PROV_W,
+				PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
+				failure = GetLastError();
+			}
+			else {
+				// PLAINTEXTKEYBLOB：BLOBHEADER 之后是 4 字节密钥长度，再是密钥本体。
+				// 这个结构必须手工拼 —— CryptImportKey 只认这种内存布局。
+				struct {
+					BLOBHEADER header;
+					DWORD keySize;
+					unsigned char key[32];
+				} blob{};
+				blob.header.bType = PLAINTEXTKEYBLOB;
+				blob.header.bVersion = CUR_BLOB_VERSION;
+				blob.header.reserved = 0;
+				blob.header.aiKeyAlg = CALG_AES_256;
+				blob.keySize = static_cast<DWORD>(sizeof(kFeedbackKeyAesKey));
+				memcpy(blob.key, kFeedbackKeyAesKey, sizeof(kFeedbackKeyAesKey));
+
+				if (!CryptImportKey(provider, reinterpret_cast<const BYTE*>(&blob),
+					static_cast<DWORD>(sizeof(blob)), 0, 0, &key)) {
+					failure = GetLastError();
+				}
+				else {
+					std::vector<unsigned char> iv(kFeedbackKeyIv,
+						kFeedbackKeyIv + sizeof(kFeedbackKeyIv));
+					if (!CryptSetKeyParam(key, KP_IV, iv.data(), 0)) {
+						failure = GetLastError();
+					}
+					else {
+						std::vector<unsigned char> buffer(sizeof(kFeedbackKeyCipher) + 16);
+						memcpy(buffer.data(), kFeedbackKeyCipher, sizeof(kFeedbackKeyCipher));
+						DWORD length = static_cast<DWORD>(sizeof(kFeedbackKeyCipher));
+						// 倒数第二个 TRUE 表示输入带 PKCS#7 填充，由 CSP 去掉。
+						// 少写这一个参数，解出来会多 16 字节 0x10，DER 首字节也对不上。
+						if (!CryptDecrypt(key, 0, TRUE, 0, buffer.data(), &length) || length == 0) {
+							failure = GetLastError();
+						}
+						else {
+							der.assign(buffer.begin(), buffer.begin() + length);
+							ok = true;
+						}
+						SecureZeroMemory(buffer.data(), buffer.size());
+					}
+				}
+			}
+			if (key) CryptDestroyKey(key);
+			if (provider) CryptReleaseContext(provider, 0);
+			if (!ok) {
+				wchar_t text[160] = {};
+				// 拿不到 provider 时 CryptAcquireContext 可能不设 last error，
+				// 那时 failure 是 0 —— 报 0x00000000 也比报一个猜的原因强。
+				swprintf_s(text, L"无法解出签名私钥（CryptoAPI 0x%08lx）",
+					static_cast<unsigned long>(failure));
+				error = text;
+			}
+			return ok;
+		}
+
+		// 先 CryptoAPI 再 CNG。两条都是同一份密钥、同一种填充，能解开哪条算哪条；
+		// 都失败时把两边的错误一起报出来，免得只看到"解不出"却不知道该修哪条。
+		inline bool DecryptKeyMaterial(std::vector<unsigned char>& der, std::wstring& error)
+		{
+			std::wstring cryptoApiError;
+			if (DecryptKeyMaterialCryptoApi(der, cryptoApiError)) return true;
+
+			std::wstring cngError;
+			if (DecryptKeyMaterialCng(der, cngError)) return true;
+
+			error = cryptoApiError;
+			if (!cngError.empty()) {
+				if (!error.empty()) error += L"；";
+				error += cngError;
+			}
+			return false;
 		}
 	}
 

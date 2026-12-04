@@ -10,6 +10,8 @@
 #include <winhttp.h>
 #include "UpdaterTrust.h"
 #include "UpdaterTicket.h"
+// 赞助名单的上行签名。与反馈共用同一把客户端私钥和同一套 canonical 约定。
+#include "FeedbackSign.h"
 #pragma comment(lib, "Winhttp.lib")
 #include "../DzjsTrainer/AppPublic.h"
 #include "../DzjsTrainer/DzjsTrainer.h"
@@ -227,7 +229,8 @@ static HINTERNET OpenWinHttpSession()
 	return session;
 }
 
-static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string& ticket)
+static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string& ticket,
+	const std::wstring& extraHeaders = std::wstring())
 {
 	body.clear();
 	ticket.clear();
@@ -277,7 +280,9 @@ static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string
 		LogTrace(L"更新探测：目标 host=%s port=%u path=%s secure=%d",
 			host, static_cast<unsigned>(parts.nPort), path,
 			parts.nScheme == INTERNET_SCHEME_HTTPS ? 1 : 0);
-		sent = WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+		sent = WinHttpSendRequest(request,
+			extraHeaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : extraHeaders.c_str(),
+			extraHeaders.empty() ? 0 : static_cast<DWORD>(-1),
 			WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
 		if (!sent) {
 			sendError = GetLastError();
@@ -357,12 +362,13 @@ static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string
 	return ok;
 }
 
-static bool HttpGetW(const std::wstring& url, std::string& body, std::string& ticket)
+static bool HttpGetW(const std::wstring& url, std::string& body, std::string& ticket,
+	const std::wstring& extraHeaders = std::wstring())
 {
 	// WinHTTP 只有一套代理策略（DEFAULT_PROXY 会读 WinHTTP 自己的配置），
 	// 失败时再直连重试一次：个别机器上代理探测会拖住请求。
-	if (HttpGetWOnce(url, body, ticket)) return true;
-	return HttpGetWOnce(url, body, ticket);
+	if (HttpGetWOnce(url, body, ticket, extraHeaders)) return true;
+	return HttpGetWOnce(url, body, ticket, extraHeaders);
 }
 
 // 带时效票据取清单：先发挑战，再拿正文和票据，三项都过才认。
@@ -405,6 +411,88 @@ static bool HttpGetManifest(std::string& body, std::wstring& error)
 	}
 	body.clear();
 	LogTrace(L"更新探测：全部端点失败");
+	return false;
+}
+
+// ---------------------------------------------------------------- sponsors
+
+// 把清单端点换成名单端点：同一台服务器、同一个目录，只换最后一段文件名。
+// 这样域名候选策略（顶点域名 + 两个随机子域）和清单完全一致，不必维护第二份。
+static std::vector<std::wstring> SponsorEndpoints()
+{
+	std::vector<std::wstring> endpoints = UpdateEndpoints();
+	const std::wstring manifestTail = L"/update.php";
+	const std::wstring sponsorTail = L"/sponsors.php";
+	for (std::wstring& url : endpoints) {
+		if (url.size() >= manifestTail.size() &&
+			url.compare(url.size() - manifestTail.size(), manifestTail.size(), manifestTail) == 0) {
+			url.replace(url.size() - manifestTail.size(), manifestTail.size(), sponsorTail);
+		}
+	}
+	return endpoints;
+}
+
+bool FetchSponsors(std::string& body, std::wstring& error)
+{
+	body.clear();
+	error.clear();
+
+	// nonce 与时间戳一起进签名：服务端只认 ±5 分钟，且要求头里的 nonce 与
+	// 查询串一致，抓一份旧请求改个参数就过不去。
+	unsigned char raw[16] = {};
+	jup_ticket::RandomBytes(raw, sizeof(raw));
+	const std::string nonce = jup_ticket::ToHex(raw, sizeof(raw));
+	jup_ticket::SecureZero(raw, sizeof(raw));
+	const unsigned long long timestamp = jup_ticket::UnixNow();
+
+	const std::string canonical = std::string("DZJS-SPONSORS/1|") +
+		std::to_string(timestamp) + "|" + nonce;
+
+	std::string signature;
+	if (!jup_feedback_sign::Sign(canonical, signature, error)) {
+		// 开源构建用的是示例私钥，服务端必然拒收。这里就把原因说清楚，
+		// 免得用户以为是网络问题。
+		LogTrace(L"赞助名单：上行签名失败 —— %s", error.c_str());
+		return false;
+	}
+
+	// WinHttpSendRequest 的 header 串必须以 CRLF 结尾，且长度传 -1 时才按
+	// 以 NUL 结尾的宽串处理。
+	const std::wstring header = L"X-Dzjs-Sponsor-Sig: 1|" +
+		std::to_wstring(timestamp) + L"|" + WideFromUtf8(nonce) + L"|" +
+		WideFromUtf8(signature) + L"\r\n";
+	const std::string query = std::string("?n=") + nonce + "&t=" +
+		std::to_string(timestamp) + "&v=" + CURRENT_VERSION;
+
+	int index = 0;
+	for (const std::wstring& endpoint : SponsorEndpoints()) {
+		++index;
+		std::string ticket;
+		std::string candidate;
+		if (!HttpGetW(endpoint + WideFromUtf8(query), candidate, ticket, header)) {
+			// 连不上和"连上了但被 403"在这里是同一个返回值，日志里那行
+			// "HTTP <code>" 才分得清是哪种。
+			error = L"无法连接服务器，或服务器拒绝了本次请求";
+			LogTrace(L"赞助名单：端点 %d 请求失败", index);
+			continue;
+		}
+		if (candidate.empty()) {
+			error = L"服务器返回的名单为空";
+			LogTrace(L"赞助名单：端点 %d 返回空正文", index);
+			continue;
+		}
+		const jup_ticket::VerifyResult verdict = jup_ticket::Verify(ticket, nonce, candidate);
+		if (!verdict.Ok()) {
+			error = verdict.Text();
+			LogTrace(L"赞助名单：端点 %d 票据校验失败 —— %s", index, verdict.Text());
+			continue;
+		}
+		body = candidate;
+		LogTrace(L"赞助名单：端点 %d 通过校验 body=%u 字节", index,
+			static_cast<unsigned>(body.size()));
+		return true;
+	}
+	LogTrace(L"赞助名单：全部端点失败");
 	return false;
 }
 
