@@ -295,10 +295,8 @@ constexpr int kFeedbackCancel = 128;
 constexpr int kFeedbackSubmit = 129;
 // 关于页「意见反馈」那颗按钮。它不进弹窗，但要有 id 才能吃悬停态和 Tab 焦点。
 constexpr int kAboutFeedback = 130;
-// 关于页「赞助者」：只读弹层，没有输入框，所以一个 id 就够（悬停 + Tab）。
-constexpr int kAboutSponsors = 131;
-// 弹层里的三颗按钮。编号接着上面的排，避开页面上已有的。
-constexpr int kSponsorClose = 132;
+// 「赞助者」页的两颗按钮。它原来是一个只读弹层，弹层拆掉后编号沿用，
+// 免得和页面上其它 id 撞。
 constexpr int kSponsorRefresh = 133;
 constexpr int kSponsorSupport = 134;
 // 赞助页地址。键盘回车和按钮点击都往这里跳，只留一份。
@@ -435,7 +433,7 @@ DWORD WINAPI UpdateProbeThread(LPVOID parameter)
 //
 // 名单的取法和服务端在 update-server/sponsors.php：上行用内置私钥签名，
 // 下行验时效票据。两件事都在 JUpdater_FetchSponsors 里完成，这里只负责
-// 起线程、收结果、写缓存。
+// 起线程、收结果、填到页面上。
 struct SponsorFetchContext {
 	HWND window = nullptr;
 	bool ok = false;
@@ -1060,10 +1058,10 @@ void DrawNativeButton(const DRAWITEMSTRUCT* item, HFONT font, bool dark, COLORRE
 // 顺序必须与 MainWindow.h 的 Page 枚举逐项对齐（导航用 static_cast<int>(page) 反查）。
 // 「使用帮助」页已删除，第 6 项由「进程注入」接替。
 const wchar_t* kNavLabels[] = {
-	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e\u8f6f\u4ef6"
+	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e\u8f6f\u4ef6", L"\u8d5e\u52a9\u8005"
 };
 const wchar_t* kPageTitles[] = {
-	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u7801\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e Dzjs Trainer"
+	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u7801\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e Dzjs Trainer", L"\u8d5e\u52a9\u8005"
 };
 // 侧栏项数。三处循环（布局、悬停命中、点击命中）原本各写一个 11，
 // 删页时漏改任何一处都会让最后一项点不动 —— 收成一个常量，由数组长度推出，
@@ -1158,6 +1156,7 @@ const wchar_t* MaterialIconGlyph(int icon)
 	case 10: return L"\uE2C4"; // file_download
 	case 11: return L"\uE86C"; // check_circle
 	case 12: return L"\uE002"; // warning
+	case 13: return L"\uE87D"; // favorite（赞助者）
 	default: return nullptr;
 	}
 }
@@ -1244,6 +1243,18 @@ void DrawIcon(Graphics& g, int icon, float x, float y, const Color& color, float
 		g.DrawLine(&pen, X(10), Y(6), X(10), Y(12));
 		g.DrawEllipse(&pen, X(9.5f), Y(14), 1 * s, 1 * s);
 		break;
+	case 13: // heart
+	{
+		GraphicsPath heart;
+		heart.StartFigure();
+		heart.AddBezier(PointF(X(10), Y(17)), PointF(X(2), Y(11)), PointF(X(2), Y(6)), PointF(X(5.5f), Y(4)));
+		heart.AddBezier(PointF(X(5.5f), Y(4)), PointF(X(8), Y(2.5f)), PointF(X(10), Y(4.5f)), PointF(X(10), Y(5.5f)));
+		heart.AddBezier(PointF(X(10), Y(5.5f)), PointF(X(10), Y(4.5f)), PointF(X(12), Y(2.5f)), PointF(X(14.5f), Y(4)));
+		heart.AddBezier(PointF(X(14.5f), Y(4)), PointF(X(18), Y(6)), PointF(X(18), Y(11)), PointF(X(10), Y(17)));
+		heart.CloseFigure();
+		g.DrawPath(&pen, &heart);
+		break;
+	}
 	default: g.DrawEllipse(&pen, X(3), Y(3), 14 * s, 14 * s); break;
 	}
 }
@@ -4069,15 +4080,6 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			}
 			return 0;
 		}
-		if (self->SponsorDialogVisible()) {
-			const int hit = self->HitSponsorDialogAt(point);
-			self->pressTarget = hit;
-			if (hit >= 0) {
-				self->EnsureAnimationTimer();
-				InvalidateRect(hwnd, nullptr, FALSE);
-			}
-			return 0;
-		}
 		if (self->ProtectDialogVisible()) {
 			self->pressTarget = self->HitProtectDialogAt(point);
 			if (self->pressTarget >= 0) {
@@ -4139,26 +4141,6 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			if (wParam == VK_RETURN || wParam == VK_SPACE) {
 				if (self->focusTarget == kFeedbackSubmit) self->SubmitFeedback();
 				else if (self->focusTarget == kFeedbackCancel) self->CloseFeedbackDialog();
-				return 0;
-			}
-			return 0;
-		}
-		// 赞助者弹层：只读，没有输入框。Esc 关闭，Tab 在三个按钮之间转。
-		if (self->SponsorDialogVisible()) {
-			if (wParam == VK_ESCAPE) {
-				self->CloseSponsorDialog();
-				return 0;
-			}
-			if (wParam == VK_TAB) {
-				self->MoveFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
-				return 0;
-			}
-			if (wParam == VK_RETURN || wParam == VK_SPACE) {
-				if (self->focusTarget == kSponsorRefresh) self->StartSponsorRefresh(true);
-				else if (self->focusTarget == kSponsorSupport) {
-					ShellExecuteW(hwnd, L"open", kSponsorSupportUrl, nullptr, nullptr, SW_SHOWNORMAL);
-				}
-				else if (self->focusTarget == kSponsorClose) self->CloseSponsorDialog();
 				return 0;
 			}
 			return 0;
@@ -4498,6 +4480,7 @@ void MainWindow::Paint()
 	case Page::Diagnostics: PaintDiagnostics(g, width, height, offset); break;
 	case Page::Logs: PaintLogs(g, width, height, offset); break;
 	case Page::About: PaintAbout(g, width, height, offset); break;
+	case Page::Sponsors: PaintSponsors(g, width, height, offset); break;
 	case Page::Injection: PaintInjection(g, width, height, offset); break;
 	}
 	// 键盘焦点环。只在 Tab 导航时出现，鼠标点击会清掉。
@@ -4517,7 +4500,6 @@ void MainWindow::Paint()
 	PaintUpdateDialog(g, width, height);
 	PaintProtectDialog(g, width, height);
 	PaintFeedbackDialog(g, width, height);
-	PaintSponsorDialog(g, width, height);
 	PaintProcessPicker(g, width, height);
 	// 直接 BitBlt 到窗口 DC：比 Graphics::DrawImage 快约 45 倍。
 	// BeginPaint 拿到的 DC 已经按更新区裁剪，被子控件挡住的部分不会覆盖。
@@ -4565,7 +4547,7 @@ void MainWindow::PaintNavigation(Graphics& g, int height)
 	Text(g, L"\u8bbe\u5907\u9632\u62a4\u4e2d\u5fc3", 76, 44, 128, 18, 11, FontStyleRegular, C(d, 67, 72, 70, 191, 200, 196));
 	Text(g, L"\u5de5\u4f5c\u533a", 24, 94, 150, 18, 11, FontStyleBold, C(d, 91, 97, 94, 164, 174, 169));
 
-	const int navIcons[] = { 0, 1, 5, 5, 6, 6, 0, 2, 3, 6 };
+	const int navIcons[] = { 0, 1, 5, 5, 6, 6, 0, 2, 3, 6, 13 };
 	static_assert(sizeof(navIcons) / sizeof(navIcons[0]) == sizeof(kNavLabels) / sizeof(kNavLabels[0]),
 		"navIcons and kNavLabels must have the same length");
 	for (int i = 0; i < kNavCount; ++i) {
@@ -7072,10 +7054,6 @@ void MainWindow::PaintAbout(Graphics& g, int width, int height, int offsetY)
 	aboutFeedbackRect = { static_cast<LONG>(x + 366), static_cast<LONG>(y + 153),
 		static_cast<LONG>(x + 516), static_cast<LONG>(y + 193) };
 	PaintButton(g, RectF(x + 366, y + 153, 150, 40), L"意见反馈", kAboutFeedback, ButtonStyle::Ghost, 20, 3);
-	// 第三颗按钮：赞助者名单。同样低频，继续用 Ghost，不与实心按钮抢注意力。
-	aboutSponsorsRect = { static_cast<LONG>(x + 536), static_cast<LONG>(y + 153),
-		static_cast<LONG>(x + 656), static_cast<LONG>(y + 193) };
-	PaintButton(g, RectF(x + 536, y + 153, 120, 40), L"赞助者", kAboutSponsors, ButtonStyle::Ghost, 20, 3);
 	aboutExitRect = { static_cast<LONG>(x + w - 184), static_cast<LONG>(y + h - 56), static_cast<LONG>(x + w - 42), static_cast<LONG>(y + h - 14) };
 	PaintButton(g, RectF(x + w - 184, y + h - 56, 142, 42), L"\u9000\u51fa\u8f6f\u4ef6", 73, ButtonStyle::Danger, 21, 5);
 }
@@ -8037,7 +8015,7 @@ void MainWindow::StartSponsorRefresh(bool userInitiated)
 	CloseHandle(thread);
 
 	if (currentLogger) {
-		currentLogger->LogInfo(L"赞助名单：开始刷新（%s）", userInitiated ? L"手动" : L"打开弹层");
+		currentLogger->LogInfo(L"赞助名单：开始刷新（%s）", userInitiated ? L"手动" : L"进入页面");
 	}
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
@@ -8054,7 +8032,7 @@ void MainWindow::FinishSponsorRefresh(bool ok, const std::string& body, const st
 	}
 	else {
 		sponsorLoadFailed = true;
-		// 有缓存就继续显示缓存，只在下面说一句失败原因。把旧名单清掉换成
+		// 上一轮拿到的名单留着，只在下面说一句失败原因。把旧名单清掉换成
 		// 一片空白，等于因为一次网络抖动而假装没人赞助过。
 		sponsorStatus = L"刷新失败：" + (error.empty() ? L"服务器没有返回内容" : error);
 		if (currentLogger) {
@@ -8064,108 +8042,98 @@ void MainWindow::FinishSponsorRefresh(bool ok, const std::string& body, const st
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
-void MainWindow::OpenSponsorDialog()
+void MainWindow::OpenSponsorsPage()
 {
-	sponsorDialogVisible = true;
-	sponsorDialogAppear = 0.0f;
-	sponsorStatus.clear();
-	sponsorLoadFailed = false;
-	sponsorLollipop.clear();
-	sponsorMilktea.clear();
-	focusTarget = -1;
-	hoverTarget = -1;
-	pressTarget = -1;
-
-	// 不做本地缓存：名单只在服务器上维护，打开就看当前值。
-	// 刷新期间先显示"正在刷新"，结果回来再填。
-	ApplyDialogOcclusion();
-	SetForegroundWindow(_hWnd);
-	SetFocus(_hWnd);
-	EnsureAnimationTimer();
-
-	StartSponsorRefresh(false);
-	InvalidateRect(_hWnd, nullptr, FALSE);
-}
-
-void MainWindow::CloseSponsorDialog()
-{
-	sponsorDialogVisible = false;
 	sponsorStatus.clear();
 	sponsorLoadFailed = false;
 	focusTarget = -1;
 	hoverTarget = -1;
 	pressTarget = -1;
-	ApplyDialogOcclusion();
+	// 不做本地缓存：名单只在服务器上维护，进这一页就取一次。
+	// 上一轮拿到的名单先留着，刷新期间不清空，免得页面空一下再填回来。
+	if (!sponsorLoading) StartSponsorRefresh(false);
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
-void MainWindow::PaintSponsorDialog(Graphics& g, int width, int height)
+void MainWindow::PaintSponsors(Graphics& g, int width, int height, int offsetY)
 {
-	if (!sponsorDialogVisible) return;
+	const float x = 248.0f;
+	const float y = 94.0f + offsetY;
+	const float w = static_cast<float>(width - 276);
 	const bool d = darkMode;
-	const float appear = (std::max)(0.0f, (std::min)(1.0f, sponsorDialogAppear));
-	auto fade = [appear](const Color& color) {
-		return Color(static_cast<BYTE>(color.GetA() * appear), color.GetR(), color.GetG(), color.GetB());
-	};
-	const Color onSurface = C(d, 26, 30, 28, 232, 238, 235);
-	const Color onSurfaceVariant = C(d, 96, 104, 100, 168, 179, 174);
-	const Color outline = C(d, 130, 139, 134, 138, 149, 144);
+	const Color titleColor = C(d, 30, 36, 33, 225, 233, 229);
+	const Color bodyColor = C(d, 81, 91, 86, 171, 183, 177);
+	const Color mutedColor = C(d, 116, 125, 120, 146, 158, 152);
+	const Color surface = C(d, 248, 251, 249, 31, 37, 35);
 	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
-	const Color container = C(d, 243, 247, 245, 38, 45, 42);
 	const Color errorColor = C(d, 155, 45, 36, 244, 178, 165);
 
-	{
-		SolidBrush veil(Color(static_cast<BYTE>((d ? 115.0f : 82.0f) * appear), 0, 0, 0));
-		g.FillRectangle(&veil, 0, 0, width, height);
-	}
+	// 顶部一张说明卡：为什么有这一页，钱去哪了，名单从哪来。
+	// 卡片与「关于」页同一套样式，不另起一套视觉。
+	const float headH = 168.0f;
+	SoftShadow(g, RectF(x, y, w, headH), 12, d);
+	FillRound(g, RectF(x, y, w, headH), 12, C(d, 255, 255, 255, 33, 40, 37));
+	DrawIcon(g, 13, x + 42, y + 38, primary, 24);
+	Text(g, L"请作者吃根棒棒糖，或者一杯奶茶", x + 80, y + 34, w - 160, 30, 20,
+		FontStyleBold, titleColor);
+	TextSingleLine(g, L"软件免费、开源、无广告。赞助完全自愿，不影响任何功能。名单由服务器签名下发，进这一页时实时获取。",
+		x + 42, y + 76, w - 84, 20, 11, FontStyleRegular, bodyColor);
+	TextSingleLine(g, L"1 元档只留名，5.99 元档可以带一句想说的话；名单人工维护。",
+		x + 42, y + 100, w - 84, 20, 11, FontStyleRegular, mutedColor);
 
-	const float cardW = (std::min)(560.0f, static_cast<float>(width - 80));
-	const float cardH = 430.0f;
-	const RectF card((static_cast<float>(width) - cardW) * 0.5f,
-		(static_cast<float>(height) - cardH) * 0.5f, cardW, cardH);
-	const float cardX = card.X;
-	const float cardY = card.Y;
+	sponsorSupportRect = ToRect(RectF(x + 42, y + 126, 148, 40));
+	sponsorRefreshRect = ToRect(RectF(x + 202, y + 126, 88, 40));
+	PaintButton(g, RectF(x + 42, y + 126, 148, 40), L"去爱发电支持", kSponsorSupport,
+		ButtonStyle::Tonal, 20, -1, true);
+	PaintButton(g, RectF(x + 202, y + 126, 88, 40),
+		sponsorLoading ? L"刷新中…" : L"刷新", kSponsorRefresh, ButtonStyle::Ghost,
+		20, -1, !sponsorLoading);
 
-	SoftShadow(g, card, 28.0f, d, 1.6f * appear);
-	FillRound(g, card, 28.0f, fade(container));
-
-	DrawIcon(g, 2, cardX + 24.0f, cardY + 26.0f, fade(primary), 24);
-	Text(g, L"赞助者", cardX + 58.0f, cardY + 24.0f, cardW - 82.0f, 28.0f, 20,
-		FontStyleBold, fade(onSurface));
-	TextSingleLine(g, L"名单由服务器签名下发，打开时实时获取",
-		cardX + 24.0f, cardY + 58.0f, cardW - 48.0f, 18.0f, 12,
-		FontStyleRegular, fade(onSurfaceVariant));
-	{
-		Pen pen(fade(outline), 1.0f);
-		g.DrawLine(&pen, cardX + 24.0f, cardY + 86.0f, cardX + cardW - 24.0f, cardY + 86.0f);
+	// 两个档位并排。左边只留名，右边留名 + 一句话。
+	const float gap = 14.0f;
+	const float cardW = (w - 84.0f - gap) * 0.5f;
+	const float cardsY = y + headH + 22.0f;
+	const float cardH = (std::max)(150.0f,
+		(std::min)(210.0f, static_cast<float>(height) - cardsY - 96.0f));
+	for (int i = 0; i < 2; ++i) {
+		const float cx = x + 42 + i * (cardW + gap);
+		FillRound(g, RectF(cx, cardsY, cardW, cardH), 12, surface);
 	}
 
 	// 空名单有三种可能，别混成一句话：还在路上、真没人、这次没取到。
 	const std::wstring emptyLine = sponsorLoading ? L"正在获取…"
 		: (sponsorLoadFailed ? L"名单暂时取不到，稍后点刷新" : L"虚位以待");
+	const Color emptyColor = sponsorLoadFailed ? errorColor : bodyColor;
 
-	// 第一档：只留名。名字横向排一行，多了就省略号 —— 完整名单在官网上。
-	TextSingleLine(g, L"棒棒糖 · 1 元", cardX + 24.0f, cardY + 100.0f, 200.0f, 20.0f,
-		12, FontStyleBold, fade(primary));
+	const float leftX = x + 62;
+	Text(g, L"TIER 01 · ¥1", leftX, cardsY + 20, cardW - 40, 18, 10, FontStyleBold, mutedColor);
+	Text(g, L"棒棒糖", leftX, cardsY + 40, cardW - 40, 26, 17, FontStyleBold, titleColor);
+	TextSingleLine(g, L"只留名", leftX, cardsY + 70, cardW - 40, 18, 11, FontStyleRegular, bodyColor);
 	std::wstring lollipopLine;
 	for (size_t i = 0; i < sponsorLollipop.size(); ++i) {
 		if (i) lollipopLine += L"、";
 		lollipopLine += sponsorLollipop[i].name;
 	}
-	if (lollipopLine.empty()) lollipopLine = emptyLine;
-	TextSingleLine(g, lollipopLine.c_str(), cardX + 24.0f, cardY + 122.0f, cardW - 48.0f,
-		20.0f, 11, FontStyleRegular, fade(onSurface));
-
-	// 第二档：留名 + 一句话。一行一位，最多四行，再多的用"N 位"收尾。
-	TextSingleLine(g, L"奶茶 · 5.99 元", cardX + 24.0f, cardY + 154.0f, 200.0f, 20.0f,
-		12, FontStyleBold, fade(primary));
-	float rowY = cardY + 176.0f;
-	if (sponsorMilktea.empty()) {
-		TextSingleLine(g, emptyLine.c_str(), cardX + 24.0f, rowY, cardW - 48.0f,
-			20.0f, 11, FontStyleRegular, fade(onSurface));
-		rowY += 24.0f;
+	if (lollipopLine.empty()) {
+		Text(g, emptyLine.c_str(), leftX, cardsY + 104, cardW - 40, cardH - 120, 11,
+			FontStyleRegular, emptyColor);
 	}
 	else {
+		Text(g, lollipopLine.c_str(), leftX, cardsY + 104, cardW - 40, cardH - 120, 11,
+			FontStyleRegular, bodyColor);
+	}
+
+	const float rightX = leftX + cardW + gap;
+	Text(g, L"TIER 02 · ¥5.99", rightX, cardsY + 20, cardW - 40, 18, 10, FontStyleBold, primary);
+	Text(g, L"奶茶", rightX, cardsY + 40, cardW - 40, 26, 17, FontStyleBold, titleColor);
+	TextSingleLine(g, L"留名，并附一句想说的话", rightX, cardsY + 70, cardW - 40, 18, 11,
+		FontStyleRegular, bodyColor);
+	if (sponsorMilktea.empty()) {
+		Text(g, emptyLine.c_str(), rightX, cardsY + 104, cardW - 40, cardH - 120, 11,
+			FontStyleRegular, emptyColor);
+	}
+	else {
+		float rowY = cardsY + 104;
 		const size_t shown = (std::min)(sponsorMilktea.size(), static_cast<size_t>(4));
 		for (size_t i = 0; i < shown; ++i) {
 			const SponsorEntry& entry = sponsorMilktea[i];
@@ -8174,90 +8142,33 @@ void MainWindow::PaintSponsorDialog(Graphics& g, int width, int height)
 				line += L"  ——  ";
 				line += entry.note;
 			}
-			TextSingleLine(g, line.c_str(), cardX + 24.0f, rowY, cardW - 48.0f, 20.0f,
-				11, FontStyleRegular, fade(onSurface));
+			TextSingleLine(g, line.c_str(), rightX, rowY, cardW - 40, 20, 11,
+				FontStyleRegular, bodyColor);
 			rowY += 22.0f;
 		}
 		if (sponsorMilktea.size() > shown) {
 			wchar_t more[64] = {};
 			swprintf_s(more, L"还有 %zu 位，完整名单见官网", sponsorMilktea.size() - shown);
-			TextSingleLine(g, more, cardX + 24.0f, rowY, cardW - 48.0f, 20.0f, 10,
-				FontStyleRegular, fade(onSurfaceVariant));
-			rowY += 22.0f;
+			TextSingleLine(g, more, rightX, rowY, cardW - 40, 20, 10, FontStyleRegular, mutedColor);
 		}
 	}
 
 	// 状态行只在刷新中或失败时出现。成功后清空，不留"已是最新"这种噪音。
 	if (!sponsorStatus.empty()) {
-		const float statusY = cardY + 324.0f;
-		Text(g, sponsorStatus.c_str(), cardX + 24.0f, statusY, cardW - 48.0f, 34.0f, 10,
+		Text(g, sponsorStatus.c_str(), x + 42, cardsY + cardH + 12.0f, w - 84.0f, 34, 10,
 			sponsorLoadFailed ? FontStyleBold : FontStyleRegular,
-			sponsorLoadFailed ? fade(errorColor) : fade(onSurfaceVariant));
+			sponsorLoadFailed ? errorColor : mutedColor);
 	}
-
-	const float buttonY = cardY + cardH - 24.0f - 40.0f;
-	const float closeW = 88.0f;
-	const float refreshW = 88.0f;
-	const float supportW = 132.0f;
-	const float gap = 10.0f;
-	const float closeX = cardX + cardW - 24.0f - closeW;
-	const float refreshX = closeX - gap - refreshW;
-	const float supportX = refreshX - gap - supportW;
-	sponsorCloseRect = ToRect(RectF(closeX, buttonY, closeW, 40.0f));
-	sponsorRefreshRect = ToRect(RectF(refreshX, buttonY, refreshW, 40.0f));
-	sponsorSupportRect = ToRect(RectF(supportX, buttonY, supportW, 40.0f));
-
-	PaintButton(g, RectF(supportX, buttonY, supportW, 40.0f), L"去爱发电支持",
-		kSponsorSupport, ButtonStyle::Tonal, 20.0f, -1, true);
-	PaintButton(g, RectF(refreshX, buttonY, refreshW, 40.0f),
-		sponsorLoading ? L"刷新中…" : L"刷新", kSponsorRefresh, ButtonStyle::Ghost,
-		20.0f, -1, !sponsorLoading);
-	PaintButton(g, RectF(closeX, buttonY, closeW, 40.0f), L"关闭", kSponsorClose,
-		ButtonStyle::Ghost, 20.0f, -1, true);
-
-	if (focusTarget == kSponsorClose || focusTarget == kSponsorRefresh ||
-		focusTarget == kSponsorSupport) {
-		const RECT& source = focusTarget == kSponsorClose ? sponsorCloseRect :
-			(focusTarget == kSponsorRefresh ? sponsorRefreshRect : sponsorSupportRect);
-		if (!IsRectEmpty(&source)) {
-			StrokeRound(g, RectF(static_cast<REAL>(source.left) - 3.0f,
-				static_cast<REAL>(source.top) - 3.0f,
-				static_cast<REAL>(source.right - source.left) + 6.0f,
-				static_cast<REAL>(source.bottom - source.top) + 6.0f), 23.0f,
-				fade(primary), 2.0f);
-		}
-	}
+	TextSingleLine(g, L"赞助后把昵称告诉我；选奶茶的，再附上那句话。完整名单在官网上。",
+		x + 42, cardsY + cardH + 52.0f, w - 84.0f, 18, 10, FontStyleRegular, mutedColor);
 }
 
-int MainWindow::HitSponsorDialogAt(POINT point) const
+int MainWindow::HitSponsorsPageAt(POINT point) const
 {
-	if (!sponsorDialogVisible) return -1;
-	if (Hit(sponsorCloseRect, point)) return kSponsorClose;
-	if (Hit(sponsorRefreshRect, point)) return kSponsorRefresh;
+	if (page != Page::Sponsors) return -1;
 	if (Hit(sponsorSupportRect, point)) return kSponsorSupport;
+	if (Hit(sponsorRefreshRect, point)) return kSponsorRefresh;
 	return -1;
-}
-
-bool MainWindow::HandleSponsorDialogClick(POINT point)
-{
-	if (!sponsorDialogVisible) return false;
-	const int target = HitSponsorDialogAt(point);
-	if (target == kSponsorClose) {
-		CloseSponsorDialog();
-		return true;
-	}
-	if (target == kSponsorRefresh) {
-		StartSponsorRefresh(true);
-		return true;
-	}
-	if (target == kSponsorSupport) {
-		// 用默认浏览器打开。失败不弹框：这个动作失败不影响任何功能，
-		// 用户自己也能去官网找到链接。
-		ShellExecuteW(_hWnd, L"open", kSponsorSupportUrl, nullptr, nullptr, SW_SHOWNORMAL);
-		return true;
-	}
-	// 点在卡片外的遮罩上算关闭，与其它弹层一致。
-	return false;
 }
 
 void MainWindow::PaintFeedbackDialog(Graphics& g, int width, int height)
@@ -9381,8 +9292,11 @@ int MainWindow::HitTargetAt(POINT point)
 	if (page == Page::About) {
 		if (Hit(aboutUpdateRect, point)) target = 74;
 		if (Hit(aboutFeedbackRect, point)) target = kAboutFeedback;
-		if (Hit(aboutSponsorsRect, point)) target = kAboutSponsors;
 		if (Hit(aboutExitRect, point)) target = 73;
+	}
+	if (page == Page::Sponsors) {
+		if (Hit(sponsorSupportRect, point)) target = kSponsorSupport;
+		if (Hit(sponsorRefreshRect, point)) target = kSponsorRefresh;
 	}
 	if (page == Page::Diagnostics) {
 		if (Hit(diagnosticsScanRect, point)) target = 90;
@@ -9450,8 +9364,6 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case 73: found = aboutExitRect; break;
 	case 74: found = aboutUpdateRect; break;
 	case kAboutFeedback: found = aboutFeedbackRect; break;
-	case kAboutSponsors: found = aboutSponsorsRect; break;
-	case kSponsorClose: found = sponsorCloseRect; break;
 	case kSponsorRefresh: found = sponsorRefreshRect; break;
 	case kSponsorSupport: found = sponsorSupportRect; break;
 	case 75: found = temporaryVideoEnableRect; break;
@@ -9496,13 +9408,6 @@ std::vector<int> MainWindow::FocusableTargets() const
 	}
 	if (ProtectDialogVisible()) {
 		if (!IsRectEmpty(&protectDialogCloseRect)) list.push_back(kProtectDialogClose);
-		return list;
-	}
-	if (SponsorDialogVisible()) {
-		// 只读弹层：三颗按钮转一圈，顺序与视觉顺序一致（左到右）。
-		if (!IsRectEmpty(&sponsorSupportRect)) list.push_back(kSponsorSupport);
-		if (!IsRectEmpty(&sponsorRefreshRect)) list.push_back(kSponsorRefresh);
-		if (!IsRectEmpty(&sponsorCloseRect)) list.push_back(kSponsorClose);
 		return list;
 	}
 	if (UpdateDialogVisible()) {
@@ -9561,7 +9466,10 @@ std::vector<int> MainWindow::FocusableTargets() const
 		push(40);
 		break;
 	case Page::About:
-		push(74); push(kAboutFeedback); push(kAboutSponsors); push(73);
+		push(74); push(kAboutFeedback); push(73);
+		break;
+	case Page::Sponsors:
+		push(kSponsorSupport); push(kSponsorRefresh);
 		break;
 	case Page::Injection:
 		for (int i = 0; i < 3; ++i) push(110 + i);
@@ -9676,11 +9584,6 @@ void MainWindow::HandleClick(POINT point)
 		HandleFeedbackDialogClick(point);
 		return;
 	}
-	if (SponsorDialogVisible()) {
-		// 点卡片外的遮罩等同于关闭；HandleSponsorDialogClick 返回 false 时补上。
-		if (!HandleSponsorDialogClick(point)) CloseSponsorDialog();
-		return;
-	}
 	if (ProtectDialogVisible()) {
 		HandleProtectDialogClick(point);
 		return;
@@ -9724,16 +9627,25 @@ void MainWindow::HandleClick(POINT point)
 			return;
 		}
 	}
+	if (page == Page::Sponsors) {
+		const int target = HitSponsorsPageAt(point);
+		if (target == kSponsorRefresh) {
+			StartSponsorRefresh(true);
+			return;
+		}
+		if (target == kSponsorSupport) {
+			// 用默认浏览器打开。失败不弹框：这个动作失败不影响任何功能，
+			// 用户自己也能去官网找到链接。
+			ShellExecuteW(_hWnd, L"open", kSponsorSupportUrl, nullptr, nullptr, SW_SHOWNORMAL);
+			return;
+		}
+	}
 	if (page == Page::About && Hit(aboutUpdateRect, point)) {
 		CheckForUpdate(true);
 		return;
 	}
 	if (page == Page::About && Hit(aboutFeedbackRect, point)) {
 		OpenFeedbackDialog();
-		return;
-	}
-	if (page == Page::About && Hit(aboutSponsorsRect, point)) {
-		OpenSponsorDialog();
 		return;
 	}
 	if (page == Page::About && Hit(aboutExitRect, point)) {
@@ -10373,6 +10285,8 @@ void MainWindow::SelectPage(Page target)
 		customInjectList = currentWorker->GetCustomInjectedList();
 	if (page == target) return;
 	page = target;
+	// 赞助者页每次进来都取一次名单：不做本地缓存，看到的就是服务器当前值。
+	if (target == Page::Sponsors) OpenSponsorsPage();
 	// 网络页里有真实的子窗口（教师端宿主），高级配置页里有原生热键控件：
 	// 这些 HWND 不会跟着自绘内容一起平移，所以这两页直接跳过入场位移。
 	pageMotion = (target == Page::Network || target == Page::Advanced) ? 1.0 : 0.0;
@@ -12197,7 +12111,6 @@ void MainWindow::OnWmTimer(WPARAM timer)
 			// （动画期间窗口可能被拖动或被系统改尺寸）。
 			PositionFeedbackEdits();
 		}
-		if (SponsorDialogVisible() && approach(sponsorDialogAppear, 1.0f, 0.06)) needsPaint = true;
 
 		const bool toastAlive = !toastText.empty() && now <= toastUntil;
 		if (!toastText.empty() && !toastAlive) {

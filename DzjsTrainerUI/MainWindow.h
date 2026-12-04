@@ -62,7 +62,7 @@ private:
 	// 顺序即侧栏顺序，也即 Page 的整数值（导航用 static_cast<int>(page) 反查）。
 	// 「使用帮助」页已删除，位置由「进程注入」接替 —— Injection 放在第 6 位，
 	// 后面的 Network/Diagnostics/Logs/About 序号保持不变，少动就少出错。
-	enum class Page { Overview, Protection, Replacement, Antivirus, Advanced, Injection, Network, Diagnostics, Logs, About };
+	enum class Page { Overview, Protection, Replacement, Antivirus, Advanced, Injection, Network, Diagnostics, Logs, About, Sponsors };
 
 	struct LogEntry {
 		std::wstring text;
@@ -343,7 +343,7 @@ private:
 	bool setDoNotShowTrayIcon = false;
 	int autoShutSec = 0;
 
-	std::array<RECT, 10> navRects{};
+	std::array<RECT, 11> navRects{};
 	std::array<RECT, 5> actionRects{};
 	std::array<RECT, 10> toggleRects{};
 	// 「强制窗口化」卡片里那颗百分比胶囊的命中区。点一下换下一档。
@@ -383,7 +383,6 @@ private:
 	RECT networkProjectRect{};
 	RECT aboutUpdateRect{};
 	RECT aboutFeedbackRect{};
-	RECT aboutSponsorsRect{};
 	RECT aboutExitRect{};
 	HWND aboutExitButton = nullptr;
 	RECT teacherLaunchRect{};
@@ -488,7 +487,7 @@ private:
 	bool ProtectDialogVisible() const { return protectDialogVisible; }
 	bool ModalDialogVisible() const {
 		return UpdateDialogVisible() || ProcessPickerVisible() || ProtectDialogVisible() ||
-			FeedbackDialogVisible() || SponsorDialogVisible();
+			FeedbackDialogVisible();
 	}
 	void PaintProtectDialog(Gdiplus::Graphics& g, int width, int height);
 	void OpenProtectDialog();
@@ -513,31 +512,25 @@ private:
 	RECT feedbackSubmitRect{};
 	bool FeedbackDialogVisible() const { return feedbackDialogVisible; }
 	void PaintFeedbackDialog(Gdiplus::Graphics& g, int width, int height);
-	// 「赞助者」：名单由服务器签名下发（上下行都签），读完缓存在程序目录，
-	// 六小时内不重复拉。没有网络时显示上次缓存，从没拉到过就显示"暂无"。
+	// 「赞助者」页：名单由服务器签名下发（上下行都签），不做本地缓存 ——
+	// 每次进入这一页重新取一次，取不到就照实说，不当成"没人赞助"。
 	struct SponsorEntry {
 		std::wstring name;
 		std::wstring note;
 	};
-	bool sponsorDialogVisible = false;
-	float sponsorDialogAppear = 0.0f;
 	bool sponsorLoading = false;
 	bool sponsorLoadFailed = false;
 	std::wstring sponsorStatus;
 	std::vector<SponsorEntry> sponsorLollipop;
 	std::vector<SponsorEntry> sponsorMilktea;
-	RECT sponsorCloseRect{};
 	RECT sponsorRefreshRect{};
 	RECT sponsorSupportRect{};
-	bool SponsorDialogVisible() const { return sponsorDialogVisible; }
-	void PaintSponsorDialog(Gdiplus::Graphics& g, int width, int height);
-	void OpenSponsorDialog();
-	void CloseSponsorDialog();
+	void PaintSponsors(Gdiplus::Graphics& g, int width, int height, int offsetY);
+	void OpenSponsorsPage();
 	void StartSponsorRefresh(bool userInitiated);
 	void FinishSponsorRefresh(bool ok, const std::string& body, const std::wstring& error);
 	void ApplySponsorText(const std::string& utf8);
-	int HitSponsorDialogAt(POINT point) const;
-	bool HandleSponsorDialogClick(POINT point);
+	int HitSponsorsPageAt(POINT point) const;
 	void OpenFeedbackDialog();
 	void CloseFeedbackDialog();
 	void EnsureFeedbackEdits();
