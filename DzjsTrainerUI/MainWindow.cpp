@@ -7943,10 +7943,10 @@ namespace
 // ---------------------------------------------------------------- 赞助者
 //
 // 名单从服务器来，两个方向都签名（见 update-server/sponsors.php）。
-// 界面上只做三件事：显示缓存、按需刷新、点"去爱发电"打开浏览器。
+// 界面上只做三件事：显示名单、按需刷新、点"去爱发电"打开浏览器。
 //
-// 缓存放在程序目录而不是注册表：名单是几行文本，注册表值有 2KB 上限，
-// 而且状态文件放在 ini 旁边，排查时一眼就能看到。
+// 不做本地缓存：赞助随时会变，缓存只会让"名单是空的"和"上次拿到的名单"
+// 混在一起。每次打开就取一次，取不到就直说取不到。
 
 namespace {
 constexpr char kSponsorKeyLollipop[] = "lollipop";
@@ -8037,7 +8037,7 @@ void MainWindow::StartSponsorRefresh(bool userInitiated)
 	CloseHandle(thread);
 
 	if (currentLogger) {
-		currentLogger->LogInfo(L"赞助名单：开始刷新（%s）", userInitiated ? L"手动" : L"缓存过期");
+		currentLogger->LogInfo(L"赞助名单：开始刷新（%s）", userInitiated ? L"手动" : L"打开弹层");
 	}
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
@@ -8132,13 +8132,17 @@ void MainWindow::PaintSponsorDialog(Graphics& g, int width, int height)
 	DrawIcon(g, 2, cardX + 24.0f, cardY + 26.0f, fade(primary), 24);
 	Text(g, L"赞助者", cardX + 58.0f, cardY + 24.0f, cardW - 82.0f, 28.0f, 20,
 		FontStyleBold, fade(onSurface));
-	TextSingleLine(g, L"名单由服务器签名下发，断网时显示上次记录",
+	TextSingleLine(g, L"名单由服务器签名下发，打开时实时获取",
 		cardX + 24.0f, cardY + 58.0f, cardW - 48.0f, 18.0f, 12,
 		FontStyleRegular, fade(onSurfaceVariant));
 	{
 		Pen pen(fade(outline), 1.0f);
 		g.DrawLine(&pen, cardX + 24.0f, cardY + 86.0f, cardX + cardW - 24.0f, cardY + 86.0f);
 	}
+
+	// 空名单有三种可能，别混成一句话：还在路上、真没人、这次没取到。
+	const std::wstring emptyLine = sponsorLoading ? L"正在获取…"
+		: (sponsorLoadFailed ? L"名单暂时取不到，稍后点刷新" : L"虚位以待");
 
 	// 第一档：只留名。名字横向排一行，多了就省略号 —— 完整名单在官网上。
 	TextSingleLine(g, L"棒棒糖 · 1 元", cardX + 24.0f, cardY + 100.0f, 200.0f, 20.0f,
@@ -8148,7 +8152,7 @@ void MainWindow::PaintSponsorDialog(Graphics& g, int width, int height)
 		if (i) lollipopLine += L"、";
 		lollipopLine += sponsorLollipop[i].name;
 	}
-	if (lollipopLine.empty()) lollipopLine = L"暂无，等你来做第一个。";
+	if (lollipopLine.empty()) lollipopLine = emptyLine;
 	TextSingleLine(g, lollipopLine.c_str(), cardX + 24.0f, cardY + 122.0f, cardW - 48.0f,
 		20.0f, 11, FontStyleRegular, fade(onSurface));
 
@@ -8157,7 +8161,7 @@ void MainWindow::PaintSponsorDialog(Graphics& g, int width, int height)
 		12, FontStyleBold, fade(primary));
 	float rowY = cardY + 176.0f;
 	if (sponsorMilktea.empty()) {
-		TextSingleLine(g, L"暂无，等你来做第一个。", cardX + 24.0f, rowY, cardW - 48.0f,
+		TextSingleLine(g, emptyLine.c_str(), cardX + 24.0f, rowY, cardW - 48.0f,
 			20.0f, 11, FontStyleRegular, fade(onSurface));
 		rowY += 24.0f;
 	}
