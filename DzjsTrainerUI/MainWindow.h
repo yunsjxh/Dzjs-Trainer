@@ -536,8 +536,6 @@ private:
 	void StartSponsorRefresh(bool userInitiated);
 	void FinishSponsorRefresh(bool ok, const std::string& body, const std::wstring& error);
 	void ApplySponsorText(const std::string& utf8);
-	void SaveSponsorCache(const std::string& utf8);
-	std::wstring SponsorCachePath() const;
 	int HitSponsorDialogAt(POINT point) const;
 	bool HandleSponsorDialogClick(POINT point);
 	void OpenFeedbackDialog();

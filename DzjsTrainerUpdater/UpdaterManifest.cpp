@@ -88,17 +88,19 @@ static std::wstring ApexEndpoint()
 }
 
 // 泛域名方便但不总是可达，所以每次都按老客户端那样走候选列表：
-// 两个随机子域，再回退到稳定的顶点域名。
+// 顶点域名优先，再补一个随机子域。
 static std::vector<std::wstring> UpdateEndpoints()
 {
 	std::vector<std::wstring> endpoints;
-	endpoints.reserve(3);
-	// 顶点域名排第一。三个地址指向同一台服务器，随机子域只是换个 SNI 外观，
+	endpoints.reserve(2);
+	// 顶点域名排第一。两个地址指向同一台服务器，随机子域只是换个 SNI 外观，
 	// 没有额外冗余；而顶点域名通常已经在系统 DNS 缓存里，正常一两秒就能出结果。
-	// 放前面还顺手避开一种坏情况：首个随机子域解析超时，后面两个排队等着，
+	// 放前面还顺手避开一种坏情况：首个随机子域解析超时，后面那个排队等着，
 	// 累计时间超过主程序那边的等待上限，第一次点击就被判失败。
+	//
+	// 只要两个：每个端点内部还有"代理 + 直连"两次尝试，三个端点最坏就是
+	// 六轮，光等超时就能把 60 秒窗口耗尽。
 	endpoints.push_back(ApexEndpoint());
-	endpoints.push_back(std::wstring(L"https://") + RandomPrefix() + kUpdateHostSuffix);
 	endpoints.push_back(std::wstring(L"https://") + RandomPrefix() + kUpdateHostSuffix);
 	return endpoints;
 }
@@ -218,23 +220,34 @@ void DiagnoseSspi()
 // ERROR_INTERNET_CANNOT_CONNECT，历史上就是为了绕开它才把探测工作推给独立的
 // 更新器进程；那个进程又会 AllocConsole 弹一个黑窗口。换成 WinHTTP 后探测可以
 // 在本进程里完成，既不依赖子进程，也不会再闪黑框。
-static HINTERNET OpenWinHttpSession()
+static HINTERNET OpenWinHttpSession(bool directOnly)
 {
-	HINTERNET session = WinHttpOpen(L"DzjsTrainer/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+	// directOnly 用于重试：第一次按系统配置走，失败后绕开代理直连一次。
+	// 之前两次都用 DEFAULT_PROXY，等于同一个可能坏掉的配置试两遍，
+	// 既不能排除代理故障，也让失败时的总耗时翻倍。
+	HINTERNET session = WinHttpOpen(L"DzjsTrainer/1.0",
+		directOnly ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
 		WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
 	if (!session) return nullptr;
-	// 每个阶段 6 秒：三个端点各试两次，最坏 36 秒，仍在主程序 60 秒的等待窗口内。
+
+	// 显式指定协议。不写这一项时用的是系统默认集，在只装了 TLS 1.0/1.1 的
+	// 老系统上会拿一个服务器已经不再接受的老协议去握手，表现为
+	// "连上了但立刻失败"，而不是一眼能看懂的协议错误。
+	DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+	WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+
+	// 每个阶段 6 秒：两个端点各试两次，最坏 24 秒，仍在主程序 60 秒的等待窗口内。
 	// 原来 8 秒的配置下最坏要 48 秒，第一个端点只要卡住，整轮必然失败。
 	WinHttpSetTimeouts(session, 6000, 6000, 6000, 6000);
 	return session;
 }
 
 static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string& ticket,
-	const std::wstring& extraHeaders = std::wstring())
+	const std::wstring& extraHeaders = std::wstring(), bool directOnly = false)
 {
 	body.clear();
 	ticket.clear();
-	HINTERNET session = OpenWinHttpSession();
+	HINTERNET session = OpenWinHttpSession(directOnly);
 	if (!session) {
 		LogTrace(L"更新探测：WinHttpOpen 失败 err=%lu", GetLastError());
 		return false;
@@ -289,9 +302,13 @@ static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string
 			LogTrace(L"更新探测：SendRequest 失败 err=%lu", sendError);
 			// 0x80090305 = SEC_E_SECPKG_NOT_FOUND: the TLS state machine never
 			// started because the security package itself could not be resolved.
-			// Dump all four layers so the next run is actionable rather than just
-			// "it failed again".
-			if (sendError == 0x80090305UL) DiagnoseSspi();
+			// 12175 = ERROR_WINHTTP_SECURE_CHANNEL_ERROR（握手/证书失败），
+			// 12157 = ERROR_WINHTTP_SECURE_FAILURE，12029 = 连接失败。
+			// 只认第一个码的话，握手层坏掉时一条诊断都不会留下。
+			if (sendError == 0x80090305UL || sendError == 12175UL ||
+				sendError == 12157UL || sendError == 12029UL) {
+				DiagnoseSspi();
+			}
 		}
 	}
 	BOOL received = FALSE;
@@ -365,10 +382,11 @@ static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string
 static bool HttpGetW(const std::wstring& url, std::string& body, std::string& ticket,
 	const std::wstring& extraHeaders = std::wstring())
 {
-	// WinHTTP 只有一套代理策略（DEFAULT_PROXY 会读 WinHTTP 自己的配置），
-	// 失败时再直连重试一次：个别机器上代理探测会拖住请求。
-	if (HttpGetWOnce(url, body, ticket, extraHeaders)) return true;
-	return HttpGetWOnce(url, body, ticket, extraHeaders);
+	// 第一次按系统配置（可能走代理），失败后绕开代理直连一次。
+	// 两次都用 DEFAULT_PROXY 是没有意义的：同一个坏掉的代理配置试两遍，
+	// 只会把失败时间翻倍。
+	if (HttpGetWOnce(url, body, ticket, extraHeaders, false)) return true;
+	return HttpGetWOnce(url, body, ticket, extraHeaders, true);
 }
 
 // 带时效票据取清单：先发挑战，再拿正文和票据，三项都过才认。

@@ -322,10 +322,43 @@ std::wstring FormatByteSize(unsigned long long bytes)
 	return buffer;
 }
 
-// 本进程里 WinHTTP 的 TLS 起不来：SendRequest 直接返回 SEC_E_SECPKG_NOT_FOUND
-// (0x80090305)，换个独立进程跑同一段代码却正常。失败一次就本会话不再走进程内
-// 路径，网络抓取统一交给子进程，省掉每次探测都先等一轮超时。
-bool g_httpInProcessBroken = false;
+// 本进程内 WinHTTP 的 TLS 曾经起不来：SendRequest 直接返回
+// SEC_E_SECPKG_NOT_FOUND (0x80090305)，而同一个库在独立进程里正常。
+//
+// 但"失败一次就本会话再也不走进程内"是错的：一次 DNS 抖动、一次 6 秒超时、
+// 一次服务端重启，都会把后面几十分钟的请求全部推给子进程（子进程要落一份
+// exe、再等它退出），用户看到的就是"网络怎么都不行"。
+//
+// 现在按次数和冷却处理：连续三次失败才降级，降级十分钟；十分钟后自动放行
+// 一次，成功就恢复。偶发失败不改变路径。
+int g_httpFailStreak = 0;
+ULONGLONG g_httpBrokenUntil = 0;
+
+bool HttpInProcessAvailable()
+{
+	if (g_httpBrokenUntil == 0) return true;
+	if (GetTickCount64() < g_httpBrokenUntil) return false;
+	// 冷却结束，把这条路径放回来试一次。
+	g_httpBrokenUntil = 0;
+	g_httpFailStreak = 0;
+	return true;
+}
+
+void NoteHttpFailure()
+{
+	if (++g_httpFailStreak < 3) return;
+	g_httpFailStreak = 0;
+	g_httpBrokenUntil = GetTickCount64() + 10ull * 60ull * 1000ull;
+	if (currentLogger) {
+		currentLogger->LogWarn(L"进程内 HTTP 连续失败三次，接下来十分钟改走子进程");
+	}
+}
+
+void NoteHttpSuccess()
+{
+	g_httpFailStreak = 0;
+	g_httpBrokenUntil = 0;
+}
 
 void __stdcall UpdateProgressCallback(unsigned long long done, unsigned long long total, void* context)
 {
@@ -368,31 +401,23 @@ DWORD WINAPI UpdateProbeThread(LPVOID parameter)
 			sspiNow ? L"可用" : L"不可用",
 			g_sspiEarlySchannel, g_sspiEarlyNegotiate);
 	}
-	// 联网预检搬到这里。原来是 UI 线程上直接调 JUpdater_CheckInternet()，那个函数
-	// 走的是 WinINet —— 而本进程里 WinINet 本身就是坏的（见下面 g_httpInProcessBroken），
-	// 它卡多久、点完到出现任何反应就有多久的空白。耗时单独记一行，好和子进程那段区分。
-	const ULONGLONG netCheckStart = GetTickCount64();
-	const bool online = JUpdater_CheckInternet() != FALSE;
-	if (currentLogger) {
-		currentLogger->LogInfo(L"更新探测：联网预检=%d 耗时=%llu ms", online ? 1 : 0,
-			static_cast<unsigned long long>(GetTickCount64() - netCheckStart));
-	}
-	if (!online) {
-		context->offline = true;
-		if (!PostMessageW(context->window, WM_UPDATE_PROBE_DONE, context->byUser ? 1 : 0,
-			reinterpret_cast<LPARAM>(context))) {
-			delete context;
-		}
-		return 0;
-	}
+	// 联网预检（WinINet 的 InternetGetConnectedState）不再调用。
+	//
+	// 它回答的是"系统认为有没有连接"，既不保证目标可达，又会在开启自动检测
+	// 代理（WPAD）时阻塞十几秒 —— 而它阻塞的时间，就是用户点完"检查更新"到
+	// 界面出现任何反应之间的空白。历史上它还被当成闸门：返回 FALSE 就直接
+	// 判离线，后面的 WinHTTP 根本没机会跑。真正的判据只有一个：HTTPS 请求
+	// 能不能拿到 200。
+	//
 	// 先在本进程里直接取清单（WinHTTP）。历史上这里只能让独立更新器代取，
 	// 因为 WinINet 在 GUI 进程里会 ERROR_INTERNET_CANNOT_CONNECT；而那个更新器
 	// 是控制台程序，代取时会 AllocConsole 弹一个黑窗口 —— 用户看到的就是它。
 	// 清单获取改成 WinHTTP 后这条路不再需要子进程，取不到才退回更新器。
 	// 线程本身不碰界面，只把结果投回 UI 线程。
-	if (!g_httpInProcessBroken) {
+	if (HttpInProcessAvailable()) {
 		context->ok = JUpdater_FetchManifest(&context->manifest) != FALSE;
-		if (!context->ok) g_httpInProcessBroken = true;
+		if (context->ok) NoteHttpSuccess();
+		else NoteHttpFailure();
 	}
 	if (!context->ok) {
 		// 进程内 TLS 不通（或已知不通）时才退回子进程；更新器已被要求不建控制台。
@@ -7926,9 +7951,6 @@ namespace
 namespace {
 constexpr char kSponsorKeyLollipop[] = "lollipop";
 constexpr char kSponsorKeyMilktea[] = "milktea";
-// 六小时。名单是人工维护的，按天变动都算勤的；太短会把没必要的请求
-// 打到服务器上，太长则改了名字第二天还看不到。
-constexpr ULONGLONG kSponsorCacheTtlSeconds = 6ull * 3600ull;
 
 std::wstring TrimSpaces(const std::wstring& text)
 {
@@ -7939,18 +7961,6 @@ std::wstring TrimSpaces(const std::wstring& text)
 		text[end - 1] == L'\r')) --end;
 	return text.substr(begin, end - begin);
 }
-}
-
-std::wstring MainWindow::SponsorCachePath() const
-{
-	WCHAR path[MAX_PATH] = {};
-	if (!GetModuleFileNameW(nullptr, path, _countof(path))) return std::wstring();
-	std::wstring result(path);
-	const size_t slash = result.find_last_of(L"\\/");
-	if (slash == std::wstring::npos) return std::wstring();
-	result.resize(slash + 1);
-	result += L"DzjsTrainer.sponsors.txt";
-	return result;
 }
 
 void MainWindow::ApplySponsorText(const std::string& utf8)
@@ -8001,27 +8011,6 @@ void MainWindow::ApplySponsorText(const std::string& utf8)
 	}
 }
 
-void MainWindow::SaveSponsorCache(const std::string& utf8)
-{
-	const std::wstring path = SponsorCachePath();
-	if (path.empty()) return;
-	// 先写 .tmp 再替换：写到一半被关机打断，留下的残文件会让下次启动显示
-	// 半份名单，而半份名单看起来和"只有这几位"没有区别。
-	const std::wstring temp = path + L".tmp";
-	HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr,
-		CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (file == INVALID_HANDLE_VALUE) return;
-	DWORD written = 0;
-	const BOOL ok = WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()),
-		&written, nullptr);
-	CloseHandle(file);
-	if (!ok || written != utf8.size()) {
-		DeleteFileW(temp.c_str());
-		return;
-	}
-	MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
-}
-
 void MainWindow::StartSponsorRefresh(bool userInitiated)
 {
 	if (sponsorLoading) return;
@@ -8058,7 +8047,6 @@ void MainWindow::FinishSponsorRefresh(bool ok, const std::string& body, const st
 	sponsorLoading = false;
 	if (ok && !body.empty()) {
 		ApplySponsorText(body);
-		SaveSponsorCache(body);
 		sponsorLoadFailed = false;
 		// 不写"已更新"这种没人关心的状态：名单有没有变，用户看一眼就知道。
 		sponsorStatus.clear();
@@ -8088,47 +8076,14 @@ void MainWindow::OpenSponsorDialog()
 	hoverTarget = -1;
 	pressTarget = -1;
 
-	// 先把缓存摆上，网络结果回来再覆盖。断网时这里就是最终结果。
-	bool haveCache = false;
-	bool stale = true;
-	const std::wstring path = SponsorCachePath();
-	if (!path.empty()) {
-		WIN32_FILE_ATTRIBUTE_DATA attributes{};
-		if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes)) {
-			ULONGLONG written = (static_cast<ULONGLONG>(attributes.ftLastWriteTime.dwHighDateTime) << 32) |
-				attributes.ftLastWriteTime.dwLowDateTime;
-			// FILETIME 是 1601 起的 100ns 计数，换算成秒再和 TTL 比。
-			FILETIME nowFileTime{};
-			GetSystemTimeAsFileTime(&nowFileTime);
-			const ULONGLONG now = (static_cast<ULONGLONG>(nowFileTime.dwHighDateTime) << 32) |
-				nowFileTime.dwLowDateTime;
-			const ULONGLONG age100ns = now > written ? now - written : 0;
-			stale = age100ns > kSponsorCacheTtlSeconds * 10000000ull;
-
-			HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-				OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-			if (file != INVALID_HANDLE_VALUE) {
-				LARGE_INTEGER size{};
-				if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart < 65536) {
-					std::string cached(static_cast<size_t>(size.QuadPart), '\0');
-					DWORD read = 0;
-					if (ReadFile(file, &cached[0], static_cast<DWORD>(cached.size()), &read, nullptr) && read > 0) {
-						cached.resize(read);
-						ApplySponsorText(cached);
-						haveCache = true;
-					}
-				}
-				CloseHandle(file);
-			}
-		}
-	}
-
+	// 不做本地缓存：名单只在服务器上维护，打开就看当前值。
+	// 刷新期间先显示"正在刷新"，结果回来再填。
 	ApplyDialogOcclusion();
 	SetForegroundWindow(_hWnd);
 	SetFocus(_hWnd);
 	EnsureAnimationTimer();
 
-	if (!haveCache || stale) StartSponsorRefresh(false);
+	StartSponsorRefresh(false);
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
@@ -10068,10 +10023,11 @@ DWORD WINAPI MainWindow::UpdateDownloadThreadProc(LPVOID parameter)
 	};
 
 	bool downloaded = false;
-	if (!g_httpInProcessBroken) {
+	if (HttpInProcessAvailable()) {
 		downloaded = JUpdater_DownloadPackage(context->url.c_str(), context->packagePath.c_str(),
 			UpdateProgressCallback, context.get()) != FALSE;
-		if (!downloaded) g_httpInProcessBroken = true;
+		if (downloaded) NoteHttpSuccess();
+		else NoteHttpFailure();
 	}
 	if (!downloaded) {
 		// 进程内 TLS 不通时的退路：交给子进程下载。子进程不给进度，
