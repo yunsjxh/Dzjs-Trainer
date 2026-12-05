@@ -1,6 +1,6 @@
 # Dzjs Trainer
 
-当前版本：`v1.0.7.1`
+当前版本：`v1.0.7.5`（过渡版）
 
 Dzjs Trainer 源于 JiYu Trainer，主要用于教学机房的设备维护和软件适配。
 

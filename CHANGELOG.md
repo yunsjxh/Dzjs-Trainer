@@ -2,6 +2,31 @@
 
 Notable changes in each Dzjs Trainer release.
 
+## [1.0.7.5] - 2026-12-05
+
+Transitional release: bug fixes only, no interface changes. 1.0.7.1 can be installed over directly.
+
+### Added
+
+- The app checks for updates once on startup, 2.5 seconds in. The check waits while the window is
+  minimized or in the tray, and a failed check stays silent.
+- A generic DXGI desktop duplication hook, off by default, for classroom products that wrap the
+  capture interface themselves. It only acts when DxgiRewrite is set.
+
+### Changed
+
+- Update check requests now carry the client version, so the server can tell versions apart.
+
+### Fixed
+
+- Replaced video ran at about 2 fps whenever the desktop was still. The host waits half a second
+  for a new frame; the replacement now drives the capture clock at 30 fps while a video plays.
+- A 64-bit injection that timed out was reported as success, leaving a process without hooks.
+- A 64-bit unload freed the module after a timeout instead of reporting failure.
+- A 32-bit unload ignored the remote cleanup result and unloaded anyway.
+- Hooks could be released while calls were still running, leaving trampolines freed too early.
+- Initialization, unload and the background threads raced against each other.
+
 ## [1.0.7.1] - 2026-12-05
 
 ### Added

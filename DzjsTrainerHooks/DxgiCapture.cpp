@@ -34,7 +34,11 @@ volatile LONG g_acquireLog = 0;
 HANDLE g_stopEvent   = nullptr;
 HANDLE g_retryThread = nullptr;
 
-bool g_rewrite = false;          // [JTSettings] DxgiRewrite，默认关：只观察不改
+// [JTSettings] DxgiRewrite：0 = 完全不装（默认），1 = 装钩子只记日志，2 = 装钩子并改写像素。
+// 默认 0 是刻意的：改的是宿主的 D3D11 设备上下文，在没确认目标机真走 DXGI 之前，
+// 连槽都不要打 —— 打错了是宿主采集失效，不是我们自己出问题。
+int g_rewrite = 0;
+bool g_rewritePixels = false;
 
 typedef HRESULT (STDMETHODCALLTYPE *fnDuplicateOutput)(IDXGIOutput1*, IUnknown*, IDXGIOutputDuplication**);
 typedef HRESULT (STDMETHODCALLTYPE *fnDuplicateOutput1)(IDXGIOutput5*, IUnknown*, UINT, const DXGI_FORMAT*, IDXGIOutputDuplication**);
@@ -270,7 +274,7 @@ bool VEnsureStaging(ID3D11Device* dev, UINT w, UINT h)
 bool VRewriteWanted()
 {
 	if (InterlockedCompareExchange(&g_unloading, 0, 0) != 0) return false;
-	if (!g_rewrite) return false;
+	if (!g_rewritePixels) return false;
 	return VVideoReplacementEnabled();
 }
 
@@ -407,7 +411,7 @@ HRESULT STDMETHODCALLTYPE hkAcquireNextFrame(IDXGIOutputDuplication* self, UINT 
 		const LONG n = InterlockedIncrement(&g_acquireLog);
 		if (n <= 10 || (n % 1000) == 0)
 			VDebugLog(L"DxgiCapture acquire #%ld hr=%08lX rewrite=%d frames=%llu",
-			          n, hr, g_rewrite ? 1 : 0,
+			          n, hr, g_rewritePixels ? 1 : 0,
 			          info ? (unsigned long long)info->AccumulatedFrames : 0ull);
 	}
 	InterlockedDecrement(&g_inflight);
@@ -452,7 +456,7 @@ bool VInstallOnce()
 		return false;
 	}
 	VDebugLog(L"DxgiCapture installed slots=%d rewrite=%d",
-	          (int)g_patches.size(), g_rewrite ? 1 : 0);
+	          (int)g_patches.size(), g_rewritePixels ? 1 : 0);
 	return true;
 }
 
@@ -483,7 +487,16 @@ bool VDxgiCaptureStart()
 
 	WCHAR w[16] = {};
 	GetPrivateProfileStringW(L"JTSettings", L"DxgiRewrite", L"0", w, 16, mainIniPath);
-	g_rewrite = (w[0] == L'1' || w[0] == L'T' || w[0] == L't');
+	const int mode = (w[0] >= L'0' && w[0] <= L'9') ? (int)(w[0] - L'0') : 0;
+	g_rewrite = (mode >= 1 && mode <= 2) ? mode : (mode > 2 ? 2 : 0);
+	g_rewritePixels = (g_rewrite == 2);
+
+	// 0 档什么都不做：不打槽、不起线程。宿主不走 DXGI 时这条路本来就没用，
+	// 走了也不该由一个默认关闭的功能去动它的采集表。
+	if (g_rewrite == 0) {
+		VDebugLog(L"DxgiCapture disabled (DxgiRewrite=0)");
+		return false;
+	}
 
 	g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	if (!g_stopEvent) {
