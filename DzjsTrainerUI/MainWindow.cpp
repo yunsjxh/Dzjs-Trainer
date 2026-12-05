@@ -295,6 +295,11 @@ constexpr int kFeedbackCancel = 128;
 constexpr int kFeedbackSubmit = 129;
 // 关于页「意见反馈」那颗按钮。它不进弹窗，但要有 id 才能吃悬停态和 Tab 焦点。
 constexpr int kAboutFeedback = 130;
+// 关于页的「QQ 群」按钮，和意见反馈并排。id 用 145：130 是反馈，133/134 是赞助页，
+// 135..139 是致谢，140..144 是总览快捷卡。
+constexpr int kAboutGroup = 145;
+constexpr wchar_t kAboutGroupLabel[] = L"QQ 群 1136828572";
+constexpr wchar_t kAboutGroupUrl[] = L"https://qm.qq.com/q/b4NiN7OUNy";
 // 总览页的五颗快捷卡。原来占 10..14，侧栏加上「赞助者」变成 11 项后，
 // 导航序号 10 和第一颗快捷卡撞号，键盘走 TargetRect 会取到错的矩形，
 // 于是整组挪到 140..144（致谢加到五行后，135..139 归致谢）。
@@ -7078,7 +7083,7 @@ void MainWindow::PaintAbout(Graphics& g, int width, int height, int offsetY)
 	FillRound(g, RectF(x + 42, y + 153, 142, 44), 12, C(darkMode, 219, 238, 232, 43, 76, 69));
 	Text(g, AboutVersionLine().c_str(), x + 42, y + 160, 142, 16, 11, FontStyleBold, C(darkMode, 0, 81, 72, 177, 239, 228), StringAlignmentCenter);
 	Text(g, AboutBuildLine().c_str(), x + 42, y + 178, 142, 14, 9, FontStyleRegular, C(darkMode, 30, 114, 103, 140, 208, 195), StringAlignmentCenter);
-	aboutUpdateRect = { static_cast<LONG>(x + 204), static_cast<LONG>(y + 153), static_cast<LONG>(x + 354), static_cast<LONG>(y + 193) };
+	aboutUpdateRect = { static_cast<LONG>(x + 204), static_cast<LONG>(y + 153), static_cast<LONG>(x + 334), static_cast<LONG>(y + 193) };
 	// 运行环境紧跟徽章与按钮这一组，横跨整行。9 号字高 14，到 y+213 结束，
 	// 不会压到 y+215 起的描述文字。
 	TextSingleLine(g, AboutEnvironmentLine().c_str(), x + 42, y + 199, w - 84, 14, 9, FontStyleRegular,
@@ -7086,7 +7091,7 @@ void MainWindow::PaintAbout(Graphics& g, int width, int height, int offsetY)
 	// 探测期间按钮改成「检查中…」并置灰。浮层只活 4 秒，而一次探测最坏要走一遍
 	// 子进程；中间这段时间如果没有持续可见的状态，看起来就是点了没反应。
 	const bool probing = updateProbeInFlight.load();
-	PaintButton(g, RectF(x + 204, y + 153, 150, 40),
+	PaintButton(g, RectF(x + 204, y + 153, 130, 40),
 		probing ? L"\u68c0\u67e5\u4e2d\u2026" : L"\u68c0\u67e5\u66f4\u65b0",
 		74, ButtonStyle::Tonal, 20, 2, !probing);
 	Text(g, L"\u9762\u5411 Windows \u8bbe\u5907\u7684\u672c\u5730\u9632\u62a4\u4e0e\u8fd0\u7ef4\u5de5\u5177\uff0c\u96c6\u4e2d\u63d0\u4f9b\u72b6\u6001\u76d1\u63a7\u3001\u8fdc\u7a0b\u884c\u4e3a\u63a7\u5236\u548c\u8bbe\u5907\u8bca\u65ad\u3002", x + 42, y + 215, w - 84, 38, 11, FontStyleRegular, bodyColor);
@@ -7128,11 +7133,16 @@ void MainWindow::PaintAbout(Graphics& g, int width, int height, int offsetY)
 			hot ? creditPrimary : bodyColor);
 	}
 
-	// 「检查更新」旁边再放一个次要动作。反馈是低频操作，用 Ghost 描边，
-	// 不和那个实心按钮抢注意力。
-	aboutFeedbackRect = { static_cast<LONG>(x + 366), static_cast<LONG>(y + 153),
-		static_cast<LONG>(x + 516), static_cast<LONG>(y + 193) };
-	PaintButton(g, RectF(x + 366, y + 153, 150, 40), L"意见反馈", kAboutFeedback, ButtonStyle::Ghost, 20, 3);
+	// 「检查更新」旁边再放两个次要动作。反馈和 QQ 群都是低频操作，用 Ghost 描边，
+	// 不和那个实心按钮抢注意力。三颗按钮的宽度都收到 130/146，为了 960 的最小
+	// 窗口宽度下这一排不越界（内容右边界是 x+w-42）。
+	aboutFeedbackRect = { static_cast<LONG>(x + 346), static_cast<LONG>(y + 153),
+		static_cast<LONG>(x + 476), static_cast<LONG>(y + 193) };
+	PaintButton(g, RectF(x + 346, y + 153, 130, 40), L"意见反馈", kAboutFeedback, ButtonStyle::Ghost, 20, 3);
+	// QQ 群：群号直接印在按钮上，不用点开才知道进的是哪个群。
+	aboutGroupRect = { static_cast<LONG>(x + 488), static_cast<LONG>(y + 153),
+		static_cast<LONG>(x + 634), static_cast<LONG>(y + 193) };
+	PaintButton(g, RectF(x + 488, y + 153, 146, 40), kAboutGroupLabel, kAboutGroup, ButtonStyle::Ghost, 20, -1);
 	aboutExitRect = { static_cast<LONG>(x + w - 184), static_cast<LONG>(y + h - 56), static_cast<LONG>(x + w - 42), static_cast<LONG>(y + h - 14) };
 	PaintButton(g, RectF(x + w - 184, y + h - 56, 142, 42), L"\u9000\u51fa\u8f6f\u4ef6", 73, ButtonStyle::Danger, 21, 5);
 }
@@ -9371,6 +9381,7 @@ int MainWindow::HitTargetAt(POINT point)
 	if (page == Page::About) {
 		if (Hit(aboutUpdateRect, point)) target = 74;
 		if (Hit(aboutFeedbackRect, point)) target = kAboutFeedback;
+		if (Hit(aboutGroupRect, point)) target = kAboutGroup;
 		for (int i = 0; i < kAboutCreditCount; ++i) {
 			if (Hit(aboutCreditRects[i], point)) target = kAboutCreditFirst + i;
 		}
@@ -9446,6 +9457,7 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case 73: found = aboutExitRect; break;
 	case 74: found = aboutUpdateRect; break;
 	case kAboutFeedback: found = aboutFeedbackRect; break;
+	case kAboutGroup: found = aboutGroupRect; break;
 	case kAboutCreditFirst: case 136: case 137: case 138: case 139:
 		found = aboutCreditRects[target - kAboutCreditFirst];
 		break;
@@ -9550,8 +9562,8 @@ std::vector<int> MainWindow::FocusableTargets() const
 	case Page::Logs:
 		push(40);
 		break;
-	case Page::About:
-		push(74); push(kAboutFeedback);
+		case Page::About:
+			push(74); push(kAboutFeedback); push(kAboutGroup);
 		for (int i = 0; i < kAboutCreditCount; ++i) push(kAboutCreditFirst + i);
 		push(73);
 		break;
@@ -9733,6 +9745,11 @@ void MainWindow::HandleClick(POINT point)
 	}
 	if (page == Page::About && Hit(aboutFeedbackRect, point)) {
 		OpenFeedbackDialog();
+		return;
+	}
+	if (page == Page::About && Hit(aboutGroupRect, point)) {
+		// 走默认浏览器打开 QQ 的入群链接，跟「去爱发电」同一条路。
+		ShellExecuteW(_hWnd, L"open", kAboutGroupUrl, nullptr, nullptr, SW_SHOWNORMAL);
 		return;
 	}
 	// 致谢里的一行：点名字开项目主页，跟赞助页那颗「去爱发电」一样走默认浏览器。
