@@ -15,6 +15,7 @@
 #include "GuardProcess.h"
 #include "GuardInput.h"
 #include "GuardDisplay.h"
+#include "DxgiCapture.h"
 // 电子教室产品识别表与主程序共用一份（DzjsTrainer/EduProducts.h）：
 // 主程序用它决定往哪个进程注入，这里用同一张表判断注入进来的宿主是不是
 // 「已知电子教室」，两边分开维护迟早会对不上。
@@ -2937,6 +2938,145 @@ static bool VFillReplacementRgba(BYTE* dst, const RECT* rc, LONG w, LONG h)
 	return ok;
 }
 
+// 把当前替换帧铺满一块完整的 BGRA8 缓冲（DXGI 的 duplication 纹理 / staging）。
+//
+// 与上面 VFillReplacementRgba 的差别只在基准：那个按「脏矩形在屏幕上的位置」
+// 取子块，基准是主屏；这个是「整块输出」，基准就是这块缓冲本身 —— 多显示器下
+// 每块屏各铺一遍完整的替换图，不会出现副屏被主屏宽度裁成黑边。
+//
+// stride 单独传：D3D11 staging 的 RowPitch 会按 256 字节对齐，不等于 width*4。
+//
+// 两条来源按优先级取：视频帧（g_frames）→ 外部替换画面（g_surface 的 HDC）。
+// 后者是「自定义图片」那条路，画面本来就是个 DC，DXGI 拿不到像素，只能过一遍
+// GDI：StretchBlt 进一块缓存的 32bpp 顶向下 DIB，再拷进行级对齐的目标缓冲。
+// 都取不到就返回 false，由调用方刷不透明黑 —— 宁可黑屏也不能漏出真实桌面。
+namespace {
+
+CRITICAL_SECTION g_surfCs = {};
+volatile LONG g_surfCsInit = 0;
+HDC     g_surfDc = nullptr;
+HBITMAP g_surfBmp = nullptr;
+HBITMAP g_surfOldBmp = nullptr;
+BYTE*   g_surfBits = nullptr;
+LONG    g_surfW = 0;
+LONG    g_surfH = 0;
+
+// 调用方必须持 g_surfCs。
+bool VEnsureSurfaceCacheLocked(LONG w, LONG h)
+{
+	if (g_surfDc && g_surfW == w && g_surfH == h) return true;
+
+	// 先把它换下来再删：被 DC 选中的位图 DeleteObject 会失败，那块 DIB 就漏了。
+	if (g_surfDc && g_surfOldBmp) { SelectObject(g_surfDc, g_surfOldBmp); g_surfOldBmp = nullptr; }
+	if (g_surfBmp) { DeleteObject(g_surfBmp); g_surfBmp = nullptr; }
+	if (g_surfDc) { DeleteDC(g_surfDc); g_surfDc = nullptr; }
+	g_surfBits = nullptr;
+	g_surfW = 0;
+	g_surfH = 0;
+
+	BITMAPINFO bmi = {};
+	bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+	bmi.bmiHeader.biWidth = w;
+	bmi.bmiHeader.biHeight = -h;      // 顶向下，行序与 DUPLICATION 纹理一致
+	bmi.bmiHeader.biPlanes = 1;
+	bmi.bmiHeader.biBitCount = 32;
+	bmi.bmiHeader.biCompression = BI_RGB;
+
+	HDC dc = CreateCompatibleDC(nullptr);
+	if (!dc) return false;
+	BYTE* bits = nullptr;
+	HBITMAP bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0);
+	if (!bmp || !bits) {
+		if (bmp) DeleteObject(bmp);
+		DeleteDC(dc);
+		return false;
+	}
+	g_surfOldBmp = (HBITMAP)SelectObject(dc, bmp);
+	g_surfDc = dc;
+	g_surfBmp = bmp;
+	g_surfBits = bits;
+	g_surfW = w;
+	g_surfH = h;
+	return true;
+}
+
+bool VFillFromSurfaceLocked(BYTE* dst, LONG stride, LONG w, LONG h)
+{
+	bool hasSurface = false;
+	HDC src = g_surface.Borrow(w, h, true, &hasSurface);
+	if (!src) return false;
+
+	bool ok = false;
+	if (VEnsureSurfaceCacheLocked(w, h)) {
+		const int srcW = g_surface.Width();
+		const int srcH = g_surface.Height();
+		SetStretchBltMode(g_surfDc, HALFTONE);
+		SetBrushOrgEx(g_surfDc, 0, 0, nullptr);
+		if (srcW > 0 && srcH > 0 &&
+			StretchBlt(g_surfDc, 0, 0, w, h, src, 0, 0, srcW, srcH, SRCCOPY)) {
+			for (LONG y = 0; y < h; ++y)
+				memcpy(dst + (size_t)y * (size_t)stride,
+				       g_surfBits + (size_t)y * (size_t)w * 4,
+				       (size_t)w * 4);
+			ok = true;
+		}
+	}
+	g_surface.Return();
+	return ok;
+}
+
+} // namespace
+
+bool VFillReplacementBgraOutput(BYTE* dst, LONG stride, LONG w, LONG h)
+{
+	if (!dst || w <= 0 || h <= 0 || stride < w * 4) return false;
+
+	ReplaceState::Frame frame;
+	if (g_frames.Acquire(frame)) {
+		if (!frame.rgb || frame.width <= 0 || frame.height <= 0) {
+			g_frames.Release();
+		}
+		else {
+			const int fw = frame.width;
+			const int fh = frame.height;
+			for (LONG y = 0; y < h; ++y) {
+				int fy = (int)(((long long)y * fh) / h);
+				if (fy < 0) fy = 0; else if (fy >= fh) fy = fh - 1;
+				const BYTE* srow = frame.rgb + (size_t)fy * (size_t)fw * 3;
+				BYTE* drow = dst + (size_t)y * (size_t)stride;
+
+				// 定点步进：x 方向每列推进 fw/w 个源像素，避免逐像素除法。
+				int fx = 0;
+				long long frac = 0;
+				for (LONG x = 0; x < w; ++x) {
+					if (fx >= fw) fx = fw - 1;
+					const BYTE* s = srow + (size_t)fx * 3;
+					drow[0] = s[2];   // B
+					drow[1] = s[1];   // G
+					drow[2] = s[0];   // R
+					drow[3] = 0xFF;
+					drow += 4;
+					frac += fw;
+					while (frac >= w) { frac -= w; ++fx; }
+				}
+			}
+			g_frames.Release();
+			return true;
+		}
+	}
+
+	// 没有视频帧：试静态替换图。缓存与 GDI 调用串行化，DXGI 采集线程与
+	// 宿主其它线程同时进来时不至于把同一块 DIB 画成两半。
+	if (!g_surfCsInit) {
+		if (InterlockedCompareExchange(&g_surfCsInit, 1, 0) == 0)
+			InitializeCriticalSection(&g_surfCs);
+	}
+	EnterCriticalSection(&g_surfCs);
+	const bool ok = VFillFromSurfaceLocked(dst, stride, w, h);
+	LeaveCriticalSection(&g_surfCs);
+	return ok;
+}
+
 // DispFilter.dll ordinal 1 导出:DispDXGIBitBlt(RECT* pRect, BYTE* lpbyBits)
 // 钩子:原始函数把屏幕 RGBA 填入 lpbyBits 后,把整块清零(RGBA,尺寸=(right-left)*(bottom-top)*4)。
 static BOOL __cdecl hkDispDXGIBitBlt(void* pRect, BYTE* lpbyBits)
@@ -3459,6 +3599,12 @@ bool VVideoReplacementEnabled()
 void VInstallHooks(VirusMode mode) {
 	VDebugLog(L"VInstallHooks begin mode=%d", mode);
 
+	// 通用 DXGI 接管：不认产品、不认模块名，只认 IDXGIOutputDuplication 接口本身。
+	// 与下面极域那条 DispFilter 钩并存 —— 极域走自己的序号导出，其余产品走接口。
+	// 排查开关 SkipDisplayHooks=1 时也一并跳过，保持"整个显示域一条都不装"的语义。
+	if (!g_skipDisplayHooks)
+		VDxgiCaptureStart();
+
 	// 批量安装作用域：本函数有多个提前 return（最小帧替换模式等），
 	// 由 RAII 保证每条路径都在返回前一次性启用本批钩子 ——
 	// 不会出现"装到一半已经生效"的半套状态。
@@ -3772,6 +3918,9 @@ static void VEnsureFrameReplacementHooks()
 
 bool VUnInstallHooks() {
 	g_Unloading = true;
+	// 通用 DXGI 接管先还：vtable 槽是我们自己改的，引擎的 DisableAll 管不到。
+	// 内部先置卸载标记、等在飞调用归零，再写回函数指针。
+	VDxgiCaptureUninstall();
 	HookEngine::BeginUnload();   // 幂等；VUnloadAll 已经调过一次，这里兜住别的入口
 	// 自旋等 DXGI 安装锁，但要有上限：持锁的线程可能卡在某个被钩的 API 里，
 	// 死等就成了卸载线程自己挂死。

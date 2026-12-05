@@ -149,7 +149,7 @@ AES 那半边的拆分明文（partA / partB 异或还原）**硬编码在三处
 
 第三档是给 `CreateDCW(L"DISPLAY")` 用的。**只判 `WindowFromDC` 会漏掉这条路径**，看起来像漏画面，其实是判据不全。也不要退回 `GetObjectType(hdcSrc) == OBJ_DC` 这种写法，那会把宿主自己的窗口绘制一起贴图。
 
-16bpp 可以贴（555 `BI_RGB` / 565 `BITFIELDS`，掩码 F800-07E0-001F），8bpp 只能纯色兜底。DXGI 桌面复制、WGC、内核态抓屏目前没覆盖——OBS、会议软件、浏览器共享走的就是这些路径。
+16bpp 可以贴（555 `BI_RGB` / 565 `BITFIELDS`，掩码 F800-07E0-001F），8bpp 只能纯色兜底。DXGI 桌面复制由 `DxgiCapture.cpp` 接管（见下节）；WGC（Windows.Graphics.Capture）和内核态抓屏仍未覆盖——会议软件、浏览器共享、镜像驱动抓屏走的就是这些路径。
 
 **替换视频的可见帧率 = 宿主自己的取帧率，我们改不了这个上限。** 极域 V6.0 的「打开看」是 10fps 一帧（日志里 `GetScreenUpdate` 间隔约 100ms），学生列表缩略图更是 8 秒一次。替换视频在本机按 30fps 解码，但教师端只在那 100ms 一次的问询里取走最新一张，所以看上去就是 10fps。想更顺只能换走 H.264 的那个产品，不是这里调参数能解决的。
 
@@ -158,6 +158,32 @@ AES 那半边的拆分明文（partA / partB 异或还原）**硬编码在三处
 - **整屏脏区要续期，不能一次性**（`g_DispDXGIFullRefreshUntil`）。宿主取一帧不是只问一次：日志里同一帧会出现三次 `GetScreenUpdate`（`count=0` 的探询、真正取帧那次、复查）。以前是每个解码帧把一次性标志置 1、谁先读到谁清零，于是探询那次把标志吃掉，真正取帧那次拿到的还是真实桌面的几个小脏矩形——教师端只更新那几小块，替换画面看着像卡住。现在存的是到期时刻，有效期 400ms（是取帧周期的 4 倍），期内每次调用都返回整屏；视频停了不再续期，静态画面没必要每帧重发整屏。
 - **同一帧别画两遍**。极域一帧里会先 `BitBlt` 整屏、再走 `libTDDesk2` 的 `GdiFlush` 收尾，两处都会调 `VRenderSelectedCaptureBitmap` 做一次整张位图的 `StretchDIBits`。实测 640×360 铺到 1718×918 每次约 2ms，两次就是白扔一倍。现在抓屏那次画完记下 DC 和时间戳，15ms 内的收尾那次直接跳过——中间能写这块位图的路径全走我们的钩子，写完都会重画并刷新时间戳。
 - `FrameStore::Publish` 换下来的旧缓冲改到**锁外释放**。一块 1080p 缓冲 6 MB，堆还给系统时会 `VirtualFree` + TLB 刷新，几百微秒到几毫秒；放在锁里就是每三帧让捕获线程在 `Acquire` 上等一次，单帧看不出来，累积起来就是一顿一顿的。
+
+### 通用 DXGI 桌面复制（DxgiCapture.cpp）
+
+帧替换原来只有两个落点：极域 `DispFilter.dll` 的序号导出，和 GDI32 的 `BitBlt`/`StretchBlt`。走「自己封装 DXGI Desktop Duplication」的产品两条都不命中——它们调的是 `IDXGIOutputDuplication` 接口，中间没有任何能按模块名或导出名找到的函数。
+
+所以改接口表：
+
+- `IDXGIOutput1..6` 的 `DuplicateOutput` / `DuplicateOutput1` 槽。接口继承只在末尾追加，`DuplicateOutput` 的位置对所有派生接口一样；派生接口各有自己的 vtable 表，六张都要过一遍（宿主可能只 QI 到 `IDXGIOutput1`，也可能直接上 `IDXGIOutput5`）。
+- 拿到 `IDXGIOutputDuplication` 之后再改它那张表：`AcquireNextFrame`（写替换帧）和 `GetFrameDirtyRects`（报整屏）。
+
+槽偏移不硬编码：`VVtblOffset` 取虚拟成员函数指针的第四个字（MSVC 下就是 vtable 字节偏移），算出来不像话才退回「接口索引 × 指针大小」。逆向里 `vtable+0x20` 是 `AcquireNextFrame`、`+0x24` 是 `GetFrameDirtyRects`，与接口定义一致，可用来核对。
+
+写帧的路径：`IDXGIResource` → `ID3D11Texture2D` → 取 device → 按尺寸缓存一张 `B8G8R8A8` staging → `Map(WRITE)` 先铺不透明黑、再贴替换帧 → `CopyResource` 回 duplication 纹理。**先铺黑是必须的**：取不到画面（视频还没开播、静态图尺寸对不上）时不能留在宿主真实帧上，否则教师端看到的是真实桌面。
+
+替换帧有两条来源，按优先级取：`g_frames`（视频帧，RGB24 直接缩放）→ `g_surface`（自定义图片的 HDC，`StretchBlt` 进缓存的 32bpp 顶向下 DIB 再拷）。后者是 GDI 对象，DXGI 拿不到像素，只能绕这一圈。
+
+三个已知边界：
+
+- **只认 `B8G8R8A8_UNORM`**。duplication 纹理基本就这一种，别的格式记一行日志跳过。
+- **写纹理用的是宿主 device 的 immediate context**，而 D3D11 的 immediate context 不是线程安全的。宿主若在另一线程同时用它编码，理论上会撞；目前用一把自己的 SRW 锁把「Map → 填 → CopyResource」串起来，宿主那边串不了。
+- **`DxgiRewrite` 默认 0**：只装钩子、只记日志、不改像素。确认某台机器真走这条路之后再打开。
+
+进程里没有 `dxgi.dll` 时不主动 `LoadLibraryW`：宿主不加载就说明它不走 DXGI，硬拉进来只会改模块列表。后台线程每 1.5 秒看一次 `GetModuleHandleW`，出现才装。
+
+卸载走自己的计数（`g_inflight`），语义与 `DetourScope` 一致：先置卸载标记让新调用直接透传，等计数归零，再逐个把函数指针写回。`VUnInstallHooks` 里排在 `HookEngine::BeginUnload()` 之前——vtable 槽是我们自己改的，引擎的 `DisableAll` 管不到。
+
 
 ## 其他电子教室
 
