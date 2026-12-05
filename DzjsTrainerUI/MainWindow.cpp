@@ -11133,6 +11133,10 @@ constexpr int kMd3MenuPad = 6;
 constexpr int kMd3ItemHeight = 42;
 constexpr int kMd3SeparatorHeight = 11;
 constexpr int kMd3Radius = 16;
+// 投影是往卡片外面画的（最远 7.5），窗口得比卡片大一圈。窗口和卡片一般大的话，
+// 那三层投影全落在位图外面被裁掉，卡片外面就是纯透明 —— 后面是什么就透什么，
+// 四个圆角看上去像被啃掉一块。
+constexpr int kMd3ShadowPad = 10;
 constexpr int kMd3TextInset = 16;
 constexpr float kMd3FontSize = 13.0f;
 constexpr wchar_t kMd3MenuClass[] = L"DzjsTrainerMd3Menu";
@@ -11151,9 +11155,10 @@ struct Md3MenuState {
 	float scale = 1.0f;
 	std::vector<Md3MenuItem> items;
 	std::vector<int> tops;        // 每条目在逻辑坐标里的 y，分隔条也占一行
-	int widthLogical = 0;
+	int widthLogical = 0;         // 卡片本身，不含投影边距
 	int heightLogical = 0;
-	int widthPhysical = 0;
+	int pad = 0;                  // 窗口比卡片大出来的一圈（逻辑像素）
+	int widthPhysical = 0;        // 整窗尺寸，含两侧投影边距
 	int heightPhysical = 0;
 	POINT origin{};               // 物理坐标
 	HBITMAP bitmap = nullptr;     // 提交给 UpdateLayeredWindow 的 DIB
@@ -11170,6 +11175,9 @@ struct Md3MenuState {
 // 在外面点一下也会被判成点中某一行，那就是误执行。
 int Md3ItemAt(const Md3MenuState& state, int logicalX, int logicalY)
 {
+	// 传进来的是整窗的逻辑坐标，先减掉投影边距才是卡片里的坐标。
+	logicalX -= state.pad;
+	logicalY -= state.pad;
 	if (logicalX < kMd3MenuPad || logicalX >= state.widthLogical - kMd3MenuPad) return -1;
 	for (size_t i = 0; i < state.items.size(); ++i) {
 		const int top = state.tops[i];
@@ -11206,7 +11214,8 @@ void Md3Render(Md3MenuState& state)
 		g.ScaleTransform(state.scale, state.scale);
 
 		const bool dark = state.dark;
-		const RectF container(0.5f, 0.5f, static_cast<REAL>(state.widthLogical) - 1.0f,
+		const float pad = static_cast<float>(state.pad);
+		const RectF container(pad + 0.5f, pad + 0.5f, static_cast<REAL>(state.widthLogical) - 1.0f,
 			static_cast<REAL>(state.heightLogical) - 1.0f);
 		const Color surface = C(dark, 255, 255, 255, 30, 36, 34);
 		const Color outline = C(dark, 222, 228, 224, 58, 66, 62);
@@ -11222,14 +11231,15 @@ void Md3Render(Md3MenuState& state)
 
 		for (size_t i = 0; i < state.items.size(); ++i) {
 			const Md3MenuItem& item = state.items[i];
-			const float top = static_cast<float>(state.tops[i]);
+			const float top = pad + static_cast<float>(state.tops[i]);
 			if (item.separator) {
 				const float y = top + kMd3SeparatorHeight / 2.0f;
 				Pen pen(outline, 1.0f);
-				g.DrawLine(&pen, 16.0f, y, static_cast<REAL>(state.widthLogical) - 16.0f, y);
+				g.DrawLine(&pen, pad + 16.0f, y,
+					pad + static_cast<REAL>(state.widthLogical) - 16.0f, y);
 				continue;
 			}
-			const RectF row(static_cast<REAL>(kMd3MenuPad), top,
+			const RectF row(pad + static_cast<REAL>(kMd3MenuPad), top,
 				static_cast<REAL>(state.widthLogical - kMd3MenuPad * 2), static_cast<REAL>(kMd3ItemHeight));
 			if (static_cast<int>(i) == state.pressed) FillRound(g, row, 11.0f, pressLayer);
 			else if (static_cast<int>(i) == state.hover) FillRound(g, row, 11.0f, hoverLayer);
@@ -11407,18 +11417,25 @@ UINT Md3RunMenu(HWND owner, const RECT& anchor, std::vector<Md3MenuItem> items, 
 		state.heightLogical += item.separator ? kMd3SeparatorHeight : kMd3ItemHeight;
 	}
 
-	state.widthPhysical = (std::max)(1, static_cast<int>(std::lround(state.widthLogical * state.scale)));
-	state.heightPhysical = (std::max)(1, static_cast<int>(std::lround(state.heightLogical * state.scale)));
+	// 窗口比卡片大一圈投影边距：卡片尺寸用来贴锚点，整窗尺寸才是窗口/DIB 的大小。
+	state.pad = kMd3ShadowPad;
+	const int padPhysical = (std::max)(1, static_cast<int>(std::lround(kMd3ShadowPad * state.scale)));
+	const int cardWidth = (std::max)(1, static_cast<int>(std::lround(state.widthLogical * state.scale)));
+	const int cardHeight = (std::max)(1, static_cast<int>(std::lround(state.heightLogical * state.scale)));
+	state.widthPhysical = (std::max)(1, static_cast<int>(std::lround(
+		(state.widthLogical + kMd3ShadowPad * 2) * state.scale)));
+	state.heightPhysical = (std::max)(1, static_cast<int>(std::lround(
+		(state.heightLogical + kMd3ShadowPad * 2) * state.scale)));
 
 	const RECT work = AuxWorkArea(owner);
 	int x = anchor.left;
 	int y = anchor.bottom + 6;
-	if (y + state.heightPhysical > work.bottom - 8) y = anchor.top - state.heightPhysical - 6;
+	if (y + cardHeight > work.bottom - 8) y = anchor.top - cardHeight - 6;
 	if (y < work.top + 8) y = work.top + 8;
-	if (x + state.widthPhysical > work.right - 8) x = work.right - 8 - state.widthPhysical;
+	if (x + cardWidth > work.right - 8) x = work.right - 8 - cardWidth;
 	if (x < work.left + 8) x = work.left + 8;
-	state.origin.x = x;
-	state.origin.y = y;
+	state.origin.x = x - padPhysical;
+	state.origin.y = y - padPhysical;
 
 	BITMAPINFO info{};
 	info.bmiHeader.biSize = sizeof(info.bmiHeader);
