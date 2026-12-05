@@ -1325,6 +1325,13 @@ void DrawIcon(Graphics& g, int icon, float x, float y, const Color& color, float
 		g.DrawPath(&pen, &heart);
 		break;
 	}
+	case 14: // group（交流群）
+		// 一个正脸 + 后面半个人。字体没加载成功时群卡左侧仍是个"人"，不是空心圆。
+		g.DrawEllipse(&pen, X(7.5f), Y(2.5f), 6 * s, 6 * s);
+		g.DrawArc(&pen, X(3.5f), Y(10.5f), 13 * s, 11 * s, 200, 140);
+		g.DrawEllipse(&pen, X(14), Y(5), 4.5f * s, 4.5f * s);
+		g.DrawArc(&pen, X(13), Y(11), 7 * s, 8 * s, 205, 125);
+		break;
 	default: g.DrawEllipse(&pen, X(3), Y(3), 14 * s, 14 * s); break;
 	}
 }
