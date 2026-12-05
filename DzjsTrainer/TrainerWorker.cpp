@@ -1090,17 +1090,32 @@ static void SetCustomInjectStatus(std::wstring* status, const std::wstring& text
 // 32 位目标：FreeLibrary 之前先远程调用 hooks DLL 导出的 VUnloadAll()。
 // DllMain(DLL_PROCESS_DETACH) 不清理钩子，直接卸载会留下悬空 detour，
 // 目标进程下一次调用被钩 API 就跳到已释放内存。64 位侧由助手做同样的两步。
-static void RemoteInvokeVUnloadAll(DWORD pid, LPCWSTR dllPath, LPCWSTR moduleName)
+//
+// 返回值是「现在能不能 FreeLibrary」，不是「调用有没有发出去」。以前这里是
+// void，线程创建失败、等待超时、VUnloadAll 自己报告没排空，三种情况一律看不
+// 见，接着就 FreeLibrary。
+//   模块不存在      → true（没有什么要清，交给后面 UnInjectDll 报错）
+//   VUnloadAll 标记 → true（钩子已停、trampoline 已释放）
+//   其余            → false，并把原因写进 reason
+constexpr DWORD kHooksUnloadOk = 0x564F4B31;   // 与 hooks DLL 的 kUnloadOk 一致
+
+static bool RemoteInvokeVUnloadAll(DWORD pid, LPCWSTR dllPath, LPCWSTR moduleName,
+	std::wstring* reason)
 {
-	if (!dllPath || !*dllPath) return;
+	if (reason) reason->clear();
+	const auto fail = [reason](LPCWSTR text) {
+		if (reason) *reason = text;
+		return false;
+	};
+	if (!dllPath || !*dllPath) return fail(L"缺少 hooks DLL 路径");
 	// 当数据文件映射，不执行 DllMain；导出表仍可读，函数地址-基址即 RVA。
 	const HMODULE local = LoadLibraryExW(dllPath, nullptr, DONT_RESOLVE_DLL_REFERENCES);
-	if (!local) return;
+	if (!local) return fail(L"无法读取 hooks DLL");
 	const FARPROC proc = GetProcAddress(local, "VUnloadAll");
 	const DWORD rva = proc ? static_cast<DWORD>(
 		reinterpret_cast<const BYTE*>(proc) - reinterpret_cast<const BYTE*>(local)) : 0;
 	FreeLibrary(local);
-	if (!rva) return;
+	if (!rva) return fail(L"hooks DLL 里没有 VUnloadAll 导出");
 
 	HMODULE remoteBase = nullptr;
 	const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
@@ -1114,14 +1129,44 @@ static void RemoteInvokeVUnloadAll(DWORD pid, LPCWSTR dllPath, LPCWSTR moduleNam
 		}
 		CloseHandle(snapshot);
 	}
-	if (!remoteBase) return;
+	// 没加载过就没有东西要清。后面的 UnInjectDll 会因为找不到模块失败，
+	// 那个错误是它自己的，不影响这里的判断。
+	if (!remoteBase) return true;
+
 	HANDLE process = nullptr;
-	if (!NT_SUCCESS(MOpenProcessNt(pid, &process)) || !process) return;
+	if (!NT_SUCCESS(MOpenProcessNt(pid, &process)) || !process)
+		return fail(L"无法打开目标进程");
+
 	const auto unloadFn = reinterpret_cast<LPTHREAD_START_ROUTINE>(
 		reinterpret_cast<BYTE*>(remoteBase) + rva);
 	const HANDLE thread = CreateRemoteThread(process, nullptr, 0, unloadFn, nullptr, 0, nullptr);
-	if (thread) { WaitForSingleObject(thread, 15000); CloseHandle(thread); }
+	if (!thread) {
+		const DWORD error = GetLastError();
+		CloseHandle(process);
+		WCHAR text[96] = {};
+		swprintf_s(text, L"创建远程线程失败，错误 %lu", error);
+		return fail(text);
+	}
+	// 45 秒：VUnloadAll 要等初始化线程、关消息线程、停后台线程，再等 detour
+	// 排空，各项超时加起来最坏 40 秒出头。
+	if (WaitForSingleObject(thread, 45000) != WAIT_OBJECT_0) {
+		CloseHandle(thread);
+		CloseHandle(process);
+		return fail(L"VUnloadAll 45 秒未返回，钩子可能还在执行");
+	}
+	DWORD code = 0;
+	const BOOL gotCode = GetExitCodeThread(thread, &code);
+	CloseHandle(thread);
 	CloseHandle(process);
+	if (!gotCode) return fail(L"无法读取 VUnloadAll 的返回值");
+	if (code != kHooksUnloadOk) {
+		// 0 多半是宿主里挂着旧版 DLL：它的 VUnloadAll 返回 void，
+		// 我们读不到「已排空」这个承诺。其余值就是它明确说没排干净。
+		return fail(code == 0
+			? L"宿主里的钩子 DLL 是旧版本，未返回排空状态，请重启该进程"
+			: L"钩子未排空，仍有 detour 在执行");
+	}
+	return true;
 }
 
 // ===== 注入前的残留检查 =====
@@ -1355,13 +1400,42 @@ bool TrainerWorkerInternal::RunInjector64(DWORD pid, LPCWSTR dllPath, bool unloa
 		return false;
 	}
 	CloseHandle(processInfo.hThread);
-	WaitForSingleObject(processInfo.hProcess, _Injector64TimeoutMs);
+	// 卸载比注入慢：VUnloadAll 要等初始化、关消息线程、停后台线程、等 detour
+	// 排空，助手内部就给了 30+15 秒。40 秒的注入超时套上来必然先到期。
+	const DWORD timeout = unload ? 90000 : _Injector64TimeoutMs;
+	const DWORD wait = WaitForSingleObject(processInfo.hProcess, timeout);
 	DWORD exitCode = STILL_ACTIVE;
 	GetExitCodeProcess(processInfo.hProcess, &exitCode);
 	CloseHandle(processInfo.hProcess);
+	if (wait == WAIT_TIMEOUT) {
+		// 助手还没退，退出码只会是 STILL_ACTIVE。以前这里只看 exitCode != 0，
+		// 而 STILL_ACTIVE 恰好也是非零 —— 于是「超时」被当成「失败」还能接受，
+		// 但真正要命的是它后面那半句：助手仍可能在做 LoadLibrary/FreeLibrary，
+		// 这边却已经当本次操作结束了。明确报超时，别给确定的结论。
+		WCHAR message[192] = {};
+		swprintf_s(message, L"64 位%s超时未返回，结果未知，请查看运行日志",
+			unload ? L"卸载" : L"注入");
+		SetCustomInjectStatus(status, message);
+		currentLogger->LogError(L"Injector64 timeout pid=%lu unload=%d timeout=%lu",
+			pid, unload, timeout);
+		return false;
+	}
 	if (exitCode != 0) {
-		WCHAR message[160] = {};
-		swprintf_s(message, L"64 位%s失败，错误码 %lu", unload ? L"卸载" : L"注入", exitCode);
+		const wchar_t* detail = nullptr;
+		switch (exitCode) {
+		case 20001: detail = L"参数不合法"; break;
+		case 20002: detail = L"目标进程里没有加载钩子 DLL"; break;
+		case 20003: detail = L"钩子 DLL 里没有 VUnloadAll 导出"; break;
+		case 20004: detail = L"远程调用超时，结果未知"; break;
+		case 20005: detail = L"钩子未排空，已放弃释放 DLL"; break;
+		case 20006: detail = L"宿主里的钩子 DLL 与当前版本不一致，请重启该进程"; break;
+		default: break;
+		}
+		WCHAR message[224] = {};
+		if (detail)
+			swprintf_s(message, L"64 位%s失败，错误码 %lu（%s）", unload ? L"卸载" : L"注入", exitCode, detail);
+		else
+			swprintf_s(message, L"64 位%s失败，错误码 %lu", unload ? L"卸载" : L"注入", exitCode);
 		SetCustomInjectStatus(status, message);
 		currentLogger->LogError(L"Injector64 failed pid=%lu unload=%d exit=%lu", pid, unload, exitCode);
 		return false;
@@ -1457,9 +1531,16 @@ bool TrainerWorkerInternal::UninjectCustomProcess(LPCWSTR target, std::wstring* 
 		ok = dll && RunInjector64(pid, dll, true, status);
 	}
 	else {
-		RemoteInvokeVUnloadAll(pid,
+		std::wstring reason;
+		if (!RemoteInvokeVUnloadAll(pid,
 			currentApp ? currentApp->GetPartFullPath(PART_HOOKER) : L"",
-			L"DzjsTrainerHooks.dll");
+			L"DzjsTrainerHooks.dll", &reason)) {
+			// 钩子没停就 FreeLibrary，等于把还在跑的 detour 抽掉 —— 目标进程
+			// 下一次调用被钩 API 就跳进已释放内存。放弃卸载，让用户重启该进程。
+			SetCustomInjectStatus(status, L"已中止卸载：" + reason);
+			currentLogger->LogError(L"自定义卸载中止 pid=%lu reason=%s", pid, reason.c_str());
+			return false;
+		}
 		ok = UnInjectDll(pid, L"DzjsTrainerHooks.dll");
 		if (!ok) SetCustomInjectStatus(status, L"卸载失败，详见运行日志");
 	}
@@ -2663,9 +2744,15 @@ void TrainerWorkerInternal::UnloadAllCustomInjected()
 			ok = dll && RunInjector64(item.pid, dll, true, &ignored);
 		}
 		else {
-			RemoteInvokeVUnloadAll(item.pid,
+			std::wstring reason;
+			if (!RemoteInvokeVUnloadAll(item.pid,
 				currentApp ? currentApp->GetPartFullPath(PART_HOOKER) : L"",
-				L"DzjsTrainerHooks.dll");
+				L"DzjsTrainerHooks.dll", &reason)) {
+				// 退出流程里也守同一条线：钩子没停就不 FreeLibrary。进程随后
+				// 就关了，模块跟着一起回收；硬卸反而可能在关机前把宿主带崩。
+				currentLogger->LogWarn(L"退出时跳过卸载 pid=%lu reason=%s", item.pid, reason.c_str());
+				continue;
+			}
 			ok = UnInjectDll(item.pid, L"DzjsTrainerHooks.dll");
 		}
 		currentLogger->LogInfo(L"退出时卸载自定义注入 pid=%lu is64=%d result=%d",
@@ -2677,14 +2764,25 @@ void TrainerWorkerInternal::UnloadAllCustomInjected()
 bool TrainerWorkerInternal::UnLoadAllVirus()
 {
 	UnloadAllCustomInjected();
+	// 这两条也是 32 位进程，同样不能跳过 VUnloadAll 直接 FreeLibrary。
+	// 钩子没停下来就只记一条，让模块随进程一起回收。
+	const LPCWSTR hooksDll = currentApp ? currentApp->GetPartFullPath(PART_HOOKER) : L"";
+	std::wstring reason;
 	if (_MasterHelperPid > 4) {
-		if (UnInjectDll(_MasterHelperPid, L"DzjsTrainerHooks.dll"))
+		reason.clear();
+		if (!RemoteInvokeVUnloadAll(_MasterHelperPid, hooksDll, L"DzjsTrainerHooks.dll", &reason))
+			currentLogger->LogWarn(L"跳过卸载 MasterHelper pid=%lu reason=%s", _MasterHelperPid, reason.c_str());
+		else if (UnInjectDll(_MasterHelperPid, L"DzjsTrainerHooks.dll"))
 			currentLogger->Log(L"已强制卸载 MasterHelper 病毒");
 		//KillProcess(_MasterHelperPid, false);
 	}
-	if (_StudentMainPid > 4)
-		if (UnInjectDll(_StudentMainPid, L"DzjsTrainerHooks.dll"))
+	if (_StudentMainPid > 4) {
+		reason.clear();
+		if (!RemoteInvokeVUnloadAll(_StudentMainPid, hooksDll, L"DzjsTrainerHooks.dll", &reason))
+			currentLogger->LogWarn(L"跳过卸载 StudentMain pid=%lu reason=%s", _StudentMainPid, reason.c_str());
+		else if (UnInjectDll(_StudentMainPid, L"DzjsTrainerHooks.dll"))
 			currentLogger->Log(L"已强制卸载 StudentMain 病毒");
+	}
 
 	return false;
 }

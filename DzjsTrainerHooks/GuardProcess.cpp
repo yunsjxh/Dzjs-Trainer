@@ -21,6 +21,7 @@ void VLogAddressModule(const wchar_t* tag, PVOID address)
 }
 
 BOOL WINAPI hkDeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, LPVOID lpInBuffer, DWORD nInBufferSize, LPVOID lpOutBuffer, DWORD nOutBufferSize, LPDWORD lpBytesReturned,  LPOVERLAPPED lpOverlapped) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkDeviceIoControl");
 	// 只记录：没打开「拦截极域驱动访问」时一律放行。
 	if (!blockDriverAccess) {
@@ -52,6 +53,7 @@ BOOL WINAPI hkDeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, LPVOID lpIn
 }
 
 HANDLE WINAPI hkCreateFileA(LPCSTR lpFileName,  DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile ) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCreateFileA");
 	if (!blockDriverAccess) {
 		VRecordHook(L"CreateFileA", L"name=%S", lpFileName ? lpFileName : "");
@@ -77,6 +79,7 @@ HANDLE WINAPI hkCreateFileA(LPCSTR lpFileName,  DWORD dwDesiredAccess, DWORD dwS
 }
 
 HANDLE WINAPI hkCreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess,  DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCreateFileW");
 	if (!blockDriverAccess) {
 		VRecordHook(L"CreateFileW", L"name=%s", lpFileName ? lpFileName : L"");
@@ -125,6 +128,7 @@ static bool ShutdownLikePowerAction(ULONG action)
 }
 
 BOOL WINAPI hkExitWindowsEx(UINT uFlags, DWORD dwReason) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkExitWindowsEx");
 	// blockShutdown 与 ProhibitKillProcess 是两件事，见 HooksCommon.h 的说明。
 	if (loaded && blockShutdown) {
@@ -152,6 +156,7 @@ BOOL WINAPI hkExitWindowsEx(UINT uFlags, DWORD dwReason) {
 }
 
 BOOL WINAPI hkInitiateSystemShutdownExW(LPWSTR lpMachineName, LPWSTR lpMessage, DWORD dwTimeout, BOOL bForceAppsClosed, BOOL bRebootAfterShutdown, DWORD dwReason) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkInitiateSystemShutdownExW");
 	if (loaded && blockShutdown) {
 		VDebugLog(L"BLOCK InitiateSystemShutdownExW machine=%s force=%d reboot=%d",
@@ -165,6 +170,7 @@ BOOL WINAPI hkInitiateSystemShutdownExW(LPWSTR lpMachineName, LPWSTR lpMessage, 
 }
 
 BOOL WINAPI hkInitiateSystemShutdownExA(LPSTR lpMachineName, LPSTR lpMessage, DWORD dwTimeout, BOOL bForceAppsClosed, BOOL bRebootAfterShutdown, DWORD dwReason) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkInitiateSystemShutdownExA");
 	if (loaded && blockShutdown) {
 		VDebugLog(L"BLOCK InitiateSystemShutdownExA machine=%S force=%d reboot=%d",
@@ -178,6 +184,7 @@ BOOL WINAPI hkInitiateSystemShutdownExA(LPSTR lpMachineName, LPSTR lpMessage, DW
 }
 
 BOOL WINAPI hkInitiateSystemShutdownW(LPWSTR lpMachineName, LPWSTR lpMessage, DWORD dwTimeout, BOOL bForceAppsClosed, BOOL bRebootAfterShutdown) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkInitiateSystemShutdownW");
 	if (loaded && blockShutdown) {
 		VDebugLog(L"BLOCK InitiateSystemShutdownW machine=%s force=%d",
@@ -190,6 +197,7 @@ BOOL WINAPI hkInitiateSystemShutdownW(LPWSTR lpMachineName, LPWSTR lpMessage, DW
 }
 
 BOOL WINAPI hkInitiateSystemShutdownA(LPSTR lpMachineName, LPSTR lpMessage, DWORD dwTimeout, BOOL bForceAppsClosed, BOOL bRebootAfterShutdown) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkInitiateSystemShutdownA");
 	if (loaded && blockShutdown) {
 		VDebugLog(L"BLOCK InitiateSystemShutdownA machine=%S force=%d",
@@ -202,6 +210,7 @@ BOOL WINAPI hkInitiateSystemShutdownA(LPSTR lpMachineName, LPSTR lpMessage, DWOR
 }
 
 LONG NTAPI hkNtShutdownSystem(ULONG action) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkNtShutdownSystem");
 	if (loaded && blockShutdown) {
 		VDebugLog(L"BLOCK NtShutdownSystem action=%lu", action);
@@ -212,6 +221,7 @@ LONG NTAPI hkNtShutdownSystem(ULONG action) {
 }
 
 LONG NTAPI hkNtSetSystemPowerState(ULONG action, ULONG minState, ULONG flags) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkNtSetSystemPowerState");
 	if (loaded && blockShutdown && ShutdownLikePowerAction(action)) {
 		VDebugLog(L"BLOCK NtSetSystemPowerState action=%lu", action);
@@ -222,6 +232,7 @@ LONG NTAPI hkNtSetSystemPowerState(ULONG action, ULONG minState, ULONG flags) {
 }
 
 LONG NTAPI hkNtInitiatePowerAction(ULONG action, ULONG minState, ULONG flags, BOOLEAN asynchronous) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkNtInitiatePowerAction");
 	if (loaded && blockShutdown && ShutdownLikePowerAction(action)) {
 		VDebugLog(L"BLOCK NtInitiatePowerAction action=%lu", action);
@@ -232,6 +243,7 @@ LONG NTAPI hkNtInitiatePowerAction(ULONG action, ULONG minState, ULONG flags, BO
 }
 
 HINSTANCE WINAPI hkShellExecuteW(HWND hwnd, LPCWSTR lpOperation, LPCWSTR lpFile, LPCWSTR lpParameters, LPCWSTR lpDirectory, INT nShowCmd) {
+	HookEngine::DetourScope detourScope;
 
 	/*if (StrEqual(lpOperation, L"open") || StrEqual(lpOperation, L"runas")) {
 		if (VGetExtension(wstring(lpFile)) == L".exe") {
@@ -243,6 +255,7 @@ HINSTANCE WINAPI hkShellExecuteW(HWND hwnd, LPCWSTR lpOperation, LPCWSTR lpFile,
 }
 
 BOOL WINAPI hkShellExecuteExW(SHELLEXECUTEINFOW *pExecInfo) {
+	HookEngine::DetourScope detourScope;
 
 	/*if (StrEqual(pExecInfo->lpFile, L"open") || StrEqual(pExecInfo->lpFile, L"runas")) {
 		if (bandAllRunOp || VGetExtension(wstring(pExecInfo->lpFile)) == L".exe") {
@@ -316,6 +329,7 @@ BOOL VInjectHookIntoProcess(HANDLE process)
 
 BOOL WINAPI hkCreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory, LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCreateProcessW");
 	const bool isCaptureHelper =
 		(lpApplicationName && StrStrIW(lpApplicationName, L"DispcapHelper.exe")) ||
@@ -385,6 +399,7 @@ BOOL WINAPI hkCreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LP
 
 BOOL WINAPI hkCreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCSTR lpCurrentDirectory, LPSTARTUPINFOA lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCreateProcessA");
 	const bool isCaptureHelper =
 		(lpApplicationName && StrStrIA(lpApplicationName, "DispcapHelper.exe")) ||
@@ -457,6 +472,7 @@ BOOL WINAPI hkCreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSE
 }
 
 UINT WINAPI hkWinExec(LPCSTR lpCmdLine, UINT uCmdShow) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkWinExec");
 	bool canContinue = true;
 	if (loaded && blockShutdown && lpCmdLine && StrStrIA(lpCmdLine, "shutdown.exe")) {
@@ -490,6 +506,7 @@ UINT WINAPI hkWinExec(LPCSTR lpCmdLine, UINT uCmdShow) {
 
 BOOL WINAPI hkTerminateProcess(HANDLE hProcess, UINT uExitCode)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkTerminateProcess");
 	// 结束自己的进程和「别人结束我」是两件事。前者一定要留痕：宿主闪退时日志
 	// 往往只剩一条心跳，看日志的人分不清是崩了、被杀了，还是它自己走的。
@@ -509,6 +526,7 @@ BOOL WINAPI hkTerminateProcess(HANDLE hProcess, UINT uExitCode)
 // 但「谁按的退出、退出码多少」是排查闪退唯一能拿到的东西。
 VOID WINAPI hkExitProcess(UINT uExitCode)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkExitProcess");
 	VLogAddressModule(L"ExitProcess called", _ReturnAddress());
 	VDebugLog(L"ExitProcess code=%u pid=%lu", uExitCode, GetCurrentProcessId());
@@ -517,6 +535,7 @@ VOID WINAPI hkExitProcess(UINT uExitCode)
 
 HRESULT WINAPI hkFilterConnectCommunicationPort(LPCWSTR lpPortName, DWORD dwOptions, LPCVOID lpContext, WORD wSizeOfContext, LPSECURITY_ATTRIBUTES lpSecurityAttributes, HANDLE * hPort)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkFilterConnectCommunicationPort");
 	// 只记录：没打开「拦截极域驱动访问」时放行。
 	if (!blockDriverAccess) {
@@ -535,6 +554,7 @@ HRESULT WINAPI hkFilterConnectCommunicationPort(LPCWSTR lpPortName, DWORD dwOpti
 
 BOOL WINAPI hkPostMessageW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 {
+	HookEngine::DetourScope detourScope;
 	if (loaded && hWnd == mainWindow && VIsInIllegalWindowMessage(Msg) && ProhibitCloseWindow)
 		return 0;
 	if (loaded && VIsInIllegalWindowMessage(Msg)  && ProhibitCloseWindow) {
@@ -548,6 +568,7 @@ BOOL WINAPI hkPostMessageW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 
 LRESULT WINAPI hkSendMessageW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 {
+	HookEngine::DetourScope detourScope;
 	if (loaded && hWnd == mainWindow) return 0;
 	if (loaded && VIsInIllegalWindowMessage(Msg) && ProhibitCloseWindow) {
 		DWORD pid;

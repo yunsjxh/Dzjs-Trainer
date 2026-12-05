@@ -93,6 +93,7 @@ LRESULT WINAPI LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
 
 VOID WINAPI hkmouse_event(DWORD dwFlags, DWORD dx, DWORD dy, DWORD dwData,  ULONG_PTR dwExtraInfo)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkmouse_event");
 	// 只记录：allowControl 为真（默认）时不干预，只在日志里留一条。
 	if (!allowControl) {
@@ -104,6 +105,7 @@ VOID WINAPI hkmouse_event(DWORD dwFlags, DWORD dx, DWORD dy, DWORD dwData,  ULON
 
 UINT WINAPI hkSendInput(UINT cInputs, LPINPUT pInputs, int cbSize)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkSendInput");
 	if (!allowControl && loaded) {
 		VRecordHook(L"SendInput", L"count=%u", cInputs);
@@ -182,16 +184,19 @@ static HHOOK SetWindowsHookExImpl(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWO
 
 HHOOK WINAPI hkSetWindowsHookExA(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWORD dwThreadId)
 {
+	HookEngine::DetourScope detourScope;
 	return SetWindowsHookExImpl(idHook, lpfn, hmod, dwThreadId, false);
 }
 
 HHOOK WINAPI hkSetWindowsHookExW(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWORD dwThreadId)
 {
+	HookEngine::DetourScope detourScope;
 	return SetWindowsHookExImpl(idHook, lpfn, hmod, dwThreadId, true);
 }
 
 LRESULT WINAPI hkCallNextHookEx(HHOOK hhk, int nCode, WPARAM wParam, LPARAM lParam) 
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCallNextHookEx");
 	if (hhk == (HHOOK)INVALID_HHOOK_MOUSE) return 0;
 	if (hhk == (HHOOK)INVALID_HHOOK_KEYBOARD) return 0;
@@ -200,6 +205,7 @@ LRESULT WINAPI hkCallNextHookEx(HHOOK hhk, int nCode, WPARAM wParam, LPARAM lPar
 
 BOOL WINAPI hkUnhookWindowsHookEx(HHOOK hhk)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkUnhookWindowsHookEx");
 	if (hhk == (HHOOK)INVALID_HHOOK_MOUSE) {
 		BOOL rs = faUnhookWindowsHookEx(hMouseHook);
@@ -279,6 +285,7 @@ static void VRestoreArrowCursor()
 
 int WINAPI hkShowCursor(BOOL bShow)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkShowCursor");
 	if (!keepCursorVisible || !loaded) return faShowCursor(bShow);
 	if (!bShow) {
@@ -293,6 +300,7 @@ int WINAPI hkShowCursor(BOOL bShow)
 
 BOOL WINAPI hkClipCursor(const RECT* lpRect)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkClipCursor");
 	if (!loaded) return faClipCursor(lpRect);
 	// 窗口化之后不再照办：宿主还按全屏那套把指针钉在窗口里，用户连任务栏都要
@@ -307,6 +315,7 @@ BOOL WINAPI hkClipCursor(const RECT* lpRect)
 
 BOOL WINAPI hkSetCursorPos(int X, int Y)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkSetCursorPos");
 	if (!loaded) return faSetCursorPos(X, Y);
 	if (allowControl && !VIsWindowedActive()) return faSetCursorPos(X, Y);
@@ -317,6 +326,7 @@ BOOL WINAPI hkSetCursorPos(int X, int Y)
 
 BOOL WINAPI hkBlockInput(BOOL fBlockIt)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkBlockInput");
 	if (!loaded) return faBlockInput(fBlockIt);
 	if (allowControl && !VIsWindowedActive()) return faBlockInput(fBlockIt);
@@ -329,6 +339,7 @@ BOOL WINAPI hkBlockInput(BOOL fBlockIt)
 
 HCURSOR WINAPI hkSetCursor(HCURSOR hCursor)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkSetCursor");
 	if (!keepCursorVisible || !loaded) return faSetCursor(hCursor);
 	if (!hCursor) {
@@ -353,6 +364,7 @@ HCURSOR WINAPI hkSetCursor(HCURSOR hCursor)
 // 不会互相递归。
 int WINAPI hkNtUserShowCursor(BOOL bShow)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkNtUserShowCursor");
 	if (!keepCursorVisible || !loaded) return faNtUserShowCursor(bShow);
 	if (!bShow) {
@@ -365,6 +377,7 @@ int WINAPI hkNtUserShowCursor(BOOL bShow)
 
 BOOL WINAPI hkNtUserClipCursor(const RECT* lpRect)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkNtUserClipCursor");
 	if (!loaded) return faNtUserClipCursor(lpRect);
 	if (allowControl && !VIsWindowedActive()) return faNtUserClipCursor(lpRect);
@@ -376,6 +389,7 @@ BOOL WINAPI hkNtUserClipCursor(const RECT* lpRect)
 
 BOOL WINAPI hkNtUserSetCursorPos(int X, int Y)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkNtUserSetCursorPos");
 	if (!loaded) return faNtUserSetCursorPos(X, Y);
 	if (allowControl && !VIsWindowedActive()) return faNtUserSetCursorPos(X, Y);
@@ -385,6 +399,7 @@ BOOL WINAPI hkNtUserSetCursorPos(int X, int Y)
 
 BOOL WINAPI hkNtUserBlockInput(BOOL fBlockIt)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkNtUserBlockInput");
 	if (!loaded) return faNtUserBlockInput(fBlockIt);
 	if (allowControl && !VIsWindowedActive()) return faNtUserBlockInput(fBlockIt);
@@ -397,6 +412,7 @@ BOOL WINAPI hkNtUserBlockInput(BOOL fBlockIt)
 
 HCURSOR WINAPI hkNtUserSetCursor(HCURSOR hCursor)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkNtUserSetCursor");
 	if (!keepCursorVisible || !loaded) return faNtUserSetCursor(hCursor);
 	if (!hCursor) {

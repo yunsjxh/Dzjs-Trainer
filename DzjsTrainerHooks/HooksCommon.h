@@ -293,7 +293,8 @@ extern HHOOK g_hhook;
 extern HMODULE hLibTDMaster;
 // 极域防破解驱动的设备句柄（VOpenFuckDrivers / VCloseFuckDrivers 管理）
 extern HANDLE hDeviceTDKeybd, hDeviceTDProcHook, hDeviceTDNetFilter;
-extern bool g_Unloading;
+// 卸载信号：后台线程的循环条件里每轮都会读它，所以是 volatile。
+extern volatile bool g_Unloading;
 extern ReplaceState::ExternalSurface g_surface;
 extern ReplaceState::FrameStore g_frames;
 

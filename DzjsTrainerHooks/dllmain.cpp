@@ -16,6 +16,9 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 		hInst = hModule;
 		DisableThreadLibraryCalls(hModule);
 		{
+			// 先把「初始化中」标出来再起线程：反过来会留一段空窗，
+			// 这段时间里进来的卸载会以为什么都没做而直接 FreeLibrary。
+			VMarkLoadStarted();
 			HANDLE bootstrapThread = CreateThread(NULL, 0, VLoadBootstrapThread, NULL, 0, NULL);
 			if (bootstrapThread)
 				CloseHandle(bootstrapThread);

@@ -288,6 +288,61 @@ fnFilterConnectCommunicationPort faFilterConnectCommunicationPort = NULL;
 
 bool loaded = false;
 
+// ---- 生命周期 ----
+// 卸载与初始化跑在两个线程上（卸载是宿主外面 CreateRemoteThread 进来的），
+// 只有 loaded 一个 bool 根本不够用：它在 VLoad 的最后一行才置位，而 VRunMain
+// 早在中途就起了消息线程、初始化线程、重试线程。卸载赶在这时进来，看到
+// loaded == false 就什么都不清，接着 FreeLibrary —— 线程醒来跳进已解除映射
+// 的代码。下面这三个状态就是补这个洞。
+static volatile LONG g_loadState = 0;      // 0 未开始 / 1 正在 Load / 2 Load 已结束
+static volatile LONG g_started = 0;        // 1 = 走过会起线程、装钩子的分支
+static volatile LONG g_unloadGuard = 0;    // 1 = 已有线程在卸载
+
+// 长生命周期后台线程的登记数。卸载时先置 g_Unloading，再等它归零。
+// 这些线程的 HANDLE 在创建处就 Close 了，没别的地方能 Join。
+static volatile LONG g_workers = 0;
+
+static void VWorkerEnter()
+{
+	InterlockedIncrement(&g_workers);
+}
+
+static void VWorkerLeave()
+{
+	InterlockedDecrement(&g_workers);
+}
+
+// 长生命周期线程入口放一行就够，函数里几条 return 都覆盖。
+struct VWorkerScope
+{
+	VWorkerScope() { VWorkerEnter(); }
+	~VWorkerScope() { VWorkerLeave(); }
+	VWorkerScope(const VWorkerScope&) = delete;
+	VWorkerScope& operator=(const VWorkerScope&) = delete;
+};
+
+static bool VWaitWorkersExit(DWORD timeoutMs)
+{
+	const ULONGLONG deadline = GetTickCount64() + timeoutMs;
+	for (;;) {
+		if (InterlockedCompareExchange(&g_workers, 0, 0) == 0) return true;
+		if (GetTickCount64() >= deadline) return false;
+		Sleep(10);
+	}
+}
+
+// DllMain 在创建 bootstrap 线程之前就调它：从「DLL 已加载」到「bootstrap 线程
+// 真正跑起来」之间有一小段，卸载如果落在这段里，会以为什么都没有而直接放行。
+void VMarkLoadStarted()
+{
+	InterlockedExchange(&g_loadState, 1);
+}
+
+void VMarkLoadFinished()
+{
+	InterlockedExchange(&g_loadState, 2);
+}
+
 // 「闪退」的另一种死法是未处理异常：进程直接没了，我们的卸载逻辑一次都不会跑，
 // 日志停在最后一条心跳。这个过滤器只写日志，判断权还给宿主原来的那个。
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevExceptionFilter = NULL;
@@ -365,7 +420,8 @@ struct VideoStreamProps {
 // 原 g_HdcMem / g_HdcMemCs / g_HdcMemCsInit / g_HdcMemRefs / g_HdcMemPending
 // 五个全局收成一个对象，临界区、引用计数、延迟删除都在对象内部（见 ReplaceState.h）。
 ReplaceState::ExternalSurface g_surface;
-bool g_Unloading = false;
+// 卸载信号。后台线程的循环条件里会读它，volatile 才能保证每轮都真的去内存重读。
+volatile bool g_Unloading = false;
 
 // 视频流自定义图片替换(JPEG 预览与 H.264 backing bitmap 共用的像素来源)
 // 原 g_ImgData / g_ImgDibData / g_ImgW / g_ImgH / g_ImgDibStride / g_ImgRefs /
@@ -832,31 +888,92 @@ DWORD WINAPI VLoadBootstrapThread(LPVOID lpThreadParameter)
 	UNREFERENCED_PARAMETER(lpThreadParameter);
 	VDebugLog(L"VLoadBootstrapThread begin module=%p", hInst);
 	VLoad();
+	// 无论 VLoad 走哪条分支结束（包括 LibTDMaster 超时的 early return），
+	// 都要落下这个状态：卸载流程靠它判断「初始化已经跑完了，可以动手拆」。
+	VMarkLoadFinished();
 	VDebugLog(L"VLoadBootstrapThread end");
 	return 0;
 }
 
-void VUnloadAll() {
+// VUnloadAll 的返回值就是 CreateRemoteThread 的线程退出码，远程调用方拿它
+// 决定要不要接着 FreeLibrary。用一个不像 0/1 的标记：旧版本的 VUnloadAll
+// 是 void，读到的退出码是 0 或残留寄存器值，不会被误认成「已排空」。
+static constexpr int kUnloadOk = 0x564F4B31;   // 'VOK1'
 
-	if (loaded)
-	{
-		// 极域锁过键鼠之后不会自己解：光标计数器可能停在负数、裁剪区可能还钉着。
-		// 卸载前先把这三样复位，不然「训练器退出了鼠标还是看不见」。
-		VRestoreInputState();
-		// 异常过滤器指向本 DLL 的代码，DLL 一卸载它就成了野指针 —— 之后宿主真
-		// 崩一下，跳过去就是二次崩溃，还看不出是谁干的。
-		if (g_exceptionFilterSet) {
-			SetUnhandledExceptionFilter(g_prevExceptionFilter);
-			g_exceptionFilterSet = false;
-		}
-		VCloseMsgCenter();
-		VCloseFuckDrivers();
-		{ VWndListGuard guard; jiYuWnds.clear(); }
-		{ VWndListGuard guard; jiYuWndCanSize.clear(); }
-		runOPWhiteList.clear();
-		VUnInstallHooks();
-		loaded = false;
+int VUnloadAll() {
+
+	// 只允许一条线程做清理。两条同时进来会在 HookEngine 的钩子链和窗口表上互踩。
+	if (InterlockedCompareExchange(&g_unloadGuard, 1, 0) != 0) {
+		VDebugLog(L"VUnloadAll busy");
+		return 0;
 	}
+
+	g_Unloading = true;
+	// 从这里开始，任何 VSetHookLogged 都会被 HookEngine 拒绝：初始化线程
+	// 可能还在 VInstallHooks 里一个个装，不能让它一边装一边被拆。
+	HookEngine::BeginUnload();
+
+	const auto quit = [](int code) {
+		InterlockedExchange(&g_unloadGuard, 0);
+		return code;
+	};
+
+	// 初始化还没跑完就先等：它马上就会起线程、装钩子。
+	if (InterlockedCompareExchange(&g_loadState, 0, 0) == 1) {
+		const ULONGLONG deadline = GetTickCount64() + 20000;
+		while (InterlockedCompareExchange(&g_loadState, 0, 0) == 1) {
+			if (GetTickCount64() >= deadline) {
+				VDebugLog(L"VUnloadAll abort load still running after 20s");
+				return quit(0);
+			}
+			Sleep(10);
+		}
+	}
+
+	if (InterlockedCompareExchange(&g_started, 0, 0) == 0) {
+		// 一次都没走到起线程/装钩子的分支，没有钩子要拆。但 VLoad 开头那几条
+		// VNotifyLine / VSendMessageBack 也会起短线程（比如 LibTDMaster 超时
+		// 的那条早退），它们仍在执行本 DLL 的代码和堆，得等它们带走。
+		if (!VWaitWorkersExit(3000)) {
+			VDebugLog(L"VUnloadAll nothing to clean but workers=%ld",
+				InterlockedCompareExchange(&g_workers, 0, 0));
+			return quit(0);
+		}
+		VDebugLog(L"VUnloadAll nothing to clean");
+		loaded = false;
+		return quit(kUnloadOk);
+	}
+
+	// 钩子没排空、线程没退干净时，DLL 就必须留在进程里。留着它最多是
+	// 一堆没人用的代码和一个禁用状态的钩子链；卸掉它，下一次进 detour
+	// 的线程就直接跳进已解除映射的页。
+	int result = kUnloadOk;
+
+	// 极域锁过键鼠之后不会自己解：光标计数器可能停在负数、裁剪区可能还钉着。
+	// 卸载前先把这三样复位，不然「训练器退出了鼠标还是看不见」。
+	VRestoreInputState();
+	// 异常过滤器指向本 DLL 的代码，DLL 一卸载它就成了野指针 —— 之后宿主真
+	// 崩一下，跳过去就是二次崩溃，还看不出是谁干的。
+	if (g_exceptionFilterSet) {
+		SetUnhandledExceptionFilter(g_prevExceptionFilter);
+		g_exceptionFilterSet = false;
+	}
+	if (!VCloseMsgCenter()) {
+		VDebugLog(L"VUnloadAll message thread still alive");
+		result = 0;
+	}
+	VCloseFuckDrivers();
+	{ VWndListGuard guard; jiYuWnds.clear(); }
+	{ VWndListGuard guard; jiYuWndCanSize.clear(); }
+	runOPWhiteList.clear();
+	if (!VUnInstallHooks()) result = 0;
+	if (!VWaitWorkersExit(8000)) {
+		VDebugLog(L"VUnloadAll workers still running count=%ld", InterlockedCompareExchange(&g_workers, 0, 0));
+		result = 0;
+	}
+	loaded = false;
+	VDebugLog(L"VUnloadAll done result=0x%X workers=%ld", result, InterlockedCompareExchange(&g_workers, 0, 0));
+	return quit(result);
 }
 void VLoad()
 {
@@ -942,6 +1059,9 @@ void VLoad()
 		VRunMain();
 	}
 
+	// 走到这里说明已经（或正在）起线程、装钩子：卸载从此不能再以
+	// 「loaded 还是 false」为理由跳过清理。loaded 只是日志用的完成标记。
+	InterlockedExchange(&g_started, 1);
 	loaded = true;
 	VDebugLog(L"VLoad end loaded=1");
 	VNotifyLine(L"hkb:diag:load-end:%s", name.c_str());
@@ -1113,9 +1233,10 @@ DWORD WINAPI VHookInitializeThread(LPVOID lpThreadParameter) {
 
 DWORD WINAPI VHandshakeRetryThread(LPVOID lpThreadParameter) {
 	UNREFERENCED_PARAMETER(lpThreadParameter);
+	VWorkerScope workerGuard;
 	for (int attempt = 1; attempt <= 8; ++attempt) {
 		Sleep(500);
-		if (!hWndMsgCenter)
+		if (g_Unloading || !hWndMsgCenter)
 			break;
 		VDebugLog(L"handshake retry attempt=%d hwnd=%p", attempt, hWndMsgCenter);
 		VSendMessageBack(L"hkb:succ", hWndMsgCenter);
@@ -1125,6 +1246,11 @@ DWORD WINAPI VHandshakeRetryThread(LPVOID lpThreadParameter) {
 
 DWORD WINAPI VWatchdogThread(LPVOID lpThreadParameter) {
 	UNREFERENCED_PARAMETER(lpThreadParameter);
+	VWorkerScope workerGuard;
+	if (g_Unloading) {
+		InterlockedExchange(&watchdogRunning, 0);
+		return 0;
+	}
 	ULONGLONG started = GetTickCount64();
 	VDebugLog(L"watchdog worker begin count=%d loaded=%d allowMonitor=%d jpegHook=%d", wdCount, loaded, allowMonitor, hk28);
 
@@ -1147,6 +1273,7 @@ DWORD WINAPI VWatchdogThread(LPVOID lpThreadParameter) {
 }
 
 DWORD WINAPI VSendMessageBackThread(LPVOID lpThreadParameter) {
+	VWorkerScope workerGuard;
 	SendMessageBackContext* context = static_cast<SendMessageBackContext*>(lpThreadParameter);
 	if (!context)
 		return 0;
@@ -1183,6 +1310,7 @@ DWORD WINAPI VSendMessageBackThread(LPVOID lpThreadParameter) {
 }
 
 DWORD WINAPI VHandleMsgThread(LPVOID lpThreadParameter) {
+	VWorkerScope workerGuard;
 	CommandContext* context = static_cast<CommandContext*>(lpThreadParameter);
 	if (!context || !context->command) {
 		if (context) {
@@ -1386,26 +1514,47 @@ void VCreateMsgCenter() {
 	hThreadMain = CreateThread(NULL, 0, VMsgCenterRunThread, NULL, 0, NULL);
 	VDebugLog(L"VCreateMsgCenter thread=%p", hThreadMain);
 }
-void VCloseMsgCenter() {
+bool VCloseMsgCenter() {
+	bool closed = true;
 	if (hWndMsgCenter) {
 		if (GetCurrentThreadId() == uiThreadId)
 			DestroyWindow(hWndMsgCenter);
 		else
 			PostMessage(hWndMsgCenter, WM_CLOSE, 0, 0);
 	}
+	// 等的不是「关窗口」而是「线程真的退出」。超时还留着 HANDLE 不关：
+	// 线程还在跑，关掉句柄既救不了它，也让下一次卸载没法再等。
 	if (hThreadInitialize) {
-		if (GetCurrentThreadId() != initializeThreadId)
-			WaitForSingleObject(hThreadInitialize, 2000);
-		CloseHandle(hThreadInitialize);
-		hThreadInitialize = NULL;
-		initializeThreadId = 0;
+		if (GetCurrentThreadId() == initializeThreadId) {
+			CloseHandle(hThreadInitialize);
+			hThreadInitialize = NULL;
+			initializeThreadId = 0;
+		}
+		else if (WaitForSingleObject(hThreadInitialize, 5000) == WAIT_OBJECT_0) {
+			CloseHandle(hThreadInitialize);
+			hThreadInitialize = NULL;
+			initializeThreadId = 0;
+		}
+		else {
+			VDebugLog(L"VCloseMsgCenter initialize thread still alive");
+			closed = false;
+		}
 	}
 	if (hThreadMain) {
-		if (GetCurrentThreadId() != uiThreadId)
-			WaitForSingleObject(hThreadMain, 2000);
-		CloseHandle(hThreadMain);
-		hThreadMain = NULL;
+		if (GetCurrentThreadId() == uiThreadId) {
+			CloseHandle(hThreadMain);
+			hThreadMain = NULL;
+		}
+		else if (WaitForSingleObject(hThreadMain, 5000) == WAIT_OBJECT_0) {
+			CloseHandle(hThreadMain);
+			hThreadMain = NULL;
+		}
+		else {
+			VDebugLog(L"VCloseMsgCenter message thread still alive");
+			closed = false;
+		}
 	}
+	return closed;
 }
 void VHandleMsg(LPWSTR buff) {
 	wstring act(buff);
@@ -1865,6 +2014,7 @@ struct ShutdownNotice
 
 static DWORD WINAPI VShutdownNoticeThread(LPVOID param)
 {
+	VWorkerScope workerGuard;
 	ShutdownNotice* notice = static_cast<ShutdownNotice*>(param);
 	if (!notice) return 0;
 
@@ -1917,6 +2067,7 @@ void VNotifyShutdownBlocked(const wchar_t* api)
 // 只是拼串，别在这里各自再写一遍线程与 COPYDATA。
 static DWORD WINAPI VNotifyLineThread(LPVOID param)
 {
+	VWorkerScope workerGuard;
 	WCHAR* line = static_cast<WCHAR*>(param);
 	if (!line) return 0;
 	HWND receiver = FindControlWindow();
@@ -2665,6 +2816,7 @@ static bool VPatchModuleIATEncodeI422(HMODULE hMod)
 // 拦截运行时对 LibJPEG20 编码导出的 GetProcAddress 解析(仅在实现体 inline 钩失败时启用,降低侵入性)。
 static FARPROC WINAPI hkGetProcAddress(HMODULE hModule, LPCSTR lpProcName)
 {
+	HookEngine::DetourScope detourScope;
 	FARPROC r = g_pfGetProcAddress(hModule, lpProcName);
 	if (r && g_hLibJPEG20 && hModule == g_hLibJPEG20 && lpProcName) {
 		if ((ULONG_PTR)lpProcName < 0x10000) {
@@ -2860,14 +3012,16 @@ static bool VIsDispFilterName(LPCWSTR name)
 // 在 loader-lock 之外安装钩(避免 Mhook 在 LoadLibrary 内死锁):由 LoadLibrary 钩起一次性线程。
 static DWORD WINAPI VDispDXGIInstallNowThread(LPVOID)
 {
+	VWorkerScope workerGuard;
 	VEnsureDispDXGIHook();
 	return 0;
 }
 
 static HMODULE WINAPI hkLoadLibraryW(LPCWSTR lpLibFileName)
 {
+	HookEngine::DetourScope detourScope;
 	HMODULE h = g_pfLoadLibraryW(lpLibFileName);
-	if (h && !(g_DispDXGIHooked && g_DispDXGIGetScreenUpdateHooked) && VIsDispFilterName(lpLibFileName)) {
+	if (h && !g_Unloading && !(g_DispDXGIHooked && g_DispDXGIGetScreenUpdateHooked) && VIsDispFilterName(lpLibFileName)) {
 		HANDLE ht = CreateThread(NULL, 0, VDispDXGIInstallNowThread, NULL, 0, NULL);
 		if (ht) CloseHandle(ht);
 	}
@@ -2876,8 +3030,9 @@ static HMODULE WINAPI hkLoadLibraryW(LPCWSTR lpLibFileName)
 
 static HMODULE WINAPI hkLoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags)
 {
+	HookEngine::DetourScope detourScope;
 	HMODULE h = g_pfLoadLibraryExW(lpLibFileName, hFile, dwFlags);
-	if (h && !(g_DispDXGIHooked && g_DispDXGIGetScreenUpdateHooked) && VIsDispFilterName(lpLibFileName)) {
+	if (h && !g_Unloading && !(g_DispDXGIHooked && g_DispDXGIGetScreenUpdateHooked) && VIsDispFilterName(lpLibFileName)) {
 		HANDLE ht = CreateThread(NULL, 0, VDispDXGIInstallNowThread, NULL, 0, NULL);
 		if (ht) CloseHandle(ht);
 	}
@@ -2887,6 +3042,7 @@ static HMODULE WINAPI hkLoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWOR
 // ---- 无限重试:覆盖"打开看"在任意时刻(甚至数小时后)才开始、DispFilter 才加载的场景 ----
 static DWORD WINAPI VDispDXGIHookRetryThread(LPVOID)
 {
+	VWorkerScope workerGuard;
 	for (int i = 0; i < 18000 && !g_Unloading &&
 		!(g_DispDXGIHooked && g_DispDXGIGetScreenUpdateHooked); ++i) {   // 约 10 小时,每 2 秒一轮
 		VEnsureDispDXGIHook();
@@ -2987,7 +3143,8 @@ void VEnsureJPEGHook()
 
 static DWORD WINAPI VJpegHookRetryThread(LPVOID)
 {
-	for (int i = 0; i < 120; ++i) {            // 最多约 60 秒等待 LibJPEG20 加载
+	VWorkerScope workerGuard;
+	for (int i = 0; i < 120 && !g_Unloading; ++i) {            // 最多约 60 秒等待 LibJPEG20 加载
 		VEnsureJPEGHook();
 		if (g_JpegImplHooked || g_JpegIATHooked || g_JpegI422ImplHooked || g_JpegI422Hooked)
 			break;
@@ -3010,8 +3167,9 @@ void VStartJpegHookRetryThread()
 // 仅注入名为 DispcapHelper.exe 的进程;并记录 pid 实现幂等(避免重复 LoadLibrary/DllMain)。
 static DWORD WINAPI VRemoteInjectThread(LPVOID)
 {
+	VWorkerScope workerGuard;
 	bool firstScan = true;
-	for (int i = 0; i < 900; ++i) {            // 最多 30 分钟,每 2 秒一轮
+	for (int i = 0; i < 900 && !g_Unloading; ++i) {            // 最多 30 分钟,每 2 秒一轮
 		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 		if (snap != INVALID_HANDLE_VALUE) {
 			PROCESSENTRY32 pe; pe.dwSize = sizeof(pe);
@@ -3469,10 +3627,21 @@ static void VEnsureFrameReplacementHooks()
 	}
 }
 
-void VUnInstallHooks() {
+bool VUnInstallHooks() {
 	g_Unloading = true;
-	while (InterlockedCompareExchange(&g_DispDXGIInstallLock, 1, 0) != 0)
-		Sleep(1);
+	HookEngine::BeginUnload();   // 幂等；VUnloadAll 已经调过一次，这里兜住别的入口
+	// 自旋等 DXGI 安装锁，但要有上限：持锁的线程可能卡在某个被钩的 API 里，
+	// 死等就成了卸载线程自己挂死。
+	bool lockAcquired = true;
+	{
+		const ULONGLONG deadline = GetTickCount64() + 2000;
+		while (InterlockedCompareExchange(&g_DispDXGIInstallLock, 1, 0) != 0) {
+			if (GetTickCount64() >= deadline) { lockAcquired = false; break; }
+			Sleep(1);
+		}
+		if (!lockAcquired)
+			VDebugLog(L"VUnInstallHooks DXGI lock timeout");
+	}
 
 	// inline 钩不在这里逐个还原：HookEngine::DisableAll() 按 hook 身份一次性恢复原始指令，
 	// 运行中补装的那些（LoadLibraryW/ExW、DispDXGI、LibDeskMonitor）不会漏。
@@ -3508,9 +3677,13 @@ void VUnInstallHooks() {
 
 	// 停用全部 inline 钩，并等在飞 detour 归零 —— 之后才允许 MH_Uninitialize 释放 trampoline。
 	const int disableFailures = HookEngine::DisableAll();
+	// 先让后台线程自己退：它们的循环条件里都带了 g_Unloading，最多一个 Sleep
+	// 周期就出来。等它们走完再谈「排空」，否则算的是它们的 detour。
+	const bool workersGone = VWaitWorkersExit(8000);
 	const bool drained = HookEngine::WaitForDrain(3000);
-	VDebugLog(L"VUnInstallHooks engineHooks=%d disableFailures=%d drained=%d",
-		HookEngine::Count(), disableFailures, drained ? 1 : 0);
+	VDebugLog(L"VUnInstallHooks engineHooks=%d disableFailures=%d drained=%d active=%d workers=%d",
+		HookEngine::Count(), disableFailures, drained ? 1 : 0, HookEngine::ActiveDetours(),
+		workersGone ? 0 : static_cast<int>(InterlockedCompareExchange(&g_workers, 0, 0)));
 
 	// 钩子已停用，状态位统一复位（不再逐个 Unhook；hkNN 现在只是"装过没"的记录）。
 	g_JpegIATHooked = false; g_JpegI422Hooked = false;
@@ -3520,7 +3693,9 @@ void VUnInstallHooks() {
 	VEduResetWindowedState();
 	if (g_DispDXGIHooked) { g_DispDXGIHooked = false; g_origDispDXGIBitBlt = NULL; }
 	if (g_DispDXGIGetScreenUpdateHooked) { g_DispDXGIGetScreenUpdateHooked = false; g_origDispDXGIGetScreenUpdate = NULL; }
-	InterlockedExchange(&g_DispDXGIInstallLock, 0);
+	// 只归还自己拿到的那把锁。超时说明别人还持着，替它置 0 会让两个线程
+	// 同时改同一张 IAT。
+	if (lockAcquired) InterlockedExchange(&g_DispDXGIInstallLock, 0);
 	InterlockedExchange(&g_DispDXGIRetryStarted, 0);
 	InterlockedExchange(&g_remoteInjectStarted, 0);
 	for (int i = 0; i < 2; ++i) {
@@ -3556,8 +3731,22 @@ void VUnInstallHooks() {
 	g_surface.Shutdown();
 	g_frames.Shutdown();
 	if (g_VideoCsInit) { DeleteCriticalSection(&g_VideoCs); g_VideoCsInit = false; }
+
 	// 释放全部 trampoline。必须放在上面所有仍可能调进钩子的清理动作之后。
-	HookEngine::Uninitialize();
+	// 反过来就是这一整段的问题所在：WaitForDrain 超时说明还有线程正跑在
+	// detour 里，trampoline 一释放，它执行到后半段就跳进了一片已归还的堆内存。
+	// 这种情况下宁可不释放 —— 这些页本来就是进程的，留着不痛，收早了必崩。
+	bool safe = disableFailures == 0 && drained && lockAcquired && workersGone;
+	if (safe && !HookEngine::Uninitialize()) {
+		// 状态不明就当没排空：MinHook 的 trampoline 可能还在，接不下去。
+		VDebugLog(L"VUnInstallHooks MH_Uninitialize 失败");
+		safe = false;
+	}
+	if (!safe) {
+		VDebugLog(L"VUnInstallHooks 保留 trampoline：disableFailures=%d drained=%d lock=%d workersGone=%d",
+			disableFailures, drained ? 1 : 0, lockAcquired ? 1 : 0, workersGone ? 1 : 0);
+		VOutPutStatus(L"[D] 钩子未完全排空，保留 trampoline");
+	}
 
 	VOutPutStatus(L"[D] UnInstall all hook");
 
@@ -3565,6 +3754,7 @@ void VUnInstallHooks() {
 		UnhookWindowsHookEx(g_hhook);
 		g_hhook = NULL;
 	}
+	return safe;
 }
 
 //Fuck driver devices

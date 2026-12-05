@@ -62,10 +62,13 @@ namespace HookEngine
 	};
 
 	int Count();                 // 已成功创建的钩子数
+	int ActiveDetours();         // 当前正在执行的 detour 数
 	bool Unloading();            // 是否已进入卸载流程
 	void BeginUnload();          // 置位：之后 Install 一律拒绝
 
 	int DisableAll();            // MH_DisableHook(MH_ALL_HOOKS)，返回失败数
 	bool WaitForDrain(DWORD timeoutMs);   // 等在飞 detour 归零
-	void Uninitialize();         // MH_Uninitialize（释放 trampoline）
+	// MH_Uninitialize（释放 trampoline）。还有 detour 在飞时拒绝执行并返回 false：
+	// 调用方据此把 DLL 留在进程里。
+	bool Uninitialize();
 }

@@ -4421,6 +4421,7 @@ void VEduSampleTrackedWindows()
 
 BOOL WINAPI hkSetForegroundWindow(HWND hWnd)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkSetForegroundWindow");
 	// 窗口化之后宿主还按全屏那套抢前台：用户刚点了桌面或任务栏，它一句
 	// SetForegroundWindow 又把前台抢回广播窗口 —— 表现就是「点哪儿都拿不到
@@ -4438,6 +4439,7 @@ BOOL WINAPI hkSetForegroundWindow(HWND hWnd)
 
 BOOL WINAPI hkSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx, int cy, UINT uFlags)
 {
+	HookEngine::DetourScope detourScope;
 	VWinHookGate gate(L"SetWindowPos");
 	if (!gate.outer)
 		return raSetWindowPos(hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
@@ -4522,6 +4524,7 @@ BOOL WINAPI hkSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx
 
 HDWP WINAPI hkDeferWindowPos(HDWP hWinPosInfo, HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx, int cy, UINT uFlags)
 {
+	HookEngine::DetourScope detourScope;
 	VWinHookGate gate(L"DeferWindowPos");
 	if (!gate.outer)
 		return faDeferWindowPos(hWinPosInfo, hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
@@ -4589,6 +4592,7 @@ HDWP WINAPI hkDeferWindowPos(HDWP hWinPosInfo, HWND hWnd, HWND hWndInsertAfter, 
 
 BOOL WINAPI hkMoveWindow(HWND hWnd, int x, int y, int cx, int cy, BOOL bRepaint)
 {
+	HookEngine::DetourScope detourScope;
 	VWinHookGate gate(L"MoveWindow");
 	if (!gate.outer)
 		return raMoveWindow(hWnd, x, y, cx, cy, bRepaint);
@@ -4645,6 +4649,7 @@ BOOL WINAPI hkMoveWindow(HWND hWnd, int x, int y, int cx, int cy, BOOL bRepaint)
 
 BOOL WINAPI hkBringWindowToTop(HWND hWnd)
 {
+	HookEngine::DetourScope detourScope;
 	VWinHookGate gate(L"BringWindowToTop");
 	if (!gate.outer) return faBringWindowToTop(hWnd);
 	if (!(loaded && blockWindowOps)) {
@@ -4662,6 +4667,7 @@ BOOL WINAPI hkBringWindowToTop(HWND hWnd)
 
 LONG WINAPI hkSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong)
 {
+	HookEngine::DetourScope detourScope;
 	VWinHookGate gate(L"SetWindowLongA");
 	if (!gate.outer) return faSetWindowLongA(hWnd, nIndex, dwNewLong);
 	// 同 SetWindowLongW：样式守卫不走后面那两条门。
@@ -4700,6 +4706,7 @@ LONG WINAPI hkSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong)
 
 LONG WINAPI hkSetWindowLongW(HWND hWnd, int nIndex, LONG dwNewLong)
 {
+	HookEngine::DetourScope detourScope;
 	VWinHookGate gate(L"SetWindowLongW");
 	if (!gate.outer) return faSetWindowLongW(hWnd, nIndex, dwNewLong);
 	// 样式守卫放在所有分支之前：小窗的 topGuard 是 false（它本来就该保留置顶），
@@ -4737,6 +4744,7 @@ LONG WINAPI hkSetWindowLongW(HWND hWnd, int nIndex, LONG dwNewLong)
 // 别的一概放行。32 位宿主不会走到这里（没有这个导出，钩子没装）。
 LONG_PTR WINAPI hkSetWindowLongPtrW(HWND hWnd, int nIndex, LONG_PTR dwNewLong)
 {
+	HookEngine::DetourScope detourScope;
 	VWinHookGate gate(L"SetWindowLongPtrW");
 	if (!gate.outer) return faSetWindowLongPtrW(hWnd, nIndex, dwNewLong);
 	if (loaded && forceWindowed && (nIndex == GWL_STYLE || nIndex == GWL_EXSTYLE)) {
@@ -4752,6 +4760,7 @@ LONG_PTR WINAPI hkSetWindowLongPtrW(HWND hWnd, int nIndex, LONG_PTR dwNewLong)
 
 BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow)
 {
+	HookEngine::DetourScope detourScope;
 	VWinHookGate gate(L"ShowWindow");
 	if (!gate.outer) return faShowWindow(hWnd, nCmdShow);
 	VTraceHook(L"hkShowWindow");
@@ -4855,6 +4864,7 @@ BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow)
 // 判据和 hkShowWindow 里那段完全一样，只是措辞区分开，日志里能看出是哪条路来的。
 BOOL WINAPI hkShowWindowAsync(HWND hWnd, int nCmdShow)
 {
+	HookEngine::DetourScope detourScope;
 	if (!faShowWindowAsync) return FALSE;
 	// 判据同 hkShowWindow：别人的窗口铺满整块屏（或是 shell 表面）就不许藏，
 	// 跟 forceWindowed 无关 —— 注入常常赶在广播开始之后，那一次 hide 已经过去了。
@@ -4869,6 +4879,7 @@ BOOL WINAPI hkShowWindowAsync(HWND hWnd, int nCmdShow)
 
 BOOL WINAPI hkEnableMenuItem(HMENU hMenu, UINT uIDEnableItem, UINT uEnable)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkEnableMenuItem");
 	// 屏蔽"关闭"菜单项属于「阻止远程关闭窗口」这一项。原先无条件生效，
 	// 与 hkPostMessageW 里用 ProhibitCloseWindow 判断的做法不一致。
@@ -4881,6 +4892,7 @@ BOOL WINAPI hkEnableMenuItem(HMENU hMenu, UINT uIDEnableItem, UINT uEnable)
 
 DWORD WINAPI hkSetClassLongA(HWND hWnd, int nIndex, LONG dwNewLong)
 {
+	HookEngine::DetourScope detourScope;
 	if (!(loaded && blockWindowOps)) {
 		VRecordHook(L"SetClassLongA", L"hwnd=%p index=%d value=0x%X", hWnd, nIndex, dwNewLong);
 		return faSetClassLongA(hWnd, nIndex, dwNewLong);
@@ -4895,6 +4907,7 @@ DWORD WINAPI hkSetClassLongA(HWND hWnd, int nIndex, LONG dwNewLong)
 
 DWORD WINAPI hkSetClassLongW(HWND hWnd, int nIndex, LONG dwNewLong)
 {
+	HookEngine::DetourScope detourScope;
 	if (!(loaded && blockWindowOps)) {
 		VRecordHook(L"SetClassLongW", L"hwnd=%p index=%d value=0x%X", hWnd, nIndex, dwNewLong);
 		return faSetClassLongW(hWnd, nIndex, dwNewLong);
@@ -4909,6 +4922,7 @@ DWORD WINAPI hkSetClassLongW(HWND hWnd, int nIndex, LONG dwNewLong)
 
 HWND WINAPI hkGetForegroundWindow(VOID)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkGetForegroundWindow");
 	if (allowAllRunOp) return faGetForegroundWindow();
 	VRecordHook(L"GetForegroundWindow", L"");
@@ -4917,6 +4931,7 @@ HWND WINAPI hkGetForegroundWindow(VOID)
 
 HWND WINAPI hkGetDesktopWindow(VOID)
 {
+	HookEngine::DetourScope detourScope;
 	if (loaded && !allowMonitor) {
 		VRecordHook(L"GetDesktopWindow", L"");
 		return fakeDesktopWindow;
@@ -4925,6 +4940,7 @@ HWND WINAPI hkGetDesktopWindow(VOID)
 }
 
 HDC WINAPI hkGetWindowDC(__in_opt HWND hWnd) {
+	HookEngine::DetourScope detourScope;
 	if (loaded && hWnd == desktopWindow && !allowMonitor) {
 		VRecordHook(L"GetWindowDC", L"hwnd=%p(desktop)", hWnd);
 		return faGetWindowDC(fakeDesktopWindow);
@@ -4962,6 +4978,7 @@ HDC WINAPI hkGetWindowDC(__in_opt HWND hWnd) {
 
 HDC WINAPI hkCreateDCW(LPCWSTR pwszDriver, LPCWSTR pwszDevice, LPCWSTR pszPort, const DEVMODEW * pdm)
 {
+	HookEngine::DetourScope detourScope;
 	if (!allowMonitor)
 	{
 		if (StrEqual(pwszDriver, L"DISPLAY")) {
@@ -4974,6 +4991,7 @@ HDC WINAPI hkCreateDCW(LPCWSTR pwszDriver, LPCWSTR pwszDevice, LPCWSTR pszPort, 
 
 HRESULT WINAPI hkDwmEnableComposition(UINT uCompositionAction)
 {
+	HookEngine::DetourScope detourScope;
 	if (!allowMonitor && uCompositionAction == DWM_EC_DISABLECOMPOSITION) {
 		VRecordHook(L"DwmEnableComposition", L"action=disable");
 		return S_OK;
@@ -5194,6 +5212,7 @@ static bool OverlayOnDib(LPVOID bits, int width, int rows, int fullHeight,
 BOOL WINAPI hkStretchBlt(HDC hdcDest, int xDest, int yDest, int wDest, int hDest,
 	HDC hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, DWORD rop)
 {
+	HookEngine::DetourScope detourScope;
 	// 强制窗口化：宿主用 StretchBlt 把整帧贴进广播窗口时，和 BitBlt 那条一样
 	// 改写成缩放到客户区。只接「1:1 的 StretchBlt」（wDest==wSrc），宿主自己
 	// 已经在缩的那种交给它自己 —— 再套一层映射会缩两次。
@@ -5234,6 +5253,7 @@ int WINAPI hkSetDIBitsToDevice(HDC hdc, int xDest, int yDest, DWORD w, DWORD h,
                                DWORD xSrc, DWORD ySrc, UINT startScan, UINT cLines,
                                const void *bits, const BITMAPINFO *bmi, UINT usage)
 {
+	HookEngine::DetourScope detourScope;
 	if (!faSetDIBitsToDevice) return 0;
 	if (bits && bmi && startScan == 0) {
 		const LONG fhRaw = bmi->bmiHeader.biHeight;
@@ -5252,6 +5272,7 @@ int WINAPI hkStretchDIBits(HDC hdc, int xDest, int yDest, int destW, int destH,
                            int xSrc, int ySrc, int srcW, int srcH, const void *bits,
                            const BITMAPINFO *bmi, UINT usage, DWORD rop)
 {
+	HookEngine::DetourScope detourScope;
 	if (!faStretchDIBits) return 0;
 	if (bits && bmi && rop == SRCCOPY && xSrc == 0 && ySrc == 0) {
 		const LONG fhRaw = bmi->bmiHeader.biHeight;
@@ -5268,6 +5289,7 @@ int WINAPI hkStretchDIBits(HDC hdc, int xDest, int yDest, int destW, int destH,
 
 BOOL WINAPI hkPrintWindow(HWND hwnd, HDC hdcBlt, UINT nFlags)
 {
+	HookEngine::DetourScope detourScope;
 	const ReplaceCodec::Plan plan = PlanForCapture();
 	if (plan.action == ReplaceCodec::Action::Passthrough) {
 		if (loaded) VRecordHook(L"PrintWindow", L"hwnd=%p flags=0x%X", hwnd, nFlags);
@@ -5292,6 +5314,7 @@ BOOL WINAPI hkPrintWindow(HWND hwnd, HDC hdcBlt, UINT nFlags)
 
 int WINAPI hkGetDIBits(HDC hdc, HBITMAP hbm, UINT start, UINT cLines, LPVOID lpvBits, LPBITMAPINFO lpbmi, UINT usage)
 {
+	HookEngine::DetourScope detourScope;
 	// 热路径：内存 DC 读回自己的位图，在这里就挡回去。
 	if (!GuardWindow::IsScreenDibSource(hdc, hbm))
 		return faGetDIBits(hdc, hbm, start, cLines, lpvBits, lpbmi, usage);
@@ -5331,17 +5354,20 @@ int WINAPI hkGetDIBits(HDC hdc, HBITMAP hbm, UINT start, UINT cLines, LPVOID lpv
 
 LONG WINAPI hkChangeDisplaySettingsW(DEVMODEW* lpDevMode, DWORD dwFlags)
 {
+	HookEngine::DetourScope detourScope;
 	return DISP_CHANGE_SUCCESSFUL;
 }
 
 HDESK WINAPI hkOpenDesktopA(LPCSTR lpszDesktop, DWORD dwFlags, BOOL fInherit, ACCESS_MASK dwDesiredAccess)
 {
+	HookEngine::DetourScope detourScope;
 	SetLastError(ERROR_ACCESS_DENIED);
 	return NULL;
 }
 
 HDESK WINAPI hkOpenInputDesktop(DWORD dwFlags,BOOL fInherit, ACCESS_MASK dwDesiredAccess)
 {
+	HookEngine::DetourScope detourScope;
 	SetLastError(ERROR_ACCESS_DENIED);
 	return NULL;
 }

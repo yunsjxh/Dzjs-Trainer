@@ -68,6 +68,11 @@ namespace HookEngine
 		return static_cast<int>(InterlockedCompareExchange(&g_hookCount, 0, 0));
 	}
 
+	int ActiveDetours()
+	{
+		return static_cast<int>(InterlockedCompareExchange(&g_activeDetours, 0, 0));
+	}
+
 	bool Install(LPCWSTR name, PVOID* original, PVOID replacement)
 	{
 		if (!original || !replacement) {
@@ -172,10 +177,19 @@ namespace HookEngine
 		}
 	}
 
-	void Uninitialize()
+	bool Uninitialize()
 	{
 		if (!g_initOk) {
-			return;
+			return true;
+		}
+		// 二次防线：调用点应该已经 WaitForDrain 过，但这里也拒绝在有人跑
+		// detour 时动手。真出现这种情况，宁可把 trampoline 和 MinHook 的
+		// 堆块留在进程里（进程退出时一起回收），也不能让正在执行的线程
+		// 返回时跳进已归还的内存。
+		const LONG active = InterlockedCompareExchange(&g_activeDetours, 0, 0);
+		if (active != 0) {
+			VDebugLog(L"HookEngine: 拒绝 Uninitialize，仍有 %ld 个 detour 在执行", active);
+			return false;
 		}
 		// 先移除再反初始化：MH_Uninitialize 会连带释放全部 trampoline。
 		MH_RemoveHook(MH_ALL_HOOKS);
@@ -185,5 +199,6 @@ namespace HookEngine
 				static_cast<int>(status), MH_StatusToString(status));
 		}
 		g_initOk = false;
+		return status == MH_OK;
 	}
 }

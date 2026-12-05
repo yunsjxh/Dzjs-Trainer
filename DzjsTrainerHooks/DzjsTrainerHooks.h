@@ -10,8 +10,13 @@ enum VirusMode {
 	VirusModeReplaceStub
 };
 
-EXTERN_C void __declspec(dllexport) VUnloadAll();
+// VUnloadAll 的返回值会被 CreateRemoteThread 当作线程退出码读走，
+// 调方据此决定能不能接着 FreeLibrary。详见 cpp 里的 kUnloadOk。
+EXTERN_C int __declspec(dllexport) VUnloadAll();
 EXTERN_C void __declspec(dllexport) VLoad();
+// 由 DllMain 调用：把「正在初始化」这个状态提前落下来（见 cpp 里的 g_loadState）。
+void VMarkLoadStarted();
+void VMarkLoadFinished();
 void VRunMain();
 
 void VLoadRealVirus();
@@ -21,7 +26,8 @@ void VInitSettings();
 
 void VCreateMsgCenter();
 DWORD WINAPI VMsgCenterRunThread(LPVOID lpThreadParameter);
-void VCloseMsgCenter();
+// 返回 false 表示消息/初始化线程没在超时内退出，此时 DLL 不能卸载。
+bool VCloseMsgCenter();
 
 void VHandleMsg(LPWSTR buff);
 void VOutPutStatus(const wchar_t * str, ...);
@@ -45,7 +51,8 @@ bool VIsOpInWhiteList(const wchar_t * cmd);
 BOOL VShowOutOfControlDlg();
 
 void VInstallHooks(VirusMode mode);
-void VUnInstallHooks();
+// 返回 false 表示钩子没能全部停用/排空（或仍有人在跑），trampoline 必须留着。
+bool VUnInstallHooks();
 void VEnsureJPEGHook();
 bool VLoadReplacementImage(LPCWSTR path);
 void VUnloadReplacementImage();

@@ -132,6 +132,13 @@ AES 那半边的拆分明文（partA / partB 异或还原）**硬编码在三处
 
 **卸载有硬约束**：`DllMain(DLL_PROCESS_DETACH)` 里不能清理 detour。必须先远程调用 `VUnloadAll()`，再 `FreeLibrary`。顺序反了就是卸载即崩。
 
+`VUnloadAll()` 返回 `0x564F4B31`（`'VOK1'`）才算「钩子已停、trampoline 已释放」，远程调用方读线程退出码判断，别的值一律不许 `FreeLibrary`。这条链路每一环都有超时和「不确定」的分支：
+
+- **不能只看 `loaded`**。它在 `VLoad` 最后一行才置位，而 `VRunMain` 中途就起了消息线程、初始化线程和重试线程。用 `g_loadState`（正在 Load / 已结束）和 `g_started`（走过起线程装钩子的分支）两个状态，卸载进来先等 Load 跑完再动手。
+- **Thread handle 早已 `CloseHandle` 的后台线程要自己登记**。`g_workers` + `VWorkerScope` 包在长生命周期线程外层，卸载先置 `g_Unloading`（后台循环条件里都读它），再等计数归零。
+- **在飞 detour 靠 `HookEngine::DetourScope` 计数**。全部 detour 都要包，不是只包热路径那几个 —— 漏一个，`WaitForDrain` 就是空的承诺。排空失败时不调 `MH_Uninitialize`：trampoline 留在进程里不痛，收早了必崩。
+- **64 位侧同理**，`DzjsTrainerInjector64` 的 `DoInject` / `DoUnload` 都要看 `WaitForSingleObject` 的结果：超时后远程线程仍在读那块路径字符串（不能 `VirtualFreeEx`），或者仍在跑 detour（不能 `FreeLibrary`）。`DoUnload` 还会先比对内存模块与磁盘文件的 PE 时间戳，不同构建的同名 DLL 在同一 RVA 上是别人的代码。
+
 ### 替换画面
 
 判据只认「屏幕 DC → 内存 DC 的整块 SRCCOPY」。屏幕 DC 分三档（`ClassifyScreenDc`）：
