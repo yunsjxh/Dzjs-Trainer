@@ -11513,7 +11513,11 @@ void MainWindow::ShowPowerMenu()
 
 void MainWindow::ShowEduMenu()
 {
-	const bool hasJiYu = studentRunning;
+	// 极域这一项按工作线程刚刷新的 PID 判，不用界面缓存。OnUpdateStudentMainInfo
+	// 只在状态真的变了才推，而菜单是点下去那一刻现拼的：极域刚被拉起来、或者
+	// 刚被别的方式结束的那两三秒里，界面还是旧值，菜单就会给出反向的那一项 ——
+	// 明明在跑却只给「启动」，点下去等于再开一个实例。
+	const bool hasJiYu = currentWorker ? currentWorker->GetStudentMainPid() > 4 : studentRunning;
 	const bool jiYuLocated = hasJiYu || (currentWorker && currentWorker->IsStudentMainLocated());
 
 	// 结束和启动共用一个菜单。分成两个入口的话，用户得先自己判断「它现在算不算
@@ -11558,8 +11562,9 @@ void MainWindow::ShowEduMenu()
 		addItem(L"\u5168\u90e8\u7ed3\u675f", CMD_END_ALL, true);
 	}
 
-	// 启动这一半只列「装过、现在没跑」的。极域那一条沿用原来那句话的意思：
-	// 没在跑的时候点它就是把它拉起来。
+	// 启动这一半只列「装过、现在没跑」的。极域那一条以前写「重启」，可它只在
+	// 极域没在跑的时候才出现，做的事也是把它拉起来 —— 叫重启会让用户以为
+	// 「切一下就好」，实际是重新起一个进程。
 	std::vector<int> startable;
 	if (!hasJiYu && jiYuLocated) startable.push_back(CMD_START_JIYU);
 	if (currentWorker) {
@@ -11571,7 +11576,7 @@ void MainWindow::ShowEduMenu()
 		addSeparator();
 		for (int command : startable) {
 			if (command == CMD_START_JIYU)
-				addItem(L"\u91cd\u542f\u7535\u5b50\u6559\u5ba4", command);
+				addItem(L"\u542f\u52a8\u7535\u5b50\u6559\u5ba4", command);
 			else
 				addItem(L"\u542f\u52a8" + std::wstring(kEduProducts[command - CMD_START_EDU_BASE].name), command);
 		}
@@ -12048,6 +12053,12 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 		break;
 	case CMD_END_JIYU:
 		if (currentWorker) {
+			// PID 为 0 时 Kill() 只记一行日志就返回 false，界面照着这条回
+			// 「结束失败」——可它本来就没在跑，不是失败。分开说。
+			if (currentWorker->GetStudentMainPid() <= 4) {
+				ShowFastTip(L"\u6ca1\u6709\u68c0\u6d4b\u5230\u6b63\u5728\u8fd0\u884c\u7684\u6781\u57df\u7535\u5b50\u6559\u5ba4");
+				break;
+			}
 			const bool killed = currentWorker->Kill();
 			ShowFastTip(killed ? L"\u5df2\u7ed3\u675f\u6781\u57df\u7535\u5b50\u6559\u5ba4"
 				: L"\u7ed3\u675f\u6781\u57df\u7535\u5b50\u6559\u5ba4\u5931\u8d25\uff0c\u8be6\u89c1\u65e5\u5fd7");
@@ -12055,33 +12066,51 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 		break;
 	case CMD_START_JIYU:
 		if (currentWorker) {
+			if (currentWorker->GetStudentMainPid() > 4) {
+				ShowFastTip(L"\u6781\u57df\u7535\u5b50\u6559\u5ba4\u5df2\u7ecf\u5728\u8fd0\u884c");
+				break;
+			}
 			const bool started = currentWorker->Rerun();
-			ShowFastTip(started ? L"\u5df2\u542f\u52a8\u7535\u5b50\u6559\u5ba4"
+			// Rerun 只负责把进程拉起来，接管要等下一轮扫描。
+			ShowFastTip(started ? L"\u5df2\u542f\u52a8\uff0c\u7a0d\u540e\u4f1a\u81ea\u52a8\u63a5\u7ba1"
 				: L"\u65e0\u6cd5\u542f\u52a8\u7535\u5b50\u6559\u5ba4\uff0c\u8be6\u89c1\u65e5\u5fd7");
 		}
 		break;
 	case CMD_END_ALL: {
 		if (!currentWorker) break;
 		bool any = false;
-		if (studentRunning && currentWorker->Kill()) any = true;
+		bool lingering = false;
+		// 极域也用 PID 判，别用 studentRunning：界面状态是推送式的，可能还停在
+		// 「没在跑」，那这一下就漏掉了唯一真在跑的那个。
+		if (currentWorker->GetStudentMainPid() > 4 && currentWorker->Kill()) any = true;
 		if (currentWorker->KillEduHosts(nullptr) > 0) any = true;
-		ShowFastTip(any ? L"\u5df2\u7ed3\u675f\u7535\u5b50\u6559\u5ba4"
+		// KillEduHosts 的返回值里混着连带清除的进程数，宿主本身可能还在盯梢。
+		// 这里按「还有没有活着的宿主」再判一次，别把「正在盯梢」报成「已结束」。
+		if (currentWorker->GetEduHostCount() > 0) lingering = true;
+		if (lingering) ShowFastTip(L"\u5df2\u53d1\u51fa\u7ed3\u675f\u8bf7\u6c42\uff0c\u4ecd\u6709\u5bbf\u4e3b\u5728\u8fd0\u884c\uff0c\u6b63\u5728\u76ef\u776c");
+		else ShowFastTip(any ? L"\u5df2\u7ed3\u675f\u7535\u5b50\u6559\u5ba4"
 			: L"\u6ca1\u6709\u53ef\u4ee5\u7ed3\u675f\u7684\u7535\u5b50\u6559\u5ba4");
 		break; }
 	default:
 		if (command >= CMD_END_EDU_BASE && command < CMD_END_EDU_BASE + kEduProductCount) {
 			const wchar_t* product = kEduProducts[command - CMD_END_EDU_BASE].name;
 			const int killed = currentWorker ? currentWorker->KillEduHosts(product) : 0;
-			std::wstring tip = killed > 0 ? L"\u5df2\u7ed3\u675f" : L"\u65e0\u6cd5\u7ed3\u675f";
-			tip += product;
+			// 返回的 killed 是「这一轮清掉的进程数」，包含同目录、上游那些连带项；
+			// 宿主本身可能没死，已经转进盯梢。按它还活着报「已结束」，用户下次
+			// 打开菜单又看见它，比没反应更难解释。
+			const bool alive = currentWorker && currentWorker->IsEduProductRunning(product);
+			std::wstring tip;
+			if (alive) tip = L"\u5df2\u53d1\u51fa\u7ed3\u675f\u8bf7\u6c42\uff0c" + std::wstring(product) + L"\u4ecd\u5728\u8fd0\u884c\uff0c\u6b63\u5728\u76ef\u776c";
+			else if (killed > 0) tip = L"\u5df2\u7ed3\u675f" + std::wstring(product);
+			else tip = L"\u65e0\u6cd5\u7ed3\u675f" + std::wstring(product);
 			ShowFastTip(tip.c_str());
 			break;
 		}
 		if (command >= CMD_START_EDU_BASE && command < CMD_START_EDU_BASE + kEduProductCount) {
 			const wchar_t* product = kEduProducts[command - CMD_START_EDU_BASE].name;
 			const bool started = currentWorker && currentWorker->StartEduHost(product);
-			std::wstring tip = started ? L"\u5df2\u542f\u52a8" : L"\u65e0\u6cd5\u542f\u52a8";
-			tip += product;
+			std::wstring tip = started ? (L"\u5df2\u542f\u52a8" + std::wstring(product) + L"\uff0c\u7a0d\u540e\u4f1a\u81ea\u52a8\u63a5\u7ba1")
+				: (L"\u65e0\u6cd5\u542f\u52a8" + std::wstring(product));
 			ShowFastTip(tip.c_str());
 			break;
 		}
