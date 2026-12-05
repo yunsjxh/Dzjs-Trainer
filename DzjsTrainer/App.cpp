@@ -736,7 +736,12 @@ void JTAppInternal::UnInstall()
 	if (Path::Exists(fullIniPath)) DeleteFile(fullIniPath.c_str());
 
 	//写入删除本体exe的bat
-	// hooks 有可能落在指纹子目录里（常规位置被占用过），那种情况下连子目录一起删。
+	// 上次运行换名落下的 dll/exe 也一并清掉；仍在宿主进程里的那个删不掉，
+	// 留给系统重启后的清理，不影响卸载本身。
+	CleanupStagedModules(fullDir);
+
+	// hooks 有可能落在指纹子目录里（老版本在覆盖失败时的做法），这种情况
+	// 连子目录一起删。当前版本换的是文件名，路径仍在安装目录里。
 	std::wstring hookParent = fullHookerPath;
 	const size_t hookSlash = hookParent.find_last_of(L'\\');
 	if (hookSlash != std::wstring::npos) hookParent.resize(hookSlash);

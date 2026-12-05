@@ -139,6 +139,17 @@ AES 那半边的拆分明文（partA / partB 异或还原）**硬编码在三处
 - **在飞 detour 靠 `HookEngine::DetourScope` 计数**。全部 detour 都要包，不是只包热路径那几个 —— 漏一个，`WaitForDrain` 就是空的承诺。排空失败时不调 `MH_Uninitialize`：trampoline 留在进程里不痛，收早了必崩。
 - **64 位侧同理**，`DzjsTrainerInjector64` 的 `DoInject` / `DoUnload` 都要看 `WaitForSingleObject` 的结果：超时后远程线程仍在读那块路径字符串（不能 `VirtualFreeEx`），或者仍在跑 detour（不能 `FreeLibrary`）。`DoUnload` 还会先比对内存模块与磁盘文件的 PE 时间戳，不同构建的同名 DLL 在同一 RVA 上是别人的代码。
 
+### 内嵌模块的落盘文件名
+
+hooks 以资源形式编在主程序里，注入前必须先有磁盘路径。常规位置被已注入的宿主占着时（它把旧 DLL 映射成了映像节），覆盖固定名一律 `ERROR_ACCESS_DENIED`。这时改在同一目录里换一个 12 位小写十六进制的随机名落盘（`StageEmbeddedModule`）。
+
+两条不能变的：
+
+- **目录必须是安装目录**。hooks 用自己所在目录找 `DzjsTrainer.ini`，挪进子目录就读不到配置（早期按内容指纹建子目录的写法踩过这个）。
+- **模块名要跟着路径走**。卸载、远程 `VUnloadAll`、注入前的残留检查都从 `GetPartFullPath(PART_HOOKER)` 取 basename，不能写死 `DzjsTrainerHooks.dll`。
+
+换名之后，「同名模块复用」这条陷阱就变成了「别名模块共存」：宿主里挂着上次换名注进去的旧模块时，再注入一份就是两套 detour 同时挂。`ClearStaleHookModule` 的扫描因此认三种名字——两个固定名，加上 12 位十六进制的形状；发现别名残留就跳过注入、要求重启宿主。启动和卸载都会把上次换名留下的文件清一遍，仍被映射的那个删不掉，它就是占用者。
+
 ### 替换画面
 
 判据只认「屏幕 DC → 内存 DC 的整块 SRCCOPY」。屏幕 DC 分三档（`ClassifyScreenDc`）：
