@@ -823,6 +823,9 @@ constexpr UINT TIMER_UPDATE_RESTART = 24;
 // 普通置顶靠每 50ms 重设一次 HWND_TOPMOST 压住别的 topmost 窗口；超级置顶
 // 走 UIAccess 窗口带，用不上这个循环，切换时就把定时器停掉。
 constexpr UINT TIMER_TOPMOST_KEEP = 26;
+// 启动后自动查一次更新。延迟触发是为了让首帧、驱动加载、宿主巡查这些启动期
+// 动作先跑完 —— 它们都要抢 CPU，叠在一起时探测反而更容易超时失败。
+constexpr UINT TIMER_AUTO_UPDATE = 27;
 constexpr int CMD_POWER_SHUTDOWN = 41001;
 constexpr int CMD_POWER_RESTART = 41002;
 constexpr int CMD_POWER_EXIT = 41003;
@@ -3814,6 +3817,9 @@ bool MainWindow::Initialize()
 	InstallInputOriginHooks();
 
 	SetTimer(_hWnd, TIMER_SERVICE_POLL, 200, nullptr);
+	// 打开就查一次更新。用户没勾掉这项才查；查到新版本才出声，失败静默
+	// （见 FinishUpdateProbe 的 byUser 分支）。
+	if (advAlwaysUpdate) SetTimer(_hWnd, TIMER_AUTO_UPDATE, 2500, nullptr);
 	int corner = 2;
 	DwmSetWindowAttribute(_hWnd, 33, &corner, sizeof(corner));
 	ApplyDarkTitleBar(_hWnd, darkMode);
@@ -10302,11 +10308,16 @@ void MainWindow::FinishUpdateProbe(const UpdateProbeContext& probe)
 		// 网络不通、服务器没给时效票据、本机时间和服务器差太多。
 		// 有具体原因就直接摆在卡片上，用户才好判断是等一会儿再试还是去对时。
 		// 用户主动点的这次一律用卡片：浮层 4 秒就没了，失败容易看着像没反应。
+		//
+		// 启动时自动查的那次反过来：失败一律不出声。开机时网络还没起来、
+		// 代理还在等 WPAD，都会走到这里，弹出来就是每次开程序多一个要关的框。
+		// 失败原因照旧写日志（函数开头那条「更新探测完成」）。
+		if (!probe.byUser) return;
 		const std::wstring reason = probe.manifest.error;
 		if (!reason.empty()) {
 			FailUpdateDialog(L"无法获取更新信息：" + reason);
 		}
-		else if (probe.byUser) {
+		else {
 			FailUpdateDialog(probe.viaSubprocess
 				? L"无法获取更新信息：内置更新程序没有返回有效清单"
 				: L"无法获取更新信息");
@@ -10432,7 +10443,10 @@ void MainWindow::LoadAdvancedSettings()
 	advHideOutput = settings->GetSettingBool(L"DoNotShowVirusWindow", true);
 	advHideTaskbar = settings->GetSettingBool(L"DoNotShowTrayIcon", false);
 	advController = currentWorker ? currentWorker->Running() : true;
-	advAlwaysUpdate = settings->GetSettingBool(L"AlwaysCheckUpdate", false);
+	// 换了一个键，不是为了改名：老版本每次保存配置都把 AlwaysCheckUpdate=false
+	// 写进 ini，沿用旧键的话所有升级上来的机器都还是关着，改动等于没做。
+	// 新键不存在时取默认值 true，装过老版本的机器也变成默认检查。
+	advAlwaysUpdate = settings->GetSettingBool(L"CheckUpdateOnStart", true);
 	advForceCurrentDir = settings->GetSettingBool(L"ForceInstallInCurrentDir", false);
 	advDisableWatchdog = settings->GetSettingBool(L"ForceDisableWatchDog", false);
 	advInjectMaster = settings->GetSettingBool(L"InjectMasterHelper", false);
@@ -10460,7 +10474,7 @@ void MainWindow::SaveAdvancedSettings()
 	settings->SetSettingBool(L"AutoIncludeFullWindow", advStrictWindow);
 	settings->SetSettingBool(L"DoNotShowVirusWindow", advHideOutput);
 	settings->SetSettingBool(L"DoNotShowTrayIcon", advHideTaskbar);
-	settings->SetSettingBool(L"AlwaysCheckUpdate", advAlwaysUpdate);
+	settings->SetSettingBool(L"CheckUpdateOnStart", advAlwaysUpdate);
 	settings->SetSettingBool(L"ForceInstallInCurrentDir", advForceCurrentDir);
 	settings->SetSettingBool(L"ForceDisableWatchDog", advDisableWatchdog);
 	settings->SetSettingBool(L"InjectMasterHelper", advInjectMaster);
@@ -12100,6 +12114,15 @@ void MainWindow::OnWmTimer(WPARAM timer)
 			SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 		return;
 	}
+	if (timer == TIMER_AUTO_UPDATE) {
+		// 启动到托盘、或者被最小化着启动时先不查：更新确认是一张要人点的卡片，
+		// 在看不见的窗口上弹出来只会一直挂到下次激活。等窗口真的露出来再查，
+		// 定时器在这之前照旧每 2.5 秒回来看一眼。
+		if (!IsWindowVisible(_hWnd) || IsIconic(_hWnd)) return;
+		KillTimer(_hWnd, TIMER_AUTO_UPDATE);
+		CheckForUpdate(false);
+		return;
+	}
 	if (timer == TIMER_SERVICE_POLL) {
 		PollEmbeddedTeacherGui();
 		PollTeacherService();
@@ -12234,6 +12257,7 @@ void MainWindow::OnWmDestroy()
 	animationTimerRunning = false;
 	KillTimer(_hWnd, TIMER_TRAY_REPAIR);
 	KillTimer(_hWnd, TIMER_TOPMOST_KEEP);
+	KillTimer(_hWnd, TIMER_AUTO_UPDATE);
 	topmostKeepTimerRunning = false;
 	UnregisterHotKey(_hWnd, hotkeyShowHide);
 	UnregisterHotKey(_hWnd, hotkeySwFull);

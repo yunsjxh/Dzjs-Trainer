@@ -249,7 +249,7 @@ private:
 	bool advHideOutput = true;
 	bool advHideTaskbar = false;
 	bool advController = true;
-	bool advAlwaysUpdate = false;
+	bool advAlwaysUpdate = true;
 	bool advForceCurrentDir = false;
 	bool advDisableWatchdog = false;
 	bool advInjectMaster = false;
