@@ -2878,6 +2878,65 @@ static FARPROC WINAPI hkGetProcAddress(HMODULE hModule, LPCSTR lpProcName)
 	return r;
 }
 
+static bool VGetDispDXGIOutputSize(int outputIndex, LONG* width, LONG* height);
+
+// 把当前替换帧按**屏幕坐标**缩放填进 DispFilter 的像素缓冲。
+//
+// 采集端给的是脏矩形（整屏坐标），发送端把各矩形拼回整帧；所以这里按 rc 在屏幕上的
+// 位置取替换图对应部分 —— 子矩形逐块填与整屏一次填，拼回去的结果一致。
+// 像素按 DispFilter 的约定：4 字节/像素、alpha 不透明，三色为 BGR。
+// 缩放用定点步进而不是逐像素除法：1080p 整屏两百万像素，除法版本要十来毫秒。
+static bool VFillReplacementRgba(BYTE* dst, const RECT* rc, LONG w, LONG h)
+{
+	if (!dst || w <= 0 || h <= 0) return false;
+
+	ReplaceState::Frame frame;
+	if (!g_frames.Acquire(frame)) return false;
+
+	LONG screenW = 0, screenH = 0;
+	const bool haveScreen = VGetDispDXGIOutputSize(0, &screenW, &screenH);
+	const LONG left = rc ? rc->left : 0;
+	const LONG top  = rc ? rc->top  : 0;
+	const size_t rowBytes = (size_t)w * 4;
+
+	// 屏幕外/没有替换帧的部分必须是**不透明黑**：留着上一帧的桌面像素等于漏屏。
+	for (LONG y = 0; y < h; ++y)
+		ReplaceCodec::ApplyOpaqueBlackRgba((DWORD*)(dst + (size_t)y * rowBytes), (size_t)w);
+
+	bool ok = false;
+	if (frame.rgb && frame.width > 0 && frame.height > 0 &&
+		haveScreen && screenW > 0 && screenH > 0)
+	{
+		const int fw = frame.width, fh = frame.height;
+		const LONG x0 = left > 0 ? left : 0;
+		const LONG x1 = (left + w < screenW) ? (left + w) : screenW;
+		const LONG y0 = top > 0 ? top : 0;
+		const LONG y1 = (top + h < screenH) ? (top + h) : screenH;
+
+		for (LONG sy = y0; sy < y1; ++sy) {
+			int fy = (int)(((long long)sy * fh) / screenH);
+			if (fy < 0) fy = 0; else if (fy >= fh) fy = fh - 1;
+			const BYTE* srow = frame.rgb + (size_t)fy * (size_t)fw * 3;
+			BYTE* drow = dst + (size_t)(sy - top) * rowBytes + (size_t)(x0 - left) * 4;
+			int fx = (int)(((long long)x0 * fw) / screenW);
+			long long frac = ((long long)x0 * fw) % screenW;
+			for (LONG sx = x0; sx < x1; ++sx) {
+				while (frac >= screenW) { frac -= screenW; ++fx; }
+				if (fx >= 0 && fx < fw) {
+					const BYTE* s = srow + (size_t)fx * 3;
+					drow[0] = s[2]; drow[1] = s[1]; drow[2] = s[0]; drow[3] = 0xFF;
+				}
+				drow += 4;
+				frac += fw;
+			}
+		}
+		ok = true;
+	}
+
+	g_frames.Release();
+	return ok;
+}
+
 // DispFilter.dll ordinal 1 导出:DispDXGIBitBlt(RECT* pRect, BYTE* lpbyBits)
 // 钩子:原始函数把屏幕 RGBA 填入 lpbyBits 后,把整块清零(RGBA,尺寸=(right-left)*(bottom-top)*4)。
 static BOOL __cdecl hkDispDXGIBitBlt(void* pRect, BYTE* lpbyBits)
@@ -2898,10 +2957,16 @@ static BOOL __cdecl hkDispDXGIBitBlt(void* pRect, BYTE* lpbyBits)
 		LONG w = rc->right - rc->left;
 		LONG h = rc->bottom - rc->top;
 		if (w > 0 && h > 0 && w < 8192 && h < 8192) {
-			// 不透明黑:B=G=R=0, A=0xFF。按 DWORD 填充,覆盖 RGBA/BGRA 两种布局
-			// (三色字节恒为 0,alpha 强制不透明),避免消费端按 alpha 合成时透出真实桌面。
-			ReplaceCodec::ApplyOpaqueBlackRgba((DWORD*)lpbyBits, static_cast<size_t>(w) * static_cast<size_t>(h));
-			VDebugLog(L"DispDXGIBitBlt buffer blacked w=%d h=%d", w, h);
+			// 有替换帧就直接把替换帧画进这块缓冲。DXGI 这条路上发送端是直接从
+			// 这里编码的；原来只刷黑、指望后面的 JPEG 编码钩再贴图，一旦编码钩
+			// 没装上（LibJPEG20 没加载 / 换了编码器）就只剩黑屏。
+			// 没有替换帧时仍然刷不透明黑 —— 留下真实桌面像素等于漏屏。
+			const bool painted = VFillReplacementRgba(lpbyBits, rc, w, h);
+			if (!painted)
+				ReplaceCodec::ApplyOpaqueBlackRgba((DWORD*)lpbyBits, static_cast<size_t>(w) * static_cast<size_t>(h));
+			if (n <= 40 || (n % 2000) == 0)
+				VDebugLog(L"DispDXGIBitBlt buffer filled mode=%s w=%d h=%d rect=%ld,%ld",
+				          painted ? L"image" : L"black", w, h, rc->left, rc->top);
 		}
 	}
 	return r;
