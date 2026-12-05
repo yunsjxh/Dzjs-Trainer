@@ -30,6 +30,11 @@ using namespace std;
 
 PSYSTEM_PROCESSES current_system_process = NULL;
 
+// hooks 的模块名不再固定：常规位置被占用时，主程序会把同一个资源换个随机
+// 文件名落盘（App.cpp 的 MakeStagedModuleName）。凡是按名字找模块的地方都
+// 从实际路径取，别再写死 DzjsTrainerHooks.dll。
+static std::wstring ModuleNameOf(LPCWSTR path);
+
 TrainerWorkerInternal::TrainerWorkerInternal()
 {
 	currentTrainerWorker = this;
@@ -511,7 +516,8 @@ void TrainerWorkerInternal::RunResetPid()
 		}
 	}
 	else if (_MasterHelperPid > 4) {
-		UnInjectDll(_MasterHelperPid, L"DzjsTrainerHooks.dll");
+		UnInjectDll(_MasterHelperPid,
+			ModuleNameOf(currentApp ? currentApp->GetPartFullPath(PART_HOOKER) : nullptr).c_str());
 		_MasterHelperPid = 0;
 	}
 
@@ -1028,6 +1034,13 @@ bool TrainerWorkerInternal::InstallVirusForMaster()
 {
 	return InjectDll(_MasterHelperPid, currentApp->GetPartFullPath(PART_HOOKER));
 }
+static std::wstring ModuleNameOf(LPCWSTR path)
+{
+	if (!path) return std::wstring();
+	const wchar_t* name = wcsrchr(path, L'\\');
+	return name ? std::wstring(name + 1) : std::wstring(path);
+}
+
 bool TrainerWorkerInternal::InjectDll(DWORD pid, LPCWSTR dllPath)
 {
 	currentLogger->LogInfo(L"[diag] inject begin pid=%lu tid=%lu", pid, GetCurrentThreadId());
@@ -1180,25 +1193,28 @@ static bool RemoteInvokeVUnloadAll(DWORD pid, LPCWSTR dllPath, LPCWSTR moduleNam
 //   不同构建 → 先远程调 VUnloadAll，再 FreeLibrary；卸不掉就放弃注入并留下
 //   一条明确的日志，让用户重启那个进程 —— 硬塞进去只会继续跑旧代码。
 
-static bool FindRemoteModule(DWORD pid, LPCWSTR moduleName, HMODULE* base)
+// 换名落盘的 hooks 用这个名字形状：12 位小写十六进制 + .dll。见 App.cpp
+// 的 MakeStagedModuleName，两处是一份约定，改格式要一起改。
+static bool IsStagedHookName(LPCWSTR fileName)
 {
-	if (base) *base = nullptr;
-	const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-	if (snapshot == INVALID_HANDLE_VALUE) return false;
-	bool found = false;
-	MODULEENTRY32W entry = {};
-	entry.dwSize = sizeof(entry);
-	if (Module32FirstW(snapshot, &entry)) {
-		do {
-			if (_wcsicmp(entry.szModule, moduleName) == 0) {
-				if (base) *base = entry.hModule;
-				found = true;
-				break;
-			}
-		} while (Module32NextW(snapshot, &entry));
+	if (!fileName) return false;
+	const wchar_t* dot = wcsrchr(fileName, L'.');
+	if (!dot || _wcsicmp(dot, L".dll") != 0) return false;
+	if (dot - fileName != 12) return false;
+	for (const wchar_t* cursor = fileName; cursor < dot; ++cursor)
+	{
+		const wchar_t c = *cursor;
+		if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
 	}
-	CloseHandle(snapshot);
-	return found;
+	return true;
+}
+
+// 固定名和换名都算「我们的钩子」：注入前要确认宿主里没有另一份在跑。
+static bool IsHooksModuleName(LPCWSTR name)
+{
+	return _wcsicmp(name, L"DzjsTrainerHooks.dll") == 0 ||
+		_wcsicmp(name, L"DzjsTrainerHooks64.dll") == 0 ||
+		IsStagedHookName(name);
 }
 
 static DWORD RemotePeStamp(HANDLE process, HMODULE base)
@@ -1238,8 +1254,38 @@ bool TrainerWorkerInternal::ClearStaleHookModule(DWORD pid, LPCWSTR dllPath)
 	LPCWSTR moduleName = wcsrchr(dllPath, L'\\');
 	moduleName = moduleName ? moduleName + 1 : dllPath;
 
+	// 一次扫描拿两样东西：同名模块（要判构建），以及「别的名字的钩子」。
+	// 后者是主程序换名落盘以后注进去的旧模块 —— 同名检查看不见它，再注一
+	// 份就是两套 detour 同时挂，比不生效更糟。
 	HMODULE staleBase = nullptr;
-	if (!FindRemoteModule(pid, moduleName, &staleBase) || !staleBase) return true;
+	std::wstring otherHookName;
+	{
+		const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+		if (snapshot != INVALID_HANDLE_VALUE) {
+			MODULEENTRY32W entry = {};
+			entry.dwSize = sizeof(entry);
+			if (Module32FirstW(snapshot, &entry)) {
+				do {
+					if (_wcsicmp(entry.szModule, moduleName) == 0) {
+						staleBase = entry.hModule;
+						break;
+					}
+					if (otherHookName.empty() && IsHooksModuleName(entry.szModule))
+						otherHookName = entry.szModule;
+				} while (Module32NextW(snapshot, &entry));
+			}
+			CloseHandle(snapshot);
+		}
+	}
+
+	if (!staleBase) {
+		if (!otherHookName.empty()) {
+			currentLogger->LogWarn(L"宿主里已挂着另一个文件名的钩子 pid=%lu module=%s，"
+				L"本次注入跳过；重启该进程才会换成 %s", pid, otherHookName.c_str(), moduleName);
+			return false;
+		}
+		return true;
+	}
 
 	DWORD remoteStamp = 0;
 	HANDLE process = nullptr;
@@ -1531,17 +1577,17 @@ bool TrainerWorkerInternal::UninjectCustomProcess(LPCWSTR target, std::wstring* 
 		ok = dll && RunInjector64(pid, dll, true, status);
 	}
 	else {
+		const LPCWSTR hooksDll = currentApp ? currentApp->GetPartFullPath(PART_HOOKER) : L"";
+		const std::wstring hooksModule = ModuleNameOf(hooksDll);
 		std::wstring reason;
-		if (!RemoteInvokeVUnloadAll(pid,
-			currentApp ? currentApp->GetPartFullPath(PART_HOOKER) : L"",
-			L"DzjsTrainerHooks.dll", &reason)) {
+		if (!RemoteInvokeVUnloadAll(pid, hooksDll, hooksModule.c_str(), &reason)) {
 			// 钩子没停就 FreeLibrary，等于把还在跑的 detour 抽掉 —— 目标进程
 			// 下一次调用被钩 API 就跳进已释放内存。放弃卸载，让用户重启该进程。
 			SetCustomInjectStatus(status, L"已中止卸载：" + reason);
 			currentLogger->LogError(L"自定义卸载中止 pid=%lu reason=%s", pid, reason.c_str());
 			return false;
 		}
-		ok = UnInjectDll(pid, L"DzjsTrainerHooks.dll");
+		ok = UnInjectDll(pid, hooksModule.c_str());
 		if (!ok) SetCustomInjectStatus(status, L"卸载失败，详见运行日志");
 	}
 	if (!ok) return false;
@@ -2744,16 +2790,16 @@ void TrainerWorkerInternal::UnloadAllCustomInjected()
 			ok = dll && RunInjector64(item.pid, dll, true, &ignored);
 		}
 		else {
+			const LPCWSTR hooksDll = currentApp ? currentApp->GetPartFullPath(PART_HOOKER) : L"";
+			const std::wstring hooksModule = ModuleNameOf(hooksDll);
 			std::wstring reason;
-			if (!RemoteInvokeVUnloadAll(item.pid,
-				currentApp ? currentApp->GetPartFullPath(PART_HOOKER) : L"",
-				L"DzjsTrainerHooks.dll", &reason)) {
+			if (!RemoteInvokeVUnloadAll(item.pid, hooksDll, hooksModule.c_str(), &reason)) {
 				// 退出流程里也守同一条线：钩子没停就不 FreeLibrary。进程随后
 				// 就关了，模块跟着一起回收；硬卸反而可能在关机前把宿主带崩。
 				currentLogger->LogWarn(L"退出时跳过卸载 pid=%lu reason=%s", item.pid, reason.c_str());
 				continue;
 			}
-			ok = UnInjectDll(item.pid, L"DzjsTrainerHooks.dll");
+			ok = UnInjectDll(item.pid, hooksModule.c_str());
 		}
 		currentLogger->LogInfo(L"退出时卸载自定义注入 pid=%lu is64=%d result=%d",
 			item.pid, item.is64, ok);
@@ -2767,20 +2813,21 @@ bool TrainerWorkerInternal::UnLoadAllVirus()
 	// 这两条也是 32 位进程，同样不能跳过 VUnloadAll 直接 FreeLibrary。
 	// 钩子没停下来就只记一条，让模块随进程一起回收。
 	const LPCWSTR hooksDll = currentApp ? currentApp->GetPartFullPath(PART_HOOKER) : L"";
+	const std::wstring hooksModule = ModuleNameOf(hooksDll);
 	std::wstring reason;
 	if (_MasterHelperPid > 4) {
 		reason.clear();
-		if (!RemoteInvokeVUnloadAll(_MasterHelperPid, hooksDll, L"DzjsTrainerHooks.dll", &reason))
+		if (!RemoteInvokeVUnloadAll(_MasterHelperPid, hooksDll, hooksModule.c_str(), &reason))
 			currentLogger->LogWarn(L"跳过卸载 MasterHelper pid=%lu reason=%s", _MasterHelperPid, reason.c_str());
-		else if (UnInjectDll(_MasterHelperPid, L"DzjsTrainerHooks.dll"))
+		else if (UnInjectDll(_MasterHelperPid, hooksModule.c_str()))
 			currentLogger->Log(L"已强制卸载 MasterHelper 病毒");
 		//KillProcess(_MasterHelperPid, false);
 	}
 	if (_StudentMainPid > 4) {
 		reason.clear();
-		if (!RemoteInvokeVUnloadAll(_StudentMainPid, hooksDll, L"DzjsTrainerHooks.dll", &reason))
+		if (!RemoteInvokeVUnloadAll(_StudentMainPid, hooksDll, hooksModule.c_str(), &reason))
 			currentLogger->LogWarn(L"跳过卸载 StudentMain pid=%lu reason=%s", _StudentMainPid, reason.c_str());
-		else if (UnInjectDll(_StudentMainPid, L"DzjsTrainerHooks.dll"))
+		else if (UnInjectDll(_StudentMainPid, hooksModule.c_str()))
 			currentLogger->Log(L"已强制卸载 StudentMain 病毒");
 	}
 

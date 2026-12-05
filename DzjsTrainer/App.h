@@ -36,6 +36,11 @@ public:
 
 	EXTRACT_RES InstallResFile(HINSTANCE resModule, LPWSTR resId, LPCWSTR resType, LPCWSTR extractTo);
 
+	// 释放内嵌模块到磁盘，返回实际可用的路径；失败返回空串。
+	// 常规位置被已注入的进程占用时，在同一目录里换一个随机文件名落盘。
+	std::wstring StageEmbeddedModule(int resourceId, const std::wstring& canonicalPath,
+		LPCWSTR label, bool* wrote = nullptr);
+
 	LPWSTR *GetCommandLineArray() { return appArgList; };
 	int GetCommandLineArraySize() { return appArgCount; };
 

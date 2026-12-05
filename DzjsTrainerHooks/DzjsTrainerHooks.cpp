@@ -1048,7 +1048,9 @@ void VLoad()
 			VLoadRealVirus();
 			VRunMain();
 		}
-		else if (name == L"DzjsTrainerHooks.dll") {//Current is virus main dll
+		else {
+			// 本 DLL。文件名不能用来认人：常规位置被宿主占着时，主程序会把
+			// 同一个资源换个随机文件名落盘（App.cpp 的 MakeStagedModuleName）。
 			VRunMain();
 		}
 	}
