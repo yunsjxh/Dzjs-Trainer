@@ -508,6 +508,13 @@ static volatile LONG g_DispDXGIFullRefreshUntil[2] = { 0, 0 };
 // 有效期：比一个取帧周期长一点就够。宿主 10fps 时是 100ms，留 4 倍余量；
 // 视频真的停了就不再续期，静态画面没必要每帧重发整屏。
 constexpr LONG kFullRefreshHoldMs = 400;
+
+// 替换视频在播时接管宿主采集时钟（详见 hkDispDXGIGetScreenUpdate 顶部）。
+// 宿主取帧是"新帧驱动"的：DXGI 没有新画面就按超时（实测约 100ms）返回一次，
+// 于是替换画面被卡在 10fps；学生端鼠标一动，合成器报新帧，宿主立刻抓帧，
+// 画面就"突然流畅"。这里按目标间隔自己给节拍，绕过那次超时等待。
+constexpr LONG kDriveFrameIntervalMs = 33;   // 约 30fps
+static volatile LONG g_DispDXGIDriveTick[2] = { 0, 0 };
 static std::set<DWORD> g_injectedCaptured;   // 已注入的捕获辅助进程 pid(幂等去重)
 
 // LoadLibrary 钩:DispFilter.dll 一旦被 LoadLibrary 立即装入 DispDXGI 捕获钩,消除首帧空窗。
@@ -2581,7 +2588,15 @@ static bool VPublishReplacementFrame(BYTE* rgbData, BYTE* dibData, int width, in
 {
 	// 所有权一并移交 FrameStore：失败路径由它负责释放，调用点不必再写两个 delete 分支
 	// （原来是"自己判参数、自己 delete、自己加锁、自己处理 pending"，四件事混在一处）。
-	return g_frames.Publish(rgbData, dibData, width, height, dibStride);
+	const bool published = g_frames.Publish(rgbData, dibData, width, height, dibStride);
+	if (published) {
+		// 不论来源（静态替换图 / 视频帧），发布成功就把"整屏算脏"续上，宿主才会去抓这一帧。
+		// 原来只有视频解码那条路续期，静态图在"打开看"进行中加载时等不到 reopened，
+		// 图就一直贴不上去。
+		const LONG until = static_cast<LONG>(GetTickCount()) + kFullRefreshHoldMs;
+		for (int i = 0; i < 2; ++i) InterlockedExchange(&g_DispDXGIFullRefreshUntil[i], until);
+	}
+	return published;
 }
 
 void VUnloadReplacementImage()
@@ -2683,11 +2698,23 @@ static DWORD WINAPI VReplacementVideoThread(LPVOID parameter)
 		reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS,FALSE); reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM,TRUE);
 		hr=MFCreateMediaType(&outType); if(FAILED(hr))break; outType->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video); outType->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_RGB32); outType->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive);
 		hr=reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,NULL,outType); if(FAILED(hr)||!VGetVideoFrameSize(reader,width,height)) break;
+		// 节流用：上一帧时间戳（100ns 单位）与上一帧贴出去的时刻。
+		LONGLONG lastTs=-1; ULONGLONG lastPublishTick=0;
 		while(WaitForSingleObject(context->stopEvent,0)==WAIT_TIMEOUT){
 			DWORD stream=0,flags=0; LONGLONG ts=0; IMFSample* sample=NULL; hr=reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM,0,&stream,&flags,&ts,&sample); if(FAILED(hr)){VSafeRelease(sample);break;}
 			if(flags&MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) VGetVideoFrameSize(reader,width,height);
-			if(flags&MF_SOURCE_READERF_ENDOFSTREAM){VSafeRelease(sample); if(!context->loop)break; PROPVARIANT pos; PropVariantInit(&pos); pos.vt=VT_I8; pos.hVal.QuadPart=0; hr=reader->SetCurrentPosition(GUID_NULL,pos); PropVariantClear(&pos); if(FAILED(hr))break; continue;}
-			if(sample){ BYTE* rgb=NULL; BYTE* dib=NULL; int stride=0; if(VConvertVideoSample(sample,width,height,rgb,dib,stride)&&VPublishReplacementFrame(rgb,dib,width,height,stride)){g_VideoFrameActive=true; const LONG until=static_cast<LONG>(GetTickCount())+kFullRefreshHoldMs; for(int i=0;i<2;++i)InterlockedExchange(&g_DispDXGIFullRefreshUntil[i],until);} VSafeRelease(sample); }
+			if(flags&MF_SOURCE_READERF_ENDOFSTREAM){VSafeRelease(sample); if(!context->loop)break; PROPVARIANT pos; PropVariantInit(&pos); pos.vt=VT_I8; pos.hVal.QuadPart=0; hr=reader->SetCurrentPosition(GUID_NULL,pos); PropVariantClear(&pos); if(FAILED(hr))break; lastTs=-1; lastPublishTick=0; continue;}
+			if(sample){
+				// 按帧时间戳节流。ReadSample 是同步的，不节流就会把整部片子在一两秒内解完：
+				// 每帧整屏 RGB→DIB 转换是几 MB 的逐像素拷贝，一个核直接吃满，宿主的采集
+				// 线程反而被饿死 —— 这正是"替换画面卡、动一下鼠标反而流畅"的来源。
+				// 间隔超过 200ms 的（定格画面）不节流，免得卸载时白等。
+				if(lastTs>=0 && ts>lastTs){ const LONGLONG gapMs=(ts-lastTs)/10000; if(gapMs>0 && gapMs<200){ const ULONGLONG used=GetTickCount64()-lastPublishTick; if(used<(ULONGLONG)gapMs) Sleep((DWORD)((ULONGLONG)gapMs-used)); } }
+				BYTE* rgb=NULL; BYTE* dib=NULL; int stride=0;
+				if(VConvertVideoSample(sample,width,height,rgb,dib,stride)&&VPublishReplacementFrame(rgb,dib,width,height,stride)) g_VideoFrameActive=true;
+				lastTs=ts; lastPublishTick=GetTickCount64();
+				VSafeRelease(sample);
+			}
 		}
 	} while(false);
 	VSafeRelease(outType); VSafeRelease(reader); VSafeRelease(attrs); if(mfInit)MFShutdown(); if(comInit)CoUninitialize(); g_VideoFrameActive=false; delete context; return SUCCEEDED(hr)?0:(DWORD)hr;
@@ -2945,6 +2972,33 @@ static DWORD VFillDispDXGIFullRefresh(DispDXGIScreenUpdate* update, LONG width, 
 static BOOL __cdecl hkDispDXGIGetScreenUpdate(int outputIndex, DispDXGIScreenUpdate* update)
 {
 	HookEngine::DetourScope detourScope;
+
+	// 替换视频在播：宿主正卡在"等新帧"上，屏幕不动就按超时（约 100ms）才回来一次，
+	// 替换画面因此只有 10fps。这里改由我们给节拍 —— 等够目标间隔就直接返回整屏脏区，
+	// 宿主立刻抓帧、我们贴替换帧。原始实现本来就阻塞 100ms，换成 33ms 的等待，
+	// 调用线程只会更快返回，不会更卡。视频一停 g_VideoFrameActive 归 false，自动退出。
+	if (g_VideoFrameActive && !g_Unloading && update && outputIndex >= 0 && outputIndex < 2) {
+		const DWORD now = GetTickCount();
+		const DWORD last = (DWORD)InterlockedCompareExchange(&g_DispDXGIDriveTick[outputIndex], 0, 0);
+		const DWORD elapsed = now - last;
+		if (last && elapsed < (DWORD)kDriveFrameIntervalMs)
+			Sleep((DWORD)kDriveFrameIntervalMs - elapsed);
+
+		LONG width = 0, height = 0;
+		if (VGetDispDXGIOutputSize(outputIndex, &width, &height) &&
+			VFillDispDXGIFullRefresh(update, width, height) > 0) {
+			const LONG tick = (LONG)GetTickCount();
+			InterlockedExchange(&g_DispDXGIDriveTick[outputIndex], tick);
+			InterlockedExchange(&g_DispDXGILastUpdateTick[outputIndex], tick);
+			static volatile LONG s_driveLog = 0;
+			if ((InterlockedIncrement(&s_driveLog) % 3000) == 0)
+				VDebugLog(L"DispDXGI drive tick #%ld index=%d width=%d height=%d intervalMs=%ld",
+				          s_driveLog, outputIndex, width, height, kDriveFrameIntervalMs);
+			return TRUE;
+		}
+		// 尺寸取不到就退回原始实现：给宿主一个"没有脏区"的空回答比给错的强。
+	}
+
 	BOOL r = g_origDispDXGIGetScreenUpdate(outputIndex, update);
 	static volatile LONG s_cnt = 0;
 	LONG n = InterlockedIncrement(&s_cnt);
