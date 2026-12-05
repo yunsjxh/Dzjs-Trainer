@@ -4556,6 +4556,29 @@ void MainWindow::LogPaintDuration(double milliseconds)
 	frames = 0;
 }
 
+namespace {
+// 侧栏品牌块直接画程序图标本身（IDI_APP 就是 exe 里那个 DzjsTrainerLogo.ico）。
+// 原来是自己拼的渐变方块加字母 J，跟任务栏、文件关联图标都对不上。
+// 取 128 那一帧做缓存：100% 下缩到 44、150% 下放大到 66，两个方向都够用。
+Bitmap* SharedAppIcon()
+{
+	static Bitmap* cached = nullptr;
+	static bool resolved = false;
+	if (resolved) return cached;
+	resolved = true;
+	HICON icon = static_cast<HICON>(LoadImageW(JTAppGetInstanceDirect(), MAKEINTRESOURCEW(IDI_APP),
+		IMAGE_ICON, 128, 128, LR_DEFAULTCOLOR));
+	if (icon == nullptr) return nullptr;
+	cached = Bitmap::FromHICON(icon);
+	DestroyIcon(icon);
+	if (cached == nullptr || cached->GetLastStatus() != Ok) {
+		delete cached;
+		cached = nullptr;
+	}
+	return cached;
+}
+}
+
 void MainWindow::PaintNavigation(Graphics& g, int height)
 {
 	const bool d = darkMode;
@@ -4563,12 +4586,24 @@ void MainWindow::PaintNavigation(Graphics& g, int height)
 	g.FillRectangle(&side, 0, 0, 220, height);
 
 	{
-		// 品牌块用同色系线性渐变，比纯色方块有质感得多。
-		LinearGradientBrush logoBrush(PointF(20.0f, 18.0f), PointF(64.0f, 62.0f),
-			C(d, 0, 133, 117, 148, 233, 219), C(d, 0, 76, 67, 100, 186, 173));
-		FillRound(g, RectF(20, 18, 44, 44), 12, logoBrush);
+		Bitmap* appIcon = SharedAppIcon();
+		if (appIcon != nullptr) {
+			// 图标自带圆角与透明边，直接贴过去就好；插值调高一点，
+			// 44 逻辑像素下边缘才不会出现台阶。
+			g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+			g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+			g.DrawImage(appIcon, RectF(20, 18, 44, 44), 0, 0,
+				static_cast<REAL>(appIcon->GetWidth()), static_cast<REAL>(appIcon->GetHeight()), UnitPixel);
+			g.SetInterpolationMode(InterpolationModeDefault);
+			g.SetPixelOffsetMode(PixelOffsetModeDefault);
+		} else {
+			// 资源读不到时的退路，保持以前的样子，不至于开天窗。
+			LinearGradientBrush logoBrush(PointF(20.0f, 18.0f), PointF(64.0f, 62.0f),
+				C(d, 0, 133, 117, 148, 233, 219), C(d, 0, 76, 67, 100, 186, 173));
+			FillRound(g, RectF(20, 18, 44, 44), 12, logoBrush);
+			Text(g, L"J", 20, 24, 44, 32, 21, FontStyleBold, C(d, 255, 255, 255, 0, 55, 49), StringAlignmentCenter);
+		}
 	}
-	Text(g, L"J", 20, 24, 44, 32, 21, FontStyleBold, C(d, 255, 255, 255, 0, 55, 49), StringAlignmentCenter);
 	Text(g, L"Dzjs Trainer", 76, 21, 128, 24, 15, FontStyleBold, C(d, 26, 29, 28, 226, 232, 229));
 	Text(g, L"\u8bbe\u5907\u9632\u62a4\u4e2d\u5fc3", 76, 44, 128, 18, 11, FontStyleRegular, C(d, 67, 72, 70, 191, 200, 196));
 	Text(g, L"\u5de5\u4f5c\u533a", 24, 94, 150, 18, 11, FontStyleBold, C(d, 91, 97, 94, 164, 174, 169));
