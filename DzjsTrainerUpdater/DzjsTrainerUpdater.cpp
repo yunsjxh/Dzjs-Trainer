@@ -93,6 +93,29 @@ UPEXPORT_CFUNC(BOOL) JUpdater_FetchSponsors(char* bodyUtf8, size_t bodyChars,
 	return TRUE;
 }
 
+// 官网更新日志。和赞助名单同一套取法，省掉两件这里不需要的事：
+// 不用签名（公开静态文件），也不用验票据（服务器不给 version.txt 发票）。
+UPEXPORT_CFUNC(BOOL) JUpdater_FetchChangelog(char* bodyUtf8, size_t bodyChars,
+	wchar_t* errorText, size_t errorChars)
+{
+	if (errorText && errorChars) errorText[0] = L'\0';
+	if (!bodyUtf8 || bodyChars == 0) return FALSE;
+	bodyUtf8[0] = '\0';
+
+	std::string body;
+	std::wstring error;
+	const bool ok = UpdaterManifest::FetchChangelog(body, error);
+	if (errorText && errorChars) {
+		wcsncpy_s(errorText, errorChars, error.c_str(), _TRUNCATE);
+	}
+	if (!ok) return FALSE;
+
+	const size_t copy = body.size() < bodyChars - 1 ? body.size() : bodyChars - 1;
+	memcpy(bodyUtf8, body.data(), copy);
+	bodyUtf8[copy] = '\0';
+	return TRUE;
+}
+
 UPEXPORT_CFUNC(int) JUpdater_CompareVersion(const wchar_t* left, const wchar_t* right)
 {
 	return UpdaterManifest::CompareVersions(left ? left : L"", right ? right : L"");

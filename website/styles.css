@@ -10,3 +10,31 @@
 .footer-qq:hover{color:#fff;border-color:#fff}
 .download-note a{color:#cdeee4;text-decoration:none;border-bottom:1px solid rgba(205,238,228,.35)}
 .download-note a:hover{color:#fff;border-color:#fff}
+/* 交流群页：首页之外唯一一个独立页面，配色跟着主色走，不加新色板。 */
+.qq-main{padding-top:56px;padding-bottom:96px}
+.qq-card{display:grid;grid-template-columns:1fr auto;gap:36px;align-items:center;padding:54px 56px;border:1px solid #b7dcd0;border-radius:26px;background:linear-gradient(135deg,#dcf2ea,#bfe6da)}
+.dark .qq-card{border-color:#1d4a44;background:linear-gradient(135deg,#12413a,#0d312d)}
+.qq-label{margin:0 0 12px;font:500 11px var(--mono);letter-spacing:.08em;color:var(--teal-dark)}
+.dark .qq-label{color:#9fe3d5}
+.qq-card h1{margin:0 0 4px;font-size:40px;letter-spacing:-.02em}
+.qq-number{margin:0 0 16px;font:800 clamp(40px,7vw,68px)/1.1 var(--mono);letter-spacing:.01em;color:var(--teal)}
+.dark .qq-number{color:#8de3d1}
+.qq-desc{margin:0;max-width:48ch;color:#3f534c;font-size:15px;line-height:1.7}
+.dark .qq-desc{color:#c3d8d2}
+.qq-actions{display:flex;flex-direction:column;align-items:center;gap:12px}
+.qq-join{display:inline-flex;align-items:center;gap:10px;padding:19px 36px;border-radius:999px;background:var(--teal);color:#fff;font-size:16px;font-weight:700;text-decoration:none;white-space:nowrap;box-shadow:0 16px 34px rgba(8,125,112,.28);transition:.2s}
+.qq-join:hover{background:var(--teal-dark);transform:translateY(-1px)}
+.qq-sub{color:var(--teal-dark);font-size:12px;text-decoration:none;border-bottom:1px solid rgba(8,125,112,.35)}
+.dark .qq-sub{color:#9fe3d5;border-color:rgba(159,227,213,.35)}
+.qq-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px;margin-top:30px}
+.qq-grid article{padding:26px;border:1px solid var(--line);border-radius:18px;background:#fff}
+.dark .qq-grid article{border-color:#22332f;background:#101a18}
+.qq-grid h3{margin:0 0 10px;font-size:15px}
+.qq-grid p{margin:0;color:var(--muted);font-size:13px;line-height:1.7}
+.qq-flow{margin:44px 0 0;padding:26px 30px;border:1px dashed #b7dcd0;border-radius:18px;background:rgba(169,228,215,.14)}
+.dark .qq-flow{border-color:#1d4a44;background:rgba(29,74,68,.28)}
+.qq-flow h3{margin:0 0 10px;font-size:14px}
+.qq-flow ol{margin:0;padding-left:20px;color:#3f534c;font-size:13px;line-height:1.9}
+.dark .qq-flow ol{color:#c3d8d2}
+@media(max-width:880px){.qq-card{grid-template-columns:1fr;padding:34px;gap:26px}.qq-actions{align-items:flex-start}.qq-grid{grid-template-columns:1fr}}
+

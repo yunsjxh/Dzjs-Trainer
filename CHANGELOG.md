@@ -8,6 +8,12 @@ The classroom menu now reads the process table at the moment it opens, and every
 entry says what it will do. Ending a classroom client finally sticks: the app no
 longer pulls back the product it was just asked to end.
 
+### Added
+
+- A community page of its own: the QQ group number and join button sit at the
+  top, and the lower half lists the changelog fetched from the website. The
+  website and README got matching pages.
+
 ### Changed
 
 - The classroom menu queries running processes right before it opens, so an entry

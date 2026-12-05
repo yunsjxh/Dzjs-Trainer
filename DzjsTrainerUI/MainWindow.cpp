@@ -259,6 +259,8 @@ constexpr UINT WM_MY_SHUTDOWN_BLOCKED = WM_APP + 47;
 constexpr UINT WM_MY_FEEDBACK_DONE = WM_APP + 48;
 // 赞助名单拉取线程收工后回到 UI 线程。
 constexpr UINT WM_SPONSORS_DONE = WM_APP + 49;
+// 官网更新日志拉取线程收工后回到 UI 线程。
+constexpr UINT WM_CHANGELOG_DONE = WM_APP + 50;
 
 struct UpdateDownloadContext {
 	HWND window = nullptr;
@@ -295,11 +297,17 @@ constexpr int kFeedbackCancel = 128;
 constexpr int kFeedbackSubmit = 129;
 // 关于页「意见反馈」那颗按钮。它不进弹窗，但要有 id 才能吃悬停态和 Tab 焦点。
 constexpr int kAboutFeedback = 130;
-// 关于页的「QQ 群」按钮，和意见反馈并排。id 用 145：130 是反馈，133/134 是赞助页，
-// 135..139 是致谢，140..144 是总览快捷卡。
+// 关于页的「QQ 交流群」按钮，和意见反馈并排。点它切到交流群页，不再直接开浏览器。
 constexpr int kAboutGroup = 145;
-constexpr wchar_t kAboutGroupLabel[] = L"QQ 群 1136828572";
-constexpr wchar_t kAboutGroupUrl[] = L"https://qm.qq.com/q/b4NiN7OUNy";
+constexpr wchar_t kAboutGroupLabel[] = L"QQ \u4ea4\u6d41\u7fa4";
+// 「交流群」页：进群、去官网看全部日志、取日志失败后的重试。
+// id 接着 145 往后排，152 个槽位里放得下。
+constexpr int kCommunityJoin = 146;
+constexpr int kCommunitySite = 147;
+constexpr int kCommunityRetry = 148;
+constexpr wchar_t kCommunityNumber[] = L"1136828572";
+constexpr wchar_t kCommunityUrl[] = L"https://qm.qq.com/q/b4NiN7OUNy";
+constexpr wchar_t kCommunitySiteUrl[] = L"https://dzjstrainer.xn--9kq396ceqaq4si9m.cn/#changelog";
 // 总览页的五颗快捷卡。原来占 10..14，侧栏加上「赞助者」变成 11 项后，
 // 导航序号 10 和第一颗快捷卡撞号，键盘走 TargetRect 会取到错的矩形，
 // 于是整组挪到 140..144（致谢加到五行后，135..139 归致谢）。
@@ -482,6 +490,39 @@ DWORD WINAPI SponsorFetchThread(LPVOID parameter)
 	else context->error = error;
 
 	if (!PostMessageW(context->window, WM_SPONSORS_DONE, 0,
+		reinterpret_cast<LPARAM>(context))) {
+		delete context;
+	}
+	return 0;
+}
+
+// ---------------------------------------------------------------- 官网更新日志
+//
+// 和赞助名单同一套：起线程取，PostMessage 回 UI 线程。version.txt 是公开静态
+// 文件，不签名也不验票据，比名单简单，但一样不能在 UI 线程同步等。
+struct ChangelogFetchContext {
+	HWND window = nullptr;
+	bool ok = false;
+	std::string body;
+	std::wstring error;
+};
+
+DWORD WINAPI ChangelogFetchThread(LPVOID parameter)
+{
+	auto* context = static_cast<ChangelogFetchContext*>(parameter);
+	if (!context) return 0;
+	// 新线程会继承创建线程的模拟令牌，和更新探测一样先撤掉。
+	RevertToSelf();
+
+	// version.txt 现在 3 KB 上下，给 64 KB 足够容纳以后攒几版。
+	std::vector<char> buffer(65536);
+	wchar_t error[256] = {};
+	context->ok = JUpdater_FetchChangelog(buffer.data(), buffer.size(),
+		error, _countof(error)) != FALSE;
+	if (context->ok) context->body.assign(buffer.data());
+	else context->error = error;
+
+	if (!PostMessageW(context->window, WM_CHANGELOG_DONE, 0,
 		reinterpret_cast<LPARAM>(context))) {
 		delete context;
 	}
@@ -881,7 +922,7 @@ std::unique_ptr<PrivateFontCollection> materialIconCollection;
 std::unique_ptr<FontFamily> materialIconFamily;
 std::map<int, std::unique_ptr<Font>> materialIconFonts;
 std::unique_ptr<StringFormat> materialIconFormat;
-std::array<bool, 13> materialIconGlyphs{};
+std::array<bool, 15> materialIconGlyphs{};
 bool materialIconFontUsable = false;
 
 const wchar_t* MaterialIconGlyph(int icon);
@@ -1086,10 +1127,10 @@ void DrawNativeButton(const DRAWITEMSTRUCT* item, HFONT font, bool dark, COLORRE
 // 顺序必须与 MainWindow.h 的 Page 枚举逐项对齐（导航用 static_cast<int>(page) 反查）。
 // 「使用帮助」页已删除，第 6 项由「进程注入」接替。
 const wchar_t* kNavLabels[] = {
-	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e\u8f6f\u4ef6", L"\u8d5e\u52a9\u8005"
+	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e\u8f6f\u4ef6", L"\u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
 };
 const wchar_t* kPageTitles[] = {
-	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u7801\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e Dzjs Trainer", L"\u8d5e\u52a9\u8005"
+	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u7801\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e Dzjs Trainer", L"QQ \u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
 };
 // 侧栏项数。三处循环（布局、悬停命中、点击命中）原本各写一个 11，
 // 删页时漏改任何一处都会让最后一项点不动 —— 收成一个常量，由数组长度推出，
@@ -1185,6 +1226,7 @@ const wchar_t* MaterialIconGlyph(int icon)
 	case 11: return L"\uE86C"; // check_circle
 	case 12: return L"\uE002"; // warning
 	case 13: return L"\uE87D"; // favorite（赞助者）
+	case 14: return L"\uE7EF"; // group（交流群）
 	default: return nullptr;
 	}
 }
@@ -4382,6 +4424,14 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		}
 		return 0;
 	}
+	case WM_CHANGELOG_DONE: {
+		ChangelogFetchContext* context = reinterpret_cast<ChangelogFetchContext*>(lParam);
+		if (context) {
+			self->FinishChangelogFetch(context->ok, context->body, context->error);
+			delete context;
+		}
+		return 0;
+	}
 	case WM_MY_SHUTDOWN_BLOCKED: {
 		const bool logoff = wParam != 0;
 		if (self->currentLogger) {
@@ -4511,6 +4561,7 @@ void MainWindow::Paint()
 	case Page::Diagnostics: PaintDiagnostics(g, width, height, offset); break;
 	case Page::Logs: PaintLogs(g, width, height, offset); break;
 	case Page::About: PaintAbout(g, width, height, offset); break;
+	case Page::Community: PaintCommunity(g, width, height, offset); break;
 	case Page::Sponsors: PaintSponsors(g, width, height, offset); break;
 	case Page::Injection: PaintInjection(g, width, height, offset); break;
 	}
@@ -4613,7 +4664,7 @@ void MainWindow::PaintNavigation(Graphics& g, int height)
 	Text(g, L"\u8bbe\u5907\u9632\u62a4\u4e2d\u5fc3", 76, 44, 128, 18, 11, FontStyleRegular, C(d, 67, 72, 70, 191, 200, 196));
 	Text(g, L"\u5de5\u4f5c\u533a", 24, 94, 150, 18, 11, FontStyleBold, C(d, 91, 97, 94, 164, 174, 169));
 
-	const int navIcons[] = { 0, 1, 5, 5, 6, 6, 0, 2, 3, 6, 13 };
+	const int navIcons[] = { 0, 1, 5, 5, 6, 6, 0, 2, 3, 6, 14, 13 };
 	static_assert(sizeof(navIcons) / sizeof(navIcons[0]) == sizeof(kNavLabels) / sizeof(kNavLabels[0]),
 		"navIcons and kNavLabels must have the same length");
 	for (int i = 0; i < kNavCount; ++i) {
@@ -8260,6 +8311,219 @@ int MainWindow::HitSponsorsPageAt(POINT point) const
 	return -1;
 }
 
+int MainWindow::HitCommunityPageAt(POINT point) const
+{
+	if (page != Page::Community) return -1;
+	if (Hit(communityJoinRect, point)) return kCommunityJoin;
+	if (Hit(communitySiteRect, point)) return kCommunitySite;
+	// 重试按钮只在"一条日志都没拿到"时画出来，命中范围跟着同一个条件。
+	if (changelogFailed && changelogEntries.empty() && Hit(communityRetryRect, point)) {
+		return kCommunityRetry;
+	}
+	return -1;
+}
+
+void MainWindow::PaintCommunity(Graphics& g, int width, int height, int offsetY)
+{
+	const float x = 248.0f;
+	const float y = 94.0f + offsetY;
+	const float w = static_cast<float>(width - 276);
+	const bool d = darkMode;
+	const Color titleColor = C(d, 30, 36, 33, 225, 233, 229);
+	const Color bodyColor = C(d, 81, 91, 86, 171, 183, 177);
+	const Color mutedColor = C(d, 116, 125, 120, 146, 158, 152);
+	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
+	const Color errorColor = C(d, 155, 45, 36, 244, 178, 165);
+
+	// 群卡。这一页的整个用意就是让人一眼看见群号，所以底色不再用白卡片，
+	// 直接用主色浅调铺满上半屏 —— 位置、字号、配色三样一起往"显眼"上走。
+	const float heroH = 198.0f;
+	SoftShadow(g, RectF(x, y, w, heroH), 12, d);
+	{
+		LinearGradientBrush hero(PointF(x, y), PointF(x + w, y + heroH),
+			C(d, 219, 238, 232, 41, 73, 66), C(d, 199, 228, 218, 30, 56, 50));
+		FillRound(g, RectF(x, y, w, heroH), 12, hero);
+	}
+	FillRound(g, RectF(x + 36, y + 44, 92, 92), 26, primary);
+	DrawIcon(g, 14, x + 62, y + 70, C(d, 255, 255, 255, 0, 55, 49), 40);
+
+	Text(g, L"QQ \u4ea4\u6d41\u7fa4", x + 156, y + 28, 420, 38, 27, FontStyleBold, titleColor);
+	Text(g, kCommunityNumber, x + 154, y + 68, 420, 46, 32, FontStyleBold, primary);
+	TextSingleLine(g, L"\u88c5\u597d\u4e4b\u540e\u9047\u5230\u95ee\u9898\uff0c\u76f4\u63a5\u8fdb\u7fa4\u95ee\uff1b\u53cd\u9988\u524d\u5148\u770b\u4e0b\u9762\u7684\u66f4\u65b0\u65e5\u5fd7\u3002",
+		x + 156, y + 116, w - 240, 20, 11, FontStyleRegular, bodyColor);
+
+	communityJoinRect = ToRect(RectF(x + 156, y + 142, 168, 42));
+	PaintButton(g, RectF(x + 156, y + 142, 168, 42), L"\u52a0\u5165\u7fa4\u804a", kCommunityJoin,
+		ButtonStyle::Primary, 21, 14);
+
+	// 更新日志卡，占满剩余高度。内容来自官网 version.txt，只在进页面时取一次。
+	const float logY = y + heroH + 18.0f;
+	const float logH = static_cast<float>(height) - logY - 20.0f;
+	SoftShadow(g, RectF(x, logY, w, logH), 12, d);
+	FillRound(g, RectF(x, logY, w, logH), 12, C(d, 255, 255, 255, 33, 40, 37));
+	Text(g, L"\u66f4\u65b0\u65e5\u5fd7", x + 42, logY + 18, 120, 24, 14, FontStyleBold, titleColor);
+	TextSingleLine(g, L"\u53d6\u81ea\u5b98\u7f51\uff0c\u53ea\u663e\u793a\u6700\u8fd1\u51e0\u7248", x + 126, logY + 23,
+		240, 18, 10, FontStyleRegular, mutedColor);
+	communitySiteRect = ToRect(RectF(x + w - 176, logY + 14, 134, 32));
+	PaintButton(g, RectF(x + w - 176, logY + 14, 134, 32), L"\u5b98\u7f51\u770b\u5168\u90e8", kCommunitySite,
+		ButtonStyle::Ghost, 16, -1);
+	{
+		Pen line(C(d, 226, 233, 229, 48, 56, 52), 1.0f);
+		g.DrawLine(&line, x + 42, logY + 56, x + w - 42, logY + 56);
+	}
+
+	const float contentX = x + 42.0f;
+	const float contentY = logY + 68.0f;
+	const float contentW = w - 84.0f;
+	if (changelogEntries.empty()) {
+		const wchar_t* line = changelogLoading ? L"\u6b63\u5728\u4ece\u5b98\u7f51\u83b7\u53d6\u66f4\u65b0\u65e5\u5fd7\u2026"
+			: (changelogFailed ? (changelogStatus.empty() ? L"\u6ca1\u80fd\u8fde\u4e0a\u5b98\u7f51" : changelogStatus.c_str())
+				: L"\u5b98\u7f51\u6682\u65f6\u6ca1\u6709\u53ef\u663e\u793a\u7684\u65e5\u5fd7\u3002");
+		Text(g, line, contentX, contentY + 34, contentW, 24, 12, FontStyleRegular,
+			changelogFailed && !changelogLoading ? errorColor : mutedColor, StringAlignmentCenter);
+		if (changelogFailed && !changelogLoading) {
+			communityRetryRect = ToRect(RectF(x + (w - 120.0f) / 2.0f, contentY + 74, 120, 38));
+			PaintButton(g, RectF(x + (w - 120.0f) / 2.0f, contentY + 74, 120, 38), L"\u91cd\u8bd5",
+				kCommunityRetry, ButtonStyle::Tonal, 19, -1);
+		}
+	} else {
+		float rowY = contentY;
+		for (size_t i = 0; i < changelogEntries.size(); ++i) {
+			const ChangelogEntry& entry = changelogEntries[i];
+			TextSingleLine(g, entry.version.c_str(), contentX, rowY, 90, 22, 13, FontStyleBold, primary);
+			TextSingleLine(g, entry.date.c_str(), contentX + 92, rowY + 3, 110, 18, 10,
+				FontStyleRegular, mutedColor);
+			rowY += 24.0f;
+			const int shown = static_cast<int>((std::min)(entry.items.size(), static_cast<size_t>(4)));
+			for (int k = 0; k < shown; ++k) {
+				const std::wstring line = std::wstring(L"\u00b7 ") + entry.items[static_cast<size_t>(k)];
+				TextSingleLine(g, line.c_str(), contentX + 2, rowY, contentW - 2, 18, 11,
+					FontStyleRegular, bodyColor);
+				rowY += 19.0f;
+			}
+			rowY += 12.0f;
+			if (rowY > logY + logH - 44.0f) break;
+		}
+		if (changelogLoading) {
+			TextSingleLine(g, L"\u6b63\u5728\u5237\u65b0\u2026", contentX, logY + logH - 30.0f,
+				contentW, 18, 10, FontStyleRegular, mutedColor);
+		}
+	}
+}
+
+void MainWindow::StartChangelogFetch(bool userInitiated)
+{
+	if (changelogLoading) return;
+	// 已经有一份日志时，除非用户自己点重试，否则不反复打扰服务器。
+	if (!userInitiated && !changelogEntries.empty()) return;
+	changelogLoading = true;
+	changelogFailed = false;
+	changelogStatus.clear();
+	if (userInitiated) changelogEntries.clear();
+
+	auto* context = new (std::nothrow) ChangelogFetchContext();
+	if (context == nullptr) {
+		changelogLoading = false;
+		changelogFailed = true;
+		changelogStatus = L"\u5185\u5b58\u4e0d\u8db3\uff0c\u6ca1\u80fd\u53d1\u8d77\u83b7\u53d6";
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	context->window = _hWnd;
+	HANDLE thread = CreateThread(nullptr, 0, ChangelogFetchThread, context, 0, nullptr);
+	if (thread) {
+		CloseHandle(thread);
+	} else {
+		delete context;
+		changelogLoading = false;
+		changelogFailed = true;
+		changelogStatus = L"\u6ca1\u80fd\u542f\u52a8\u83b7\u53d6\u7ebf\u7a0b";
+	}
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::FinishChangelogFetch(bool ok, const std::string& body, const std::wstring& error)
+{
+	changelogLoading = false;
+	if (ok) {
+		ApplyChangelogText(body);
+		changelogFailed = changelogEntries.empty();
+		if (changelogFailed) changelogStatus = L"\u5b98\u7f51\u8fd4\u56de\u7684\u65e5\u5fd7\u662f\u7a7a\u7684";
+	} else {
+		changelogFailed = true;
+		changelogStatus = error.empty() ? L"\u6ca1\u80fd\u8fde\u4e0a\u5b98\u7f51" : error;
+		if (currentLogger) currentLogger->LogWarn(L"更新日志：获取失败 —— %s", changelogStatus.c_str());
+	}
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+// version.txt 的结构：一块一个版本，首行 "vX.Y.Z"，次行日期，"新增与修复"
+// 之类的分组标题，然后是 "- 条目"。块与块之间有时没有空行，所以靠首行的
+// 版本号切，不能靠空行切。
+void MainWindow::ApplyChangelogText(const std::string& utf8)
+{
+	changelogEntries.clear();
+	if (utf8.empty()) return;
+	const int chars = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+		static_cast<int>(utf8.size()), nullptr, 0);
+	if (chars <= 0) return;
+	std::wstring text(static_cast<size_t>(chars), L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), static_cast<int>(utf8.size()), &text[0], chars);
+
+	auto isVersionLine = [](const std::wstring& line) {
+		return line.size() >= 2 && (line[0] == L'v' || line[0] == L'V') && iswdigit(line[1]) != 0;
+	};
+	auto isDateLine = [](const std::wstring& line) {
+		// 2026.12.05 这种形状，长度和点号位置都卡住，免得把条目里的数字认成日期。
+		if (line.size() < 8) return false;
+		int digits = 0;
+		for (size_t i = 0; i < line.size() && i < 10; ++i) {
+			if (iswdigit(line[i])) { ++digits; continue; }
+			if (line[i] != L'.') return false;
+		}
+		return digits >= 6;
+	};
+
+	ChangelogEntry current;
+	bool inBlock = false;
+	auto flush = [&]() {
+		if (inBlock && !current.version.empty() && !current.items.empty()) {
+			if (current.items.size() > 6) current.items.resize(6);
+			changelogEntries.push_back(current);
+		}
+		current = ChangelogEntry();
+		inBlock = false;
+	};
+
+	size_t begin = 0;
+	while (begin <= text.size()) {
+		size_t end = text.find(L'\n', begin);
+		if (end == std::wstring::npos) end = text.size();
+		std::wstring line = text.substr(begin, end - begin);
+		if (!line.empty() && line.back() == L'\r') line.pop_back();
+		while (!line.empty() && (line.front() == L' ' || line.front() == L'\t')) line.erase(line.begin());
+		if (isVersionLine(line)) {
+			flush();
+			current.version = line;
+			current.date.clear();
+			inBlock = true;
+		} else if (inBlock) {
+			if (current.date.empty() && isDateLine(line)) {
+				current.date = line;
+			} else if (!line.empty() && line[0] == L'-') {
+				std::wstring item = line.substr(1);
+				while (!item.empty() && (item.front() == L' ' || item.front() == L'\t')) item.erase(item.begin());
+				if (!item.empty()) current.items.push_back(item);
+			}
+		}
+		if (end >= text.size()) break;
+		begin = end + 1;
+	}
+	flush();
+	// 页面只有一屏，三块足够；再多也画不下，不如把位置留给官网链接。
+	if (changelogEntries.size() > 3) changelogEntries.resize(3);
+}
+
 void MainWindow::PaintFeedbackDialog(Graphics& g, int width, int height)
 {
 	if (!feedbackDialogVisible) return;
@@ -9387,6 +9651,10 @@ int MainWindow::HitTargetAt(POINT point)
 		}
 		if (Hit(aboutExitRect, point)) target = 73;
 	}
+	if (page == Page::Community) {
+		const int communityTarget = HitCommunityPageAt(point);
+		if (communityTarget >= 0) target = communityTarget;
+	}
 	if (page == Page::Sponsors) {
 		if (Hit(sponsorSupportRect, point)) target = kSponsorSupport;
 		if (Hit(sponsorRefreshRect, point)) target = kSponsorRefresh;
@@ -9463,6 +9731,9 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 		break;
 	case kSponsorRefresh: found = sponsorRefreshRect; break;
 	case kSponsorSupport: found = sponsorSupportRect; break;
+	case kCommunityJoin: found = communityJoinRect; break;
+	case kCommunitySite: found = communitySiteRect; break;
+	case kCommunityRetry: found = communityRetryRect; break;
 	case 75: found = temporaryVideoEnableRect; break;
 	case 76: found = temporaryVideoImageModeRect; break;
 	case 77: found = temporaryVideoFileModeRect; break;
@@ -9566,6 +9837,11 @@ std::vector<int> MainWindow::FocusableTargets() const
 			push(74); push(kAboutFeedback); push(kAboutGroup);
 		for (int i = 0; i < kAboutCreditCount; ++i) push(kAboutCreditFirst + i);
 		push(73);
+		break;
+	case Page::Community:
+		// 重试按钮只在取不到日志时存在，所以它是否进 Tab 序列要看当前状态。
+		push(kCommunityJoin); push(kCommunitySite);
+		if (changelogFailed && changelogEntries.empty()) push(kCommunityRetry);
 		break;
 	case Page::Sponsors:
 		push(kSponsorSupport); push(kSponsorRefresh);
@@ -9739,6 +10015,21 @@ void MainWindow::HandleClick(POINT point)
 			return;
 		}
 	}
+	if (page == Page::Community) {
+		const int target = HitCommunityPageAt(point);
+		if (target == kCommunityJoin) {
+			ShellExecuteW(_hWnd, L"open", kCommunityUrl, nullptr, nullptr, SW_SHOWNORMAL);
+			return;
+		}
+		if (target == kCommunitySite) {
+			ShellExecuteW(_hWnd, L"open", kCommunitySiteUrl, nullptr, nullptr, SW_SHOWNORMAL);
+			return;
+		}
+		if (target == kCommunityRetry) {
+			StartChangelogFetch(true);
+			return;
+		}
+	}
 	if (page == Page::About && Hit(aboutUpdateRect, point)) {
 		CheckForUpdate(true);
 		return;
@@ -9748,8 +10039,8 @@ void MainWindow::HandleClick(POINT point)
 		return;
 	}
 	if (page == Page::About && Hit(aboutGroupRect, point)) {
-		// 走默认浏览器打开 QQ 的入群链接，跟「去爱发电」同一条路。
-		ShellExecuteW(_hWnd, L"open", kAboutGroupUrl, nullptr, nullptr, SW_SHOWNORMAL);
+		// 群号、入群链接、更新日志都在交流群页，这里只负责跳过去。
+		SelectPage(Page::Community);
 		return;
 	}
 	// 致谢里的一行：点名字开项目主页，跟赞助页那颗「去爱发电」一样走默认浏览器。
@@ -10405,6 +10696,12 @@ void MainWindow::SelectPage(Page target)
 	page = target;
 	// 赞助者页每次进来都取一次名单：不做本地缓存，看到的就是服务器当前值。
 	if (target == Page::Sponsors) OpenSponsorsPage();
+	// 交流群页：日志只在进页面时取一次，已有结果就不重复请求。
+	if (target == Page::Community) {
+		focusTarget = -1;
+		hoverTarget = -1;
+		StartChangelogFetch(false);
+	}
 	// 网络页里有真实的子窗口（教师端宿主），高级配置页里有原生热键控件：
 	// 这些 HWND 不会跟着自绘内容一起平移，所以这两页直接跳过入场位移。
 	pageMotion = (target == Page::Network || target == Page::Advanced) ? 1.0 : 0.0;

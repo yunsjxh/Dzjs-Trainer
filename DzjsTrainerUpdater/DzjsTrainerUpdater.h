@@ -59,6 +59,13 @@ UPEXPORT_CFUNC(BOOL) JUpdater_FetchManifest(JUpdaterManifestInfo* info);
 UPEXPORT_CFUNC(BOOL) JUpdater_FetchSponsors(char* bodyUtf8, size_t bodyChars,
 	wchar_t* errorText, size_t errorChars);
 
+// 拉取官网更新日志（站点根 version.txt）。公开静态文件，不签名、不验票据。
+// bodyUtf8 收的是 UTF-8 原文，按版本分块（首行 vX.Y.Z、次行日期、然后条目），
+// 解析交给界面层 —— 库里不需要知道"新增与修复"是什么格式。
+// 同步阻塞，调用方要放到后台线程。失败时 errorText 里是原因。
+UPEXPORT_CFUNC(BOOL) JUpdater_FetchChangelog(char* bodyUtf8, size_t bodyChars,
+	wchar_t* errorText, size_t errorChars);
+
 // 旧路径：释放内嵌更新器、让它以 `--manifest <临时文件>` 代取清单。
 // WinHTTP 版本可用后它只作为兜底（代理/防火墙下 WinHTTP 不通时）。
 // 该模式下更新器已改成不建控制台，不会再闪黑窗口。

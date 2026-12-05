@@ -39,6 +39,11 @@ bool Fetch(Info& info);
 // 失败时 error 里是最后一次的原因，调用方可以原样显示。
 bool FetchSponsors(std::string& body, std::wstring& error);
 
+// 拉取官网更新日志（站点根的 version.txt，纯文本，按版本分块）。
+// 与清单不同，这是公开的静态文件：不签名、不验票据，也不用挑战。
+// 失败时 error 里是原因，调用方可以原样显示在页面上。
+bool FetchChangelog(std::string& body, std::wstring& error);
+
 // 顶点域名下的服务器根，例如 https://host/update-server/
 // 清单里给相对路径时，内置更新用它补成绝对地址。
 std::wstring ApexBaseUrl();

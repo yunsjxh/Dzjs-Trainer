@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Dzjs Trainer QQ 交流群：1136828572。装好之后遇到问题，直接进群问。">
+  <title>QQ 交流群 · Dzjs Trainer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&family=Noto+Sans+SC:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css?v=6">
+</head>
+<body>
+  <div class="noise" aria-hidden="true"></div>
+  <header class="site-header">
+    <a class="brand" href="index.html" aria-label="Dzjs Trainer 首页">
+      <span class="brand-mark">J</span>
+      <span><strong>Dzjs Trainer</strong><small>开源最强的反电子教室软件</small></span>
+    </a>
+    <nav class="nav" aria-label="主导航">
+      <a href="index.html">首页</a><a href="index.html#download">下载</a><a href="index.html#changelog">更新日志</a><a href="group.html">交流群</a><a href="https://github.com/yunsjxh/Dzjs-Trainer" target="_blank" rel="noreferrer">源码 ↗</a>
+    </nav>
+    <button class="theme-toggle" type="button" aria-label="切换深色模式"><span class="sun">☼</span><span class="moon">◐</span></button>
+  </header>
+
+  <main class="wrap qq-main">
+    <section class="qq-card">
+      <div>
+        <p class="qq-label">QQ GROUP · 1136828572</p>
+        <h1>QQ 交流群</h1>
+        <p class="qq-number">1136828572</p>
+        <p class="qq-desc">装好之后遇到问题，直接进群问。群里也会第一时间说新版本、发临时包。反馈之前先看一眼更新日志，很多问题新版已经修了。</p>
+      </div>
+      <div class="qq-actions">
+        <a class="qq-join" href="https://qm.qq.com/q/b4NiN7OUNy" target="_blank" rel="noreferrer">加入群聊 <span>↗</span></a>
+        <a class="qq-sub" href="index.html#changelog">先看更新日志</a>
+      </div>
+    </section>
+
+    <div class="qq-grid">
+      <article>
+        <h3>提问带上这些</h3>
+        <p>程序版本号、Windows 版本、机房用的哪套电子教室。有日志的话把 <code>DzjsTrainer.log</code> 一起发出来，比描述十句都准。</p>
+      </article>
+      <article>
+        <h3>群里聊什么</h3>
+        <p>兼容问题、安装报错、驱动加载失败、新版本试用。遇到没适配的学生端，也可以把进程名报上来。</p>
+      </article>
+      <article>
+        <h3>不建议做什么</h3>
+        <p>不发广告、不讨论倒卖和二改分发，不替别人索要破解或绕过授权的做法。项目是 MIT 开源，代码都在 GitHub 上。</p>
+      </article>
+    </div>
+
+    <section class="qq-flow">
+      <h3>反馈流程</h3>
+      <ol>
+        <li>先更新到最新版本，看一眼<a href="index.html#changelog">更新日志</a>里有没有相关条目。</li>
+        <li>问题还在，到 GitHub 提 Issue，或者在群里直接说。</li>
+        <li>需要看日志的，程序里有「运行日志」页，可以一键导出。</li>
+        <li>安全问题不要发在公开地方，单独找维护者。</li>
+      </ol>
+    </section>
+  </main>
+
+  <footer class="site-footer"><div class="wrap footer-inner"><span class="brand-footer">Dzjs Trainer <small>设备防护中心</small></span><span>由云散皆星河维护 · 感谢 JiYu Trainer 原作者快乐的梦鱼</span><a class="footer-qq" href="https://qm.qq.com/q/b4NiN7OUNy" target="_blank" rel="noreferrer">QQ 交流群 1136828572 ↗</a><span>MIT License · 2026</span></div></footer>
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var button = document.querySelector('.theme-toggle');
+      try { if (localStorage.getItem('dzjs-theme') === 'dark') root.classList.add('dark'); } catch (e) {}
+      if (button) button.addEventListener('click', function () {
+        root.classList.toggle('dark');
+        try { localStorage.setItem('dzjs-theme', root.classList.contains('dark') ? 'dark' : 'light'); } catch (e) {}
+      });
+    })();
+  </script>
+</body>
+</html>

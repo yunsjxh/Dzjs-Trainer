@@ -514,6 +514,52 @@ bool FetchSponsors(std::string& body, std::wstring& error)
 	return false;
 }
 
+// ---------------------------------------------------------------- changelog
+
+// version.txt 在站点根，不在 update-server/ 里：把整段尾换成它。
+// 域名候选照旧沿用清单那一套，泛解析和顶点域名指向同一台机器。
+static std::vector<std::wstring> ChangelogEndpoints()
+{
+	std::vector<std::wstring> endpoints = UpdateEndpoints();
+	const std::wstring manifestTail = L"/update-server/update.php";
+	const std::wstring changelogTail = L"/version.txt";
+	for (std::wstring& url : endpoints) {
+		if (url.size() >= manifestTail.size() &&
+			url.compare(url.size() - manifestTail.size(), manifestTail.size(), manifestTail) == 0) {
+			url.replace(url.size() - manifestTail.size(), manifestTail.size(), changelogTail);
+		}
+	}
+	return endpoints;
+}
+
+bool FetchChangelog(std::string& body, std::wstring& error)
+{
+	body.clear();
+	error.clear();
+
+	int index = 0;
+	for (const std::wstring& endpoint : ChangelogEndpoints()) {
+		++index;
+		std::string ticket;
+		std::string candidate;
+		// 静态文本没有票据，ticket 传空串即可；HttpGetW 只在拿到票时才要求验签。
+		if (!HttpGetW(endpoint, candidate, ticket)) {
+			LogTrace(L"更新日志：端点 %d 请求失败", index);
+			continue;
+		}
+		if (candidate.empty()) {
+			LogTrace(L"更新日志：端点 %d 返回空正文", index);
+			continue;
+		}
+		body = candidate;
+		LogTrace(L"更新日志：端点 %d 取到 %u 字节", index, static_cast<unsigned>(body.size()));
+		return true;
+	}
+	error = L"没能连上官网";
+	LogTrace(L"更新日志：全部端点失败");
+	return false;
+}
+
 // ---------------------------------------------------------------- JSON
 
 // 极简的 JSON 字符串取值：只处理 "key": "value" 这一种形态，够清单用。

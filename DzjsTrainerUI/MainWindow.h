@@ -62,7 +62,7 @@ private:
 	// 顺序即侧栏顺序，也即 Page 的整数值（导航用 static_cast<int>(page) 反查）。
 	// 「使用帮助」页已删除，位置由「进程注入」接替 —— Injection 放在第 6 位，
 	// 后面的 Network/Diagnostics/Logs/About 序号保持不变，少动就少出错。
-	enum class Page { Overview, Protection, Replacement, Antivirus, Advanced, Injection, Network, Diagnostics, Logs, About, Sponsors };
+	enum class Page { Overview, Protection, Replacement, Antivirus, Advanced, Injection, Network, Diagnostics, Logs, About, Community, Sponsors };
 
 	struct LogEntry {
 		std::wstring text;
@@ -343,7 +343,7 @@ private:
 	bool setDoNotShowTrayIcon = false;
 	int autoShutSec = 0;
 
-	std::array<RECT, 11> navRects{};
+	std::array<RECT, 12> navRects{};
 	std::array<RECT, 5> actionRects{};
 	std::array<RECT, 10> toggleRects{};
 	// 「强制窗口化」卡片里那颗百分比胶囊的命中区。点一下换下一档。
@@ -528,6 +528,25 @@ private:
 	RECT sponsorRefreshRect{};
 	RECT sponsorSupportRect{};
 	void PaintSponsors(Gdiplus::Graphics& g, int width, int height, int offsetY);
+	// 「交流群」页：上半是 QQ 群入口，下半是官网拉来的更新日志。
+	// 日志不落盘，只在内存里留一份；进页面时取一次，失败可点重试。
+	struct ChangelogEntry {
+		std::wstring version;
+		std::wstring date;
+		std::vector<std::wstring> items;
+	};
+	bool changelogLoading = false;
+	bool changelogFailed = false;
+	std::wstring changelogStatus;
+	std::vector<ChangelogEntry> changelogEntries;
+	RECT communityJoinRect{};
+	RECT communitySiteRect{};
+	RECT communityRetryRect{};
+	void PaintCommunity(Gdiplus::Graphics& g, int width, int height, int offsetY);
+	void StartChangelogFetch(bool userInitiated);
+	void FinishChangelogFetch(bool ok, const std::string& body, const std::wstring& error);
+	void ApplyChangelogText(const std::string& utf8);
+	int HitCommunityPageAt(POINT point) const;
 	void OpenSponsorsPage();
 	void StartSponsorRefresh(bool userInitiated);
 	void FinishSponsorRefresh(bool ok, const std::string& body, const std::wstring& error);
