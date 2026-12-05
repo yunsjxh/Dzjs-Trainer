@@ -8,7 +8,8 @@ Notable changes in each Dzjs Trainer release.
 
 - A sponsors page in the sidebar. The list comes from the server, signed in both directions, and
   each row can open the support page.
-- A credits card on the About page: four related projects, one row each, opening the project page.
+- A credits card on the About page: the upstream JiYu Trainer project and its original author,
+  plus four related projects, one row each, opening the project page.
 
 ### Changed
 
