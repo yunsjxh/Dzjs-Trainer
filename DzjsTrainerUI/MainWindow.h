@@ -383,6 +383,7 @@ private:
 	RECT networkProjectRect{};
 	RECT aboutUpdateRect{};
 	RECT aboutFeedbackRect{};
+	RECT aboutCreditRects[4]{};
 	RECT aboutExitRect{};
 	HWND aboutExitButton = nullptr;
 	RECT teacherLaunchRect{};

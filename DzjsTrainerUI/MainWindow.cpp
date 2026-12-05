@@ -295,6 +295,25 @@ constexpr int kFeedbackCancel = 128;
 constexpr int kFeedbackSubmit = 129;
 // 关于页「意见反馈」那颗按钮。它不进弹窗，但要有 id 才能吃悬停态和 Tab 焦点。
 constexpr int kAboutFeedback = 130;
+// 总览页的五颗快捷卡。原来占 10..14，侧栏加上「赞助者」变成 11 项后，
+// 导航序号 10 和第一颗快捷卡撞号，键盘走 TargetRect 会取到错的矩形，
+// 于是整组挪到 139..143（hoverProgress 一共 144 格，正好塞得下）。
+constexpr int kOverviewActionFirst = 139;
+// 关于页「致谢」里的四条，点一下打开项目主页。占 hoverProgress 的 135..138。
+constexpr int kAboutCreditFirst = 135;
+constexpr int kAboutCreditCount = 4;
+// 顺序即展示顺序：都是记人情的地方，不按字母排。
+struct AboutCreditRow {
+	const wchar_t* name;
+	const wchar_t* note;
+	const wchar_t* url;
+};
+const AboutCreditRow kAboutCredits[kAboutCreditCount] = {
+	{ L"Ksword 卡利剑", L"源码可见的 ARK 工具，这一档里最强的一个", L"https://github.com/KSwordDEV/KSword" },
+	{ L"机房抗联", L"他们其他成员的作品，也给这个项目带来过不少思路", L"https://clra.woen.pics/" },
+	{ L"JiyuKiller2", L"朋友写的同类项目", L"https://github.com/111111edf/JiyuKiller2" },
+	{ L"电子教室终结者", L"初代，把我领进这件事的引路人", L"https://dzjszjz.nkxingxh.top/" },
+};
 // 「赞助者」页的两颗按钮。它原来是一个只读弹层，弹层拆掉后编号沿用，
 // 免得和页面上其它 id 撞。
 constexpr int kSponsorRefresh = 133;
@@ -4826,8 +4845,8 @@ void MainWindow::PaintOverview(Graphics& g, int width, int height, int offsetY)
 		const float x = contentX + 20 + i * (actionW + actionGap);
 		actionRects[i] = { static_cast<LONG>(x), static_cast<LONG>(actionY),
 			static_cast<LONG>(x + actionW), static_cast<LONG>(actionY + actionH) };
-		const float hover = hoverProgress[10 + i];
-		const bool pressed = pressTarget == 10 + i;
+		const float hover = hoverProgress[kOverviewActionFirst + i];
+		const bool pressed = pressTarget == kOverviewActionFirst + i;
 		const float sink = pressed ? 1.0f : 0.0f;
 		const Color base = i == 4 ? C(darkMode, 255, 246, 224, 58, 49, 28) : C(darkMode, 243, 248, 245, 39, 46, 43);
 		const Color over = i == 4 ? C(darkMode, 255, 236, 194, 76, 63, 34) : C(darkMode, 224, 240, 233, 51, 66, 60);
@@ -7032,22 +7051,38 @@ void MainWindow::PaintAbout(Graphics& g, int width, int height, int offsetY)
 
 	const float columnGap = 14.0f;
 	const float columnW = (w - 84.0f - columnGap) * 0.5f;
-	const float cardsY = y + 274.0f;
-	FillRound(g, RectF(x + 42, cardsY, columnW, 154), 12, surface);
-	FillRound(g, RectF(x + 42 + columnW + columnGap, cardsY, columnW, 154), 12, surface);
-	Text(g, L"\u6838\u5fc3\u529f\u80fd", x + 62, cardsY + 18, columnW - 40, 22, 12, FontStyleBold, titleColor);
-	Text(g, L"\u2022 \u5b9e\u65f6\u663e\u793a\u5b66\u751f\u7aef\u8fd0\u884c\u72b6\u6001", x + 62, cardsY + 53, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
-	Text(g, L"\u2022 \u8fdc\u7a0b\u64cd\u4f5c\u3001\u7a97\u53e3\u548c\u8f93\u5165\u9632\u62a4", x + 62, cardsY + 82, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
-	Text(g, L"\u2022 \u89c6\u9891\u6d41\u7167\u7247 / \u89c6\u9891\u66ff\u6362\u6a21\u5f0f", x + 62, cardsY + 111, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
+	const float cardsY = y + 256.0f;
+	FillRound(g, RectF(x + 42, cardsY, columnW, 122), 12, surface);
+	FillRound(g, RectF(x + 42 + columnW + columnGap, cardsY, columnW, 122), 12, surface);
+	Text(g, L"\u6838\u5fc3\u529f\u80fd", x + 62, cardsY + 16, columnW - 40, 22, 12, FontStyleBold, titleColor);
+	Text(g, L"\u2022 \u5b9e\u65f6\u663e\u793a\u5b66\u751f\u7aef\u8fd0\u884c\u72b6\u6001", x + 62, cardsY + 46, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
+	Text(g, L"\u2022 \u8fdc\u7a0b\u64cd\u4f5c\u3001\u7a97\u53e3\u548c\u8f93\u5165\u9632\u62a4", x + 62, cardsY + 74, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
+	Text(g, L"\u2022 \u89c6\u9891\u6d41\u7167\u7247 / \u89c6\u9891\u66ff\u6362\u6a21\u5f0f", x + 62, cardsY + 102, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
 	const float rightX = x + 42 + columnW + columnGap;
-	Text(g, L"\u8fd0\u884c\u65b9\u5f0f", rightX + 20, cardsY + 18, columnW - 40, 22, 12, FontStyleBold, titleColor);
-	Text(g, L"\u2022 \u539f\u751f Win32 \u754c\u9762\uff0c\u4f4e\u5360\u7528\u3001\u5feb\u901f\u54cd\u5e94", rightX + 20, cardsY + 53, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
-	Text(g, L"\u2022 JiYuAvKernel \u63d0\u4f9b\u8fdb\u7a0b\u7279\u5f81\u626b\u63cf\u4e0e\u8bbe\u5907\u8bca\u65ad", rightX + 20, cardsY + 82, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
-	Text(g, L"\u2022 \u9632\u62a4\u7b56\u7565\u53ef\u5728\u8fd0\u884c\u4e2d\u4fdd\u5b58\u5e76\u5e94\u7528", rightX + 20, cardsY + 111, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
+	Text(g, L"\u8fd0\u884c\u65b9\u5f0f", rightX + 20, cardsY + 16, columnW - 40, 22, 12, FontStyleBold, titleColor);
+	Text(g, L"\u2022 \u539f\u751f Win32 \u754c\u9762\uff0c\u4f4e\u5360\u7528\u3001\u5feb\u901f\u54cd\u5e94", rightX + 20, cardsY + 46, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
+	Text(g, L"\u2022 JiYuAvKernel \u63d0\u4f9b\u8fdb\u7a0b\u7279\u5f81\u626b\u63cf\u4e0e\u8bbe\u5907\u8bca\u65ad", rightX + 20, cardsY + 74, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
+	Text(g, L"\u2022 \u9632\u62a4\u7b56\u7565\u53ef\u5728\u8fd0\u884c\u4e2d\u4fdd\u5b58\u5e76\u5e94\u7528", rightX + 20, cardsY + 102, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
 
-	FillRound(g, RectF(x + 42, y + 452, w - 84, 74), 12, C(darkMode, 255, 243, 205, 64, 53, 28));
-	Text(g, L"\u4f7f\u7528\u63d0\u793a", x + 64, y + 468, 120, 22, 12, FontStyleBold, C(darkMode, 91, 66, 0, 255, 220, 141));
-	Text(g, L"\u8bf7\u4ec5\u5728\u5408\u6cd5\u3001\u6388\u6743\u7684\u73af\u5883\u4e2d\u4f7f\u7528\uff0c\u64cd\u4f5c\u524d\u8bf7\u9605\u8bfb\u5e2e\u52a9\u548c\u5f53\u524d\u65e5\u5fd7\u3002", x + 64, y + 500, w - 128, 22, 11, FontStyleRegular, C(darkMode, 91, 70, 20, 232, 211, 162));
+	FillRound(g, RectF(x + 42, y + 386, w - 84, 64), 12, C(darkMode, 255, 243, 205, 64, 53, 28));
+	Text(g, L"\u4f7f\u7528\u63d0\u793a", x + 64, y + 398, 120, 22, 12, FontStyleBold, C(darkMode, 91, 66, 0, 255, 220, 141));
+	Text(g, L"\u8bf7\u4ec5\u5728\u5408\u6cd5\u3001\u6388\u6743\u7684\u73af\u5883\u4e2d\u4f7f\u7528\uff0c\u64cd\u4f5c\u524d\u8bf7\u9605\u8bfb\u5e2e\u52a9\u548c\u5f53\u524d\u65e5\u5fd7\u3002", x + 64, y + 424, w - 128, 22, 11, FontStyleRegular, C(darkMode, 91, 70, 20, 232, 211, 162));
+
+	// 致谢：四个项目各一行，点名字开主页。名字和说明分成两列，
+	// 中文名长短差得多，跟着名字走会参差不齐。
+	const Color creditPrimary = C(darkMode, 0, 107, 95, 130, 213, 199);
+	FillRound(g, RectF(x + 42, y + 458, w - 84, 122), 12, surface);
+	Text(g, L"致谢", x + 64, y + 466, 120, 22, 12, FontStyleBold, titleColor);
+	for (int i = 0; i < kAboutCreditCount; ++i) {
+		const float rowY = y + 496.0f + i * 20.0f;
+		const bool hot = hoverTarget == kAboutCreditFirst + i || focusTarget == kAboutCreditFirst + i;
+		aboutCreditRects[i] = { static_cast<LONG>(x + 42), static_cast<LONG>(rowY - 3),
+			static_cast<LONG>(x + w - 42), static_cast<LONG>(rowY + 17) };
+		TextSingleLine(g, kAboutCredits[i].name, x + 64, rowY, 150, 18, 11, FontStyleBold,
+			hot ? creditPrimary : titleColor);
+		TextSingleLine(g, kAboutCredits[i].note, x + 214, rowY, w - 256, 18, 11, FontStyleRegular,
+			hot ? creditPrimary : bodyColor);
+	}
 
 	// 「检查更新」旁边再放一个次要动作。反馈是低频操作，用 Ghost 描边，
 	// 不和那个实心按钮抢注意力。
@@ -9251,7 +9286,7 @@ int MainWindow::HitTargetAt(POINT point)
 {
 	int target = -1;
 	for (int i = 0; i < kNavCount; ++i) if (Hit(navRects[i], point)) target = i;
-	if (page == Page::Overview) for (int i = 0; i < 5; ++i) if (Hit(actionRects[i], point)) target = 10 + i;
+	if (page == Page::Overview) for (int i = 0; i < 5; ++i) if (Hit(actionRects[i], point)) target = kOverviewActionFirst + i;
 	if (Hit(superTopMostRect, point)) target = 80;
 	if (page == Page::Protection || page == Page::Replacement) {
 		for (int i = 0; i < kProtectionToggleCount; ++i) if (Hit(toggleRects[i], point)) target = 20 + i;
@@ -9292,6 +9327,9 @@ int MainWindow::HitTargetAt(POINT point)
 	if (page == Page::About) {
 		if (Hit(aboutUpdateRect, point)) target = 74;
 		if (Hit(aboutFeedbackRect, point)) target = kAboutFeedback;
+		for (int i = 0; i < kAboutCreditCount; ++i) {
+			if (Hit(aboutCreditRects[i], point)) target = kAboutCreditFirst + i;
+		}
 		if (Hit(aboutExitRect, point)) target = 73;
 	}
 	if (page == Page::Sponsors) {
@@ -9327,11 +9365,11 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case kFeedbackCancel: found = feedbackCancelRect; break;
 	case kFeedbackSubmit: found = feedbackSubmitRect; break;
 	case 0: case 1: case 2: case 3: case 4:
-	case 5: case 6: case 7: case 8: case 9:
+	case 5: case 6: case 7: case 8: case 9: case 10:
 		found = navRects[target];
 		break;
-	case 10: case 11: case 12: case 13: case 14:
-		found = actionRects[target - 10];
+	case kOverviewActionFirst: case 140: case 141: case 142: case 143:
+		found = actionRects[target - kOverviewActionFirst];
 		break;
 	case 20: case 21: case 22: case 23: case 24: case 25: case 26:
 		found = toggleRects[target - 20];
@@ -9364,6 +9402,9 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case 73: found = aboutExitRect; break;
 	case 74: found = aboutUpdateRect; break;
 	case kAboutFeedback: found = aboutFeedbackRect; break;
+	case kAboutCreditFirst: case 136: case 137: case 138:
+		found = aboutCreditRects[target - kAboutCreditFirst];
+		break;
 	case kSponsorRefresh: found = sponsorRefreshRect; break;
 	case kSponsorSupport: found = sponsorSupportRect; break;
 	case 75: found = temporaryVideoEnableRect; break;
@@ -9423,7 +9464,7 @@ std::vector<int> MainWindow::FocusableTargets() const
 	};
 	switch (page) {
 	case Page::Overview:
-		for (int i = 0; i < 5; ++i) push(10 + i);
+		for (int i = 0; i < 5; ++i) push(kOverviewActionFirst + i);
 		break;
 	case Page::Protection:
 	case Page::Replacement:
@@ -9466,7 +9507,9 @@ std::vector<int> MainWindow::FocusableTargets() const
 		push(40);
 		break;
 	case Page::About:
-		push(74); push(kAboutFeedback); push(73);
+		push(74); push(kAboutFeedback);
+		for (int i = 0; i < kAboutCreditCount; ++i) push(kAboutCreditFirst + i);
+		push(73);
 		break;
 	case Page::Sponsors:
 		push(kSponsorSupport); push(kSponsorRefresh);
@@ -9647,6 +9690,15 @@ void MainWindow::HandleClick(POINT point)
 	if (page == Page::About && Hit(aboutFeedbackRect, point)) {
 		OpenFeedbackDialog();
 		return;
+	}
+	// 致谢里的一行：点名字开项目主页，跟赞助页那颗「去爱发电」一样走默认浏览器。
+	if (page == Page::About) {
+		for (int i = 0; i < kAboutCreditCount; ++i) {
+			if (Hit(aboutCreditRects[i], point)) {
+				ShellExecuteW(_hWnd, L"open", kAboutCredits[i].url, nullptr, nullptr, SW_SHOWNORMAL);
+				return;
+			}
+		}
 	}
 	if (page == Page::About && Hit(aboutExitRect, point)) {
 		OnWmCommand(CMD_POWER_EXIT);
