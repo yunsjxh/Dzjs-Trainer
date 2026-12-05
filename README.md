@@ -101,7 +101,7 @@ Dzjs Trainer 源于 JiYu Trainer，主要用于教学机房的设备维护和软
 
 ## 致谢
 
-- JiYu Trainer 原作者：快乐的梦鱼。
+- [JiYu Trainer](https://github.com/imengyu/JiYuTrainer)：本项目的上游，原作者快乐的梦鱼。
 - 当前维护与翻新：云散皆星河。
 - [Ksword 卡利剑](https://github.com/KSwordDEV/KSword)：源码可见的 ARK 工具。
 - [机房抗联](https://clra.woen.pics/)：感谢其他成员的作品为本项目提供思路。
