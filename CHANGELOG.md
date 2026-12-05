@@ -2,6 +2,28 @@
 
 Notable changes in each Dzjs Trainer release.
 
+## [1.0.7.7] - 2026-12-05
+
+The classroom menu now reads the process table at the moment it opens, and every
+entry says what it will do. Ending a classroom client finally sticks: the app no
+longer pulls back the product it was just asked to end.
+
+### Changed
+
+- The classroom menu queries running processes right before it opens, so an entry
+  no longer describes a state that is a couple of seconds old.
+- Every entry states its action (end this product, end all of them, start this
+  product); before, an entry showed only the product name.
+- Ending a classroom client keeps it stopped instead of re-injecting it.
+- Ending all classroom clients waits 600 ms in total rather than up to 1.5 s per
+  host, so the window no longer freezes.
+
+### Fixed
+
+- Popup menus had hard black corner bites: the drop shadow was drawn outside the
+  layered window bitmap and got clipped away, leaving a plain cut edge.
+- The sidebar brand tile showed a letter J instead of the application icon.
+- The host window context menu used a stale size, topmost flag and close path.
 ## [1.0.7.6] - 2026-12-05
 
 Installing over a classroom client that still had the old hooks DLL mapped failed:
