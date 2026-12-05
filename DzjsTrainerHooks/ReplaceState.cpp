@@ -194,13 +194,14 @@ namespace ReplaceState
 
 		EnsureInit();
 
+		BYTE* retired[2] = { nullptr, nullptr };
 		EnterCriticalSection(&m_cs);
 		if (m_valid)
 		{
 			if (m_refs == 0)
 			{
-				delete[] m_frame.rgb;
-				delete[] m_frame.dib;
+				retired[0] = m_frame.rgb;
+				retired[1] = m_frame.dib;
 			}
 			else
 			{
@@ -216,6 +217,13 @@ namespace ReplaceState
 		m_frame.dibStride = dibStride;
 		m_valid = true;
 		LeaveCriticalSection(&m_cs);
+
+		// ★ 释放放在锁外：一块 1080p 的缓冲是 6 MB，堆在返回给系统时会顺手
+		//   VirtualFree + TLB 刷新，几百微秒到几毫秒。视频 30fps 而抓屏 10fps，
+		//   放在锁里就等于每三帧里有一帧让捕获线程在 Acquire 上等这么一下 ——
+		//   单帧看不出来，累积起来就是画面一顿一顿的。
+		delete[] retired[0];
+		delete[] retired[1];
 		return true;
 	}
 

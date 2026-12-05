@@ -497,7 +497,17 @@ static volatile LONG g_DispDXGIRetryStarted = 0;
 // 否则每调一次就多一个线程在枚举并注入捕获辅助进程。
 static volatile LONG g_remoteInjectStarted = 0;
 static volatile LONG g_DispDXGILastUpdateTick[2] = { 0, 0 };
-static volatile LONG g_DispDXGIFullRefreshPending[2] = { 1, 1 };
+// 替换视频在播时，"整屏都算脏"要一直续着，不能一次性。
+//
+// 宿主取一帧不是只问一次：日志里一帧之内会出现三次 GetScreenUpdate（count=0 的探询、
+// 真正取帧的那次、以及复查）。原来的实现是"每个解码帧把标志置 1，谁先读到谁清零"，
+// 于是探询那次把标志吃掉，真正取帧的那次拿到的还是真实桌面的几个小脏矩形 ——
+// 教师端只更新那几小块，替换画面看着就是卡住不动。这里改成存"到期时刻"：
+// 只要还在有效期内，每次调用都返回整屏。
+static volatile LONG g_DispDXGIFullRefreshUntil[2] = { 0, 0 };
+// 有效期：比一个取帧周期长一点就够。宿主 10fps 时是 100ms，留 4 倍余量；
+// 视频真的停了就不再续期，静态画面没必要每帧重发整屏。
+constexpr LONG kFullRefreshHoldMs = 400;
 static std::set<DWORD> g_injectedCaptured;   // 已注入的捕获辅助进程 pid(幂等去重)
 
 // LoadLibrary 钩:DispFilter.dll 一旦被 LoadLibrary 立即装入 DispDXGI 捕获钩,消除首帧空窗。
@@ -547,6 +557,13 @@ thread_local int tlsCaptureX = 0;
 thread_local int tlsCaptureY = 0;
 thread_local int tlsCaptureWidth = 0;
 thread_local int tlsCaptureHeight = 0;
+// 刚刚把整张捕获位图换成替换画面的记录。同一帧里宿主会把同一块位图贴两次
+// （抓屏那次一次、libTDDesk2 的 GdiFlush 收尾又一次），两次都是整张位图的
+// StretchDIBits。第二次是纯重复 —— 中间没有任何写入能绕过我们的钩子 ——
+// 所以紧挨着的前一次画完就跳过，别让捕获线程白干一倍。
+thread_local HDC tlsCapturePaintDC = NULL;
+thread_local DWORD tlsCapturePaintTick = 0;
+thread_local bool tlsCapturePaintWhole = false;
 static BOOL WINAPI hkDesk2GdiFlush(void);
 
 HMODULE hLibTDMaster;
@@ -2670,7 +2687,7 @@ static DWORD WINAPI VReplacementVideoThread(LPVOID parameter)
 			DWORD stream=0,flags=0; LONGLONG ts=0; IMFSample* sample=NULL; hr=reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM,0,&stream,&flags,&ts,&sample); if(FAILED(hr)){VSafeRelease(sample);break;}
 			if(flags&MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) VGetVideoFrameSize(reader,width,height);
 			if(flags&MF_SOURCE_READERF_ENDOFSTREAM){VSafeRelease(sample); if(!context->loop)break; PROPVARIANT pos; PropVariantInit(&pos); pos.vt=VT_I8; pos.hVal.QuadPart=0; hr=reader->SetCurrentPosition(GUID_NULL,pos); PropVariantClear(&pos); if(FAILED(hr))break; continue;}
-			if(sample){ BYTE* rgb=NULL; BYTE* dib=NULL; int stride=0; if(VConvertVideoSample(sample,width,height,rgb,dib,stride)&&VPublishReplacementFrame(rgb,dib,width,height,stride)){g_VideoFrameActive=true; for(int i=0;i<2;++i)InterlockedExchange(&g_DispDXGIFullRefreshPending[i],1);} VSafeRelease(sample); }
+			if(sample){ BYTE* rgb=NULL; BYTE* dib=NULL; int stride=0; if(VConvertVideoSample(sample,width,height,rgb,dib,stride)&&VPublishReplacementFrame(rgb,dib,width,height,stride)){g_VideoFrameActive=true; const LONG until=static_cast<LONG>(GetTickCount())+kFullRefreshHoldMs; for(int i=0;i<2;++i)InterlockedExchange(&g_DispDXGIFullRefreshUntil[i],until);} VSafeRelease(sample); }
 		}
 	} while(false);
 	VSafeRelease(outType); VSafeRelease(reader); VSafeRelease(attrs); if(mfInit)MFShutdown(); if(comInit)CoUninitialize(); g_VideoFrameActive=false; delete context; return SUCCEEDED(hr)?0:(DWORD)hr;
@@ -2921,8 +2938,10 @@ static DWORD VFillDispDXGIFullRefresh(DispDXGIScreenUpdate* update, LONG width, 
 	return 1;
 }
 
-// 教师端使用增量帧。首次打开或捕获停顿后重新打开时，强制把整屏列为脏区，
-// 让后续捕获一次覆盖整张持久位图，而不是沿用教师端缓存的旧桌面背景。
+// 教师端使用增量帧。三种情况要把整屏列为脏区：
+//   · 首次打开 / 捕获停顿 1.5 秒后重开（否则教师端会沿用缓存的旧桌面）；
+//   · 替换视频正在播（不然只更新真实桌面变化的那几小块，替换画面看着像卡住）。
+// 注意这里是**每次都判**、不清标志：一帧之内宿主会问好几次，谁能读到就算谁的。
 static BOOL __cdecl hkDispDXGIGetScreenUpdate(int outputIndex, DispDXGIScreenUpdate* update)
 {
 	HookEngine::DetourScope detourScope;
@@ -2934,20 +2953,25 @@ static BOOL __cdecl hkDispDXGIGetScreenUpdate(int outputIndex, DispDXGIScreenUpd
 		          (int)n, (int)r, outputIndex, update, update ? update->count : 0);
 
 	if (r && update && outputIndex >= 0 && outputIndex < 2) {
-		DWORD now = GetTickCount();
-		LONG previous = InterlockedExchange(&g_DispDXGILastUpdateTick[outputIndex], (LONG)now);
-		if (previous == 0 || (DWORD)(now - (DWORD)previous) > 1500)
-			InterlockedExchange(&g_DispDXGIFullRefreshPending[outputIndex], 1);
+		const DWORD now = GetTickCount();
+		const LONG previous = InterlockedExchange(&g_DispDXGILastUpdateTick[outputIndex], (LONG)now);
+		const bool reopened = previous == 0 || (DWORD)(now - (DWORD)previous) > 1500;
+		// 到期时刻在将来 ⇒ 还有替换帧在播。GetTickCount 约 49.7 天回绕，
+		// 有符号差值在 ±24.8 天内都算得对，这里最长也就 400ms。
+		const LONG until = InterlockedCompareExchange(&g_DispDXGIFullRefreshUntil[outputIndex], 0, 0);
+		const bool playing = static_cast<LONG>(now - until) < 0;
 
-		if (InterlockedCompareExchange(&g_DispDXGIFullRefreshPending[outputIndex], 0, 1) == 1) {
+		if (reopened || playing) {
 			LONG width = 0, height = 0;
 			if (VGetDispDXGIOutputSize(outputIndex, &width, &height)) {
-				DWORD rectCount = VFillDispDXGIFullRefresh(update, width, height);
-				VDebugLog(L"DispDXGI full refresh injected index=%d width=%d height=%d rects=%u",
-				          outputIndex, width, height, rectCount);
+				const DWORD rectCount = VFillDispDXGIFullRefresh(update, width, height);
+				// 播放期间每次都会走到这里，按千分之一抽样记一句，免得日志被刷满。
+				static volatile LONG s_playLog = 0;
+				if (reopened || (InterlockedIncrement(&s_playLog) % 1000) == 0)
+					VDebugLog(L"DispDXGI full refresh injected index=%d width=%d height=%d rects=%u playing=%d",
+					          outputIndex, width, height, rectCount, playing ? 1 : 0);
 			}
-			else {
-				InterlockedExchange(&g_DispDXGIFullRefreshPending[outputIndex], 1);
+			else if (reopened) {
 				VDebugLog(L"DispDXGI full refresh deferred: output size unavailable index=%d", outputIndex);
 			}
 		}
@@ -3700,7 +3724,8 @@ bool VUnInstallHooks() {
 	InterlockedExchange(&g_remoteInjectStarted, 0);
 	for (int i = 0; i < 2; ++i) {
 		InterlockedExchange(&g_DispDXGILastUpdateTick[i], 0);
-		InterlockedExchange(&g_DispDXGIFullRefreshPending[i], 1);
+		// 0 表示"没有在播的替换帧"，下一次取帧按「重新打开」走整屏刷新。
+		InterlockedExchange(&g_DispDXGIFullRefreshUntil[i], 0);
 	}
 
 	// LibDeskMonitor.dll 捕获钩(BitBlt/StretchBlt IAT)还原:退出前必须把导入表槽指回真实 gdi32,
@@ -4466,10 +4491,28 @@ static BOOL VDrawReplacementImage(HDC hdc, int x, int y, int width, int height)
 
 	// 绘制与 stretch mode 的保存/恢复都在 codec 里：目标 DC 是**调用者的**，
 	// 改了状态不还原的症状是"某程序截图之后界面变色"，极难归因。
+	const ULONGLONG paintStart = GetTickCount64();
 	const BOOL rendered = ReplaceCodec::PaintDib(hdc, x, y, width, height,
 		frame.dib, frame.width, frame.height, frame.dibStride) ? TRUE : FALSE;
+	const ULONGLONG paintCost = GetTickCount64() - paintStart;
 
 	g_frames.Release();
+
+	// 每 60 次记一条：这是**替换画面实际被贴出去的帧率**，不是解码帧率。
+	// 用户反映"帧率太低"时先看这个数 —— 它等于宿主的取帧率，我们再快也只能被它截断；
+	// 顺便记单次绘制耗时，超过一帧预算（30ms）说明是 GDI 这边拖的。
+	static volatile LONG s_paintCount = 0;
+	static volatile LONG s_paintWindowStart = 0;
+	const LONG paintCount = InterlockedIncrement(&s_paintCount);
+	if (paintCount % 60 == 0) {
+		const DWORD now = GetTickCount();
+		const DWORD start = (DWORD)InterlockedExchange(&s_paintWindowStart, (LONG)now);
+		if (start)
+			VDebugLog(L"replacement paint #%ld avgIntervalMs=%lu lastCostMs=%llu",
+			          paintCount, (unsigned long)((now - start) / 60), paintCost);
+		else
+			InterlockedExchange(&s_paintWindowStart, (LONG)now);
+	}
 	return rendered;
 }
 
@@ -4496,11 +4539,19 @@ static BOOL VRenderSelectedCaptureBitmap(HDC hdc, int fallbackX, int fallbackY,
 		LONG height = bitmapInfo.bmHeight < 0 ? -bitmapInfo.bmHeight : bitmapInfo.bmHeight;
 		if (bitmapWidth) *bitmapWidth = bitmapInfo.bmWidth;
 		if (bitmapHeight) *bitmapHeight = height;
+		BOOL painted = FALSE;
 		if (VDrawReplacementImage(hdc, 0, 0, bitmapInfo.bmWidth, height)) {
 			if (usedCustomImage) *usedCustomImage = true;
-			return TRUE;
+			painted = TRUE;
 		}
-		return PatBlt(hdc, 0, 0, bitmapInfo.bmWidth, height, BLACKNESS);
+		else {
+			painted = PatBlt(hdc, 0, 0, bitmapInfo.bmWidth, height, BLACKNESS);
+		}
+		// 记下"整块位图刚画过"，给 GdiFlush 收尾那次去重（见 tlsCapturePaintDC 的说明）。
+		tlsCapturePaintDC = hdc;
+		tlsCapturePaintTick = GetTickCount();
+		tlsCapturePaintWhole = painted ? true : false;
+		return painted;
 	}
 
 	if (VDrawReplacementImage(hdc, fallbackX, fallbackY, fallbackWidth, fallbackHeight)) {
@@ -4626,6 +4677,25 @@ static BOOL WINAPI hkDesk2GdiFlush(void)
 	tlsCaptureBackingDC = NULL;
 
 	if (backing) {
+		// 抓屏那次（hkLdmBitBlt / hkLdmStretchBlt）刚把整张位图换过一遍，紧接着这道
+		// 收尾就不用再来一次：中间能写这块位图的路径全走我们的钩子，写完都会重画并
+		// 刷新时间戳。真正需要这道收尾的是"抓屏没经过钩子、只有 GdiFlush 露面"的宿主。
+		static volatile LONG s_dedupLogCount = 0;
+		const DWORD sincePaint = (DWORD)(GetTickCount() - tlsCapturePaintTick);
+		if (tlsCapturePaintWhole && tlsCapturePaintDC == backing && sincePaint <= 15) {
+			tlsCapturePaintDC = NULL;
+			tlsCapturePaintWhole = false;
+			// 画可以跳，flush 不能省：上一次 StretchDIBits 可能还压在 GDI 批里，
+			// 宿主马上要去读这块位图做编码。
+			if (g_origDesk2GdiFlush)
+				g_origDesk2GdiFlush();
+			LONG logIndex = InterlockedIncrement(&s_dedupLogCount);
+			if (logIndex <= 5 || (logIndex % 2000 == 0))
+				VDebugLog(L"libTDDesk2 GdiFlush skipped duplicate paint sincePaintMs=%lu count=%ld",
+				          (unsigned long)sincePaint, logIndex);
+			return result;
+		}
+
 		LONG bitmapWidth = 0, bitmapHeight = 0;
 		bool usedCustomImage = false;
 		bool previousBitBltHookActive = bitBltHookActive;
