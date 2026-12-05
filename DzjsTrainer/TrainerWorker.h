@@ -97,8 +97,12 @@ public:
 	// 结束已接管的电子教室宿主进程，返回实际结束的个数。product 为空表示全部；
 	// 给具体产品名时只结束那一款。界面上的「结束电子教室」按名字逐个调。
 	virtual int KillEduHosts(LPCWSTR product) { return 0; }
-	// 极域学生端的 exe 找不找得到。菜单据此决定要不要给「重启电子教室」这一条。
+	// 极域学生端的 exe 找不找得到。菜单据此决定要不要给「启动电子教室」这一条。
 	virtual bool IsStudentMainLocated() { return false; }
+	// 极域的 StudentMain.exe 现在有没有进程在跑。菜单用它判「该给结束还是给启动」：
+	// GetStudentMainPid 是 worker 两秒前的扫描结果，进程刚起来或者刚被杀掉的那一
+	// 瞬间还是旧值，菜单就会给出反的那一项。
+	virtual bool IsStudentMainRunningNow() { return false; }
 	// 这款教室现在有没有进程在跑。和 GetEduHostCountOf 不是一回事：那个数的是
 	// 「已经注入的宿主」，刚被守护拉起来、还没轮到扫描的进程不算；菜单要的是
 	// 「能不能结束」，所以按进程本身判断。
@@ -168,6 +172,7 @@ public:
 	std::wstring GetEduPendingSummary();
 	int KillEduHosts(LPCWSTR product) override;
 	bool IsStudentMainLocated() override { return _StudentMainFileLocated; }
+	bool IsStudentMainRunningNow() override;
 	bool IsEduProductRunning(LPCWSTR product) override;
 	bool CanStartEduHost(LPCWSTR product) override;
 	bool StartEduHost(LPCWSTR product) override;

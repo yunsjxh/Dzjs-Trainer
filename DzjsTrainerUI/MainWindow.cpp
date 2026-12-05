@@ -11513,20 +11513,23 @@ void MainWindow::ShowPowerMenu()
 
 void MainWindow::ShowEduMenu()
 {
-	// 极域这一项按工作线程刚刷新的 PID 判，不用界面缓存。OnUpdateStudentMainInfo
-	// 只在状态真的变了才推，而菜单是点下去那一刻现拼的：极域刚被拉起来、或者
-	// 刚被别的方式结束的那两三秒里，界面还是旧值，菜单就会给出反向的那一项 ——
-	// 明明在跑却只给「启动」，点下去等于再开一个实例。
+	// 判据一律现查进程，不读界面缓存，也不读 worker 上一次扫描留下的 PID。
+	// 那个 PID 是两秒前的结果：老师端刚把学生端拉起来、或者刚被别的方式结束，
+	// 这条菜单就会给出反的那一项 —— 明明在跑却只给「启动」，点下去等于再开
+	// 一个实例。
 	//
-	// 用户点过「结束」之后，进程还会被服务反复拉起来，这时候 PID 有值也不能
-	// 给「结束」：他已经结束过了，缺的是回来的入口。
+	// 用户点过「结束」之后，进程还会被服务反复拉起来，这时候进程在也不能给
+	// 「结束」：他已经结束过了，缺的是回来的入口。
 	const bool jiYuStopped = currentWorker && currentWorker->IsEduStopped(kJiYuProductName);
 	const bool hasJiYu = !jiYuStopped &&
-		(currentWorker ? currentWorker->GetStudentMainPid() > 4 : studentRunning);
+		(currentWorker ? currentWorker->IsStudentMainRunningNow() : studentRunning);
 	const bool jiYuLocated = hasJiYu || (currentWorker && currentWorker->IsStudentMainLocated());
 
 	// 结束和启动共用一个菜单。分成两个入口的话，用户得先自己判断「它现在算不算
 	// 在跑」才知道该点哪个，而这件事本来就是程序更清楚。
+	//
+	// 每条都带动词。「极域电子教室」「红蜘蛛」这种只有名字的条目，用户看不出
+	// 点下去是开还是关 —— 菜单里同时有在跑的和没在跑的产品时就更猜不出来。
 	std::vector<Md3MenuItem> items;
 	auto addItem = [&items](std::wstring label, UINT command, bool danger = false) {
 		Md3MenuItem item;
@@ -11544,36 +11547,28 @@ void MainWindow::ShowEduMenu()
 
 	int running = 0;
 	if (hasJiYu) {
-		addItem(L"\u6781\u57df\u7535\u5b50\u6559\u5ba4", CMD_END_JIYU);
+		addItem(L"\u7ed3\u675f\u6781\u57df\u7535\u5b50\u6559\u5ba4", CMD_END_JIYU, true);
 		++running;
 	}
 	for (int i = 0; i < kEduProductCount; ++i) {
 		const wchar_t* name = kEduProducts[i].name;
 		// 抑制中的这款不进「结束」这一半：进程还会间歇存在，但用户已经点过
-		// 结束了，他要的是「启动」。只看进程在不在会把它锁死在「只能结束」。
+		// 结束了，他要的是「启动」。
 		if (currentWorker && currentWorker->IsEduStopped(name)) continue;
 		const int count = currentWorker ? currentWorker->GetEduHostCountOf(name) : 0;
-		// 注入记录只说明「已经接管了几个」，不说明「跑没跑」。红蜘蛛的学生端
-		// 被守护进程拉起来之后，要等下一轮扫描才进记录，这十几秒里用户看得见
-		// 它在跑，菜单却只给「启动」——所以按进程本身再判一次。
-		const bool productRunning = count > 0 ||
-			(currentWorker && currentWorker->IsEduProductRunning(name));
-		if (!productRunning) continue;
-		std::wstring label = name;
+		if (!(currentWorker && currentWorker->IsEduProductRunning(name))) continue;
+		std::wstring label = L"\u7ed3\u675f" + std::wstring(name);
 		if (count > 1) label += L" \u00d7" + std::to_wstring(count);
-		addItem(label, CMD_END_EDU_BASE + i);
+		addItem(label, CMD_END_EDU_BASE + i, true);
 		++running;
 	}
 	// 只有一款在跑时，下面的「全部结束」和上面那条是同一件事，没必要占一行。
-	// 全部结束是不可逆的那一条，文字用强调色分出来。
 	if (running > 1) {
 		addSeparator();
-		addItem(L"\u5168\u90e8\u7ed3\u675f", CMD_END_ALL, true);
+		addItem(L"\u7ed3\u675f\u5168\u90e8\u7535\u5b50\u6559\u5ba4", CMD_END_ALL, true);
 	}
 
-	// 启动这一半只列「装过、现在没跑」的。极域那一条以前写「重启」，可它只在
-	// 极域没在跑的时候才出现，做的事也是把它拉起来 —— 叫重启会让用户以为
-	// 「切一下就好」，实际是重新起一个进程。
+	// 启动这一半只列「没在跑」的。
 	std::vector<int> startable;
 	// 抑制中即使路径没定位到也给「启动」：用户刚点过结束，得留一个回来的入口，
 	// Rerun 找不到 exe 会自己提示。
@@ -11591,7 +11586,7 @@ void MainWindow::ShowEduMenu()
 		addSeparator();
 		for (int command : startable) {
 			if (command == CMD_START_JIYU)
-				addItem(L"\u542f\u52a8\u7535\u5b50\u6559\u5ba4", command);
+				addItem(L"\u542f\u52a8\u6781\u57df\u7535\u5b50\u6559\u5ba4", command);
 			else
 				addItem(L"\u542f\u52a8" + std::wstring(kEduProducts[command - CMD_START_EDU_BASE].name), command);
 		}
@@ -12079,11 +12074,12 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 				break;
 			}
 			const bool killed = currentWorker->Kill();
-			// 结束之后停止自动接管：极域服务会把它拉起来，worker 看见了要收掉，
-			// 而不是注进去让界面两秒后变回「已连接」。
-			currentWorker->SetEduStopped(kJiYuProductName, true);
+			// 抑制只在真的结束了之后才设。没杀掉还压着自动接管，界面就会一直写
+			// 「未运行」，进程其实还在跑 —— 那是比「点了没用」更糟的结果。
+			// 极域带驱动自保，这一步失败是常事，得留一个能再点一次的状态。
+			if (killed) currentWorker->SetEduStopped(kJiYuProductName, true);
 			ShowFastTip(killed ? L"\u5df2\u7ed3\u675f\u6781\u57df\u7535\u5b50\u6559\u5ba4\uff0c\u4e0d\u4f1a\u518d\u81ea\u52a8\u63a5\u7ba1"
-				: L"\u7ed3\u675f\u6781\u57df\u7535\u5b50\u6559\u5ba4\u5931\u8d25\uff0c\u5df2\u505c\u6b62\u81ea\u52a8\u63a5\u7ba1\uff0c\u8be6\u89c1\u65e5\u5fd7");
+				: L"\u7ed3\u675f\u6781\u57df\u7535\u5b50\u6559\u5ba4\u5931\u8d25\uff0c\u8be6\u89c1\u65e5\u5fd7");
 		}
 		break;
 	case CMD_START_JIYU:
@@ -12116,13 +12112,15 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 		// 「没在跑」，那这一下就漏掉了唯一真在跑的那个。
 		if (currentWorker->GetStudentMainPid() > 4 && currentWorker->Kill()) any = true;
 		if (currentWorker->KillEduHosts(nullptr) > 0) any = true;
-		// 「全部结束」也按真结束处理：这几款教室都有守护或服务在拉，不压住的话
-		// 下一轮扫描又注进去，用户看到的是「点了全部结束，两秒后全回来了」。
-		currentWorker->SetEduStopped(nullptr, true);
-		// KillEduHosts 的返回值里混着连带清除的进程数，宿主本身可能还在盯梢。
-		// 这里按「还有没有活着的宿主」再判一次，别把「正在盯梢」报成「已结束」。
-		if (currentWorker->GetEduHostCount() > 0) lingering = true;
-		if (lingering) ShowFastTip(L"\u5df2\u7ed3\u675f\u7535\u5b50\u6559\u5ba4\uff0c\u4e0d\u518d\u81ea\u52a8\u63a5\u7ba1\uff0c\u5269\u4e0b\u7684\u5bbf\u4e3b\u9646\u7eed\u6536\u5c3e");
+		// 「还有没有活着的」按进程现查，别看注入记录：记录要等下一轮扫描才清。
+		// 极域那边看 PID 就够了，Kill 成功后会当场清 0。
+		if (currentWorker->GetStudentMainPid() > 4) lingering = true;
+		for (int i = 0; i < kEduProductCount && !lingering; ++i)
+			if (currentWorker->IsEduProductRunning(kEduProducts[i].name)) lingering = true;
+		// 「全部结束」也按真结束处理，但只在真的都结束了之后：还有宿主活着就
+		// 压住自动接管，界面会一直写「未运行」而进程还在。
+		if (!lingering) currentWorker->SetEduStopped(nullptr, true);
+		if (lingering) ShowFastTip(L"\u5df2\u7ed3\u675f\u7535\u5b50\u6559\u5ba4\uff0c\u5269\u4e0b\u7684\u5bbf\u4e3b\u9646\u7eed\u6536\u5c3e");
 		else ShowFastTip(any ? L"\u5df2\u7ed3\u675f\u7535\u5b50\u6559\u5ba4\uff0c\u4e0d\u4f1a\u518d\u81ea\u52a8\u63a5\u7ba1"
 			: L"\u6ca1\u6709\u53ef\u4ee5\u7ed3\u675f\u7684\u7535\u5b50\u6559\u5ba4");
 		break; }
@@ -12130,17 +12128,14 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 		if (command >= CMD_END_EDU_BASE && command < CMD_END_EDU_BASE + kEduProductCount) {
 			const wchar_t* product = kEduProducts[command - CMD_END_EDU_BASE].name;
 			const int killed = currentWorker ? currentWorker->KillEduHosts(product) : 0;
-			// 同极域：结束就压住自动接管。这款教室的守护进程会把它重新拉起来，
-			// 不压的话下一轮扫描又注进去，菜单里它转眼又出现。
-			if (currentWorker) currentWorker->SetEduStopped(product, true);
-			// 返回的 killed 是「这一轮清掉的进程数」，包含同目录、上游那些连带项；
-			// 宿主本身可能没死，已经转进盯梢。按它还活着报「已结束」，用户下次
-			// 打开菜单又看见它，比没反应更难解释。
+			// 同极域：压住自动接管只在真结束之后设。返回的 killed 是「这一轮清掉
+			// 的进程数」，包含同目录、上游那些连带项；宿主本身可能没死。
 			const bool alive = currentWorker && currentWorker->IsEduProductRunning(product);
+			if (currentWorker && !alive) currentWorker->SetEduStopped(product, true);
 			std::wstring tip;
-			if (alive) tip = L"\u5df2\u7ed3\u675f" + std::wstring(product) + L"\uff0c\u4e0d\u518d\u81ea\u52a8\u63a5\u7ba1\uff0c\u5269\u4e0b\u7684\u5bbf\u4e3b\u9646\u7eed\u6536\u5c3e";
+			if (alive) tip = L"\u7ed3\u675f" + std::wstring(product) + L"\u5931\u8d25\uff0c\u8fdb\u7a0b\u8fd8\u5728\uff0c\u8be6\u89c1\u65e5\u5fd7";
 			else if (killed > 0) tip = L"\u5df2\u7ed3\u675f" + std::wstring(product) + L"\uff0c\u4e0d\u4f1a\u518d\u81ea\u52a8\u63a5\u7ba1";
-			else tip = L"\u65e0\u6cd5\u7ed3\u675f" + std::wstring(product);
+			else tip = L"\u5df2\u7ed3\u675f" + std::wstring(product);
 			ShowFastTip(tip.c_str());
 			break;
 		}
@@ -12148,12 +12143,16 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 			const wchar_t* product = kEduProducts[command - CMD_START_EDU_BASE].name;
 			// 先解抑制再启动：抑制期间进程被反复收掉，CanStartEduHost 会因为
 			// 「还在跑」返回 false，那条判据是给「没跑也没接管」用的。
-			const bool stopped = currentWorker && currentWorker->IsEduStopped(product);
+			//
+			// 抑制中进程还在的话，StartEduHost 会说「已经在运行」什么也不做。
+			// 这种情况下用户要的本来也只是「别管它了」，提示别写成「无法启动」。
+			const bool alreadyRunning = currentWorker && currentWorker->IsEduProductRunning(product);
 			if (currentWorker) currentWorker->SetEduStopped(product, false);
-			const bool started = currentWorker &&
-				(currentWorker->StartEduHost(product) || (stopped && currentWorker->IsEduProductRunning(product)));
-			std::wstring tip = started ? (L"\u5df2\u542f\u52a8" + std::wstring(product) + L"\uff0c\u7a0d\u540e\u4f1a\u81ea\u52a8\u63a5\u7ba1")
-				: (L"\u65e0\u6cd5\u542f\u52a8" + std::wstring(product));
+			const bool started = currentWorker && currentWorker->StartEduHost(product);
+			std::wstring tip;
+			if (started) tip = L"\u5df2\u542f\u52a8" + std::wstring(product) + L"\uff0c\u7a0d\u540e\u4f1a\u81ea\u52a8\u63a5\u7ba1";
+			else if (alreadyRunning) tip = L"\u5df2\u6062\u590d\u81ea\u52a8\u63a5\u7ba1" + std::wstring(product);
+			else tip = L"\u65e0\u6cd5\u542f\u52a8" + std::wstring(product);
 			ShowFastTip(tip.c_str());
 			break;
 		}

@@ -34,6 +34,8 @@ PSYSTEM_PROCESSES current_system_process = NULL;
 // 文件名落盘（App.cpp 的 MakeStagedModuleName）。凡是按名字找模块的地方都
 // 从实际路径取，别再写死 DzjsTrainerHooks.dll。
 static std::wstring ModuleNameOf(LPCWSTR path);
+// 定义在下面（进程扫描那一块），RunResetPid 里判断「结束是否真的生效」要用。
+static bool IsProcessGone(DWORD pid);
 
 // 「用户结束了它，就别再让它回来」用的杀手。不写日志：这条路径每两秒跑一次，
 // 遇到服务或守护反复拉起目标时会刷屏，压制过程看界面状态和那条限流的
@@ -479,19 +481,35 @@ void TrainerWorkerInternal::RunResetPid()
 		// PID 保持 0：这是「受控宿主」，我们并没有注入它。填上 PID 会让界面按
 		// 「已连接」来画，而实际情况是它正在被反复收掉。
 		if (_UserStopJiYu) {
-			if (_StudentMainPid != 0) {
-				_StudentMainPid = 0;
+			// 杀成功才清 PID。杀不掉（极域带驱动自保，这一步失败是常事）就留着
+			// PID —— 界面按「已控制 / 无法控制」画，总比写「未运行」而进程还在跑
+			// 强。菜单那边由抑制状态单独判，不受 PID 影响。
+			const bool gone = KillQuietly(newPid) || IsProcessGone(newPid);
+			if (gone) {
+				if (_StudentMainPid != 0) {
+					_StudentMainPid = 0;
+					_VirusInstalled = false;
+					_StudentMainControlled = false;
+					_ControlHandshakeAttempts = 0;
+					UpdateState();
+					UpdateStudentMainInfo(false);
+				}
+			}
+			else if (_StudentMainPid != newPid) {
+				_StudentMainPid = newPid;
 				_VirusInstalled = false;
 				_StudentMainControlled = false;
 				_ControlHandshakeAttempts = 0;
 				UpdateState();
 				UpdateStudentMainInfo(false);
 			}
-			KillQuietly(newPid);
 			const ULONGLONG stoppedAt = GetTickCount64();
 			if (stoppedAt - _LastJiYuStopLog > 30000) {
 				_LastJiYuStopLog = stoppedAt;
-				currentLogger->LogWarn(L"极域 [PID %lu] 又被拉起，按结束要求继续收", newPid);
+				if (gone)
+					currentLogger->LogWarn(L"极域 [PID %lu] 又被拉起，按结束要求继续收", newPid);
+				else
+					currentLogger->LogError(L"极域 [PID %lu] 又被拉起但结束失败（多半被驱动保护），仍按结束要求重试", newPid);
 			}
 		}
 		else if (_StudentMainPid != newPid)
@@ -1755,7 +1773,11 @@ void TrainerWorkerInternal::RunEduCompatInject()
 			// 这里和盯梢是两套机制 —— 盯梢有期限（安静 90 秒就收工），这个
 			// 状态一直保留到用户点「启动」。
 			if (_UserStopProducts.find(product) != _UserStopProducts.end()) {
-				KillQuietly(pid);
+				// 盯梢还在跑的话让它收：它连着服务、守护、同目录的连带进程一起
+				// 处理，比这里单杀一个干净。两边都动手只是把同一件事做两遍。
+				const bool watched = _EduKillWatchActive &&
+					(_EduKillWatchProduct.empty() || _wcsicmp(_EduKillWatchProduct.c_str(), product) == 0);
+				if (!watched) KillQuietly(pid);
 				const ULONGLONG stopLogAt = GetTickCount64();
 				auto logged = _LastEduStopLog.find(product);
 				if (logged == _LastEduStopLog.end() || stopLogAt - logged->second > 30000) {
@@ -2673,12 +2695,48 @@ int TrainerWorkerInternal::GetEduHostCountOf(LPCWSTR product)
 // 菜单据此决定「结束」这一条要不要出现。注入记录为空不代表没在跑：学生端
 // 刚被守护进程拉起来的那十来秒里就是这种状态，用户看得见它在跑，菜单里却
 // 只有「启动」，点哪都不对。
+//
+// 判据反过来：先看进程，记录只是兜底。记录不清理的窗口期（宿主被杀、下一轮
+// 扫描还没轮到）里，只看记录会让菜单一直给「结束」，点下去什么也不会发生。
 bool TrainerWorkerInternal::IsEduProductRunning(LPCWSTR product)
 {
 	const EduProduct* item = FindEduProduct(product);
 	if (item == nullptr) return false;
-	if (GetEduHostCountOf(product) > 0) return true;
-	return AnyProductHostRunning(*item);
+	if (AnyProductHostRunning(*item)) return true;
+	// 进程名或目录对不上产品表（用户装了别的版本、绿色版解压到别处）时，
+	// 注入记录是唯一线索，但那条记录的 PID 得还活着才算。
+	for (const auto& host : _CustomInjected) {
+		if (host.product.empty() || _wcsicmp(host.product.c_str(), product) != 0) continue;
+		if (!IsProcessGone(host.pid)) return true;
+	}
+	return false;
+}
+
+// 极域的「现在在不在跑」，同样是一次现查。GET 的那个 PID 是两秒前扫出来的：
+// 老师端刚拉起学生端、或者刚被结束掉，菜单都会拿旧值给出反的那一项。
+//
+// 判据和 LocateStudentMain 一致 —— StudentMain.exe 这个名字不唯一，同目录
+// 没有 LibTDMaster.dll 的是别的程序。
+bool TrainerWorkerInternal::IsStudentMainRunningNow()
+{
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snapshot == INVALID_HANDLE_VALUE) return false;
+	bool running = false;
+	PROCESSENTRY32W entry{};
+	entry.dwSize = sizeof(entry);
+	for (BOOL ok = Process32FirstW(snapshot, &entry); ok; ok = Process32NextW(snapshot, &entry)) {
+		if (entry.th32ProcessID <= 4) continue;
+		if (_wcsicmp(entry.szExeFile, L"StudentMain.exe") != 0) continue;
+		std::wstring path;
+		if (!QueryProcessImagePath(entry.th32ProcessID, &path)) continue;
+		const size_t slash = path.find_last_of(L"\\/");
+		if (slash == std::wstring::npos || slash < 3) continue;
+		if (!PathFileExistsW((path.substr(0, slash) + L"\\LibTDMaster.dll").c_str())) continue;
+		running = true;
+		break;
+	}
+	CloseHandle(snapshot);
+	return running;
 }
 
 std::wstring TrainerWorkerInternal::GetEduPendingSummary()
