@@ -107,6 +107,18 @@ public:
 	virtual bool CanStartEduHost(LPCWSTR product) { return false; }
 	// 「启动」某款教室（product 为空表示全部），返回是否真的发起了启动动作。
 	virtual bool StartEduHost(LPCWSTR product) { return false; }
+	// 用户在「电子教室操作」里点了结束/启动。stopped 为 true 时，worker 停止
+	// 对这款教室的自动接管，并且它被服务或守护重新拉起来就再收一次；直到用户
+	// 点「启动」才恢复。product 为空表示全部（含极域）。
+	//
+	// 没有这个状态时，「结束」只杀一次进程：极域两秒后被 RunResetPid 重新找到
+	// 注进去，其他教室被守护拉起来下一轮扫描又接管，界面上瞬间回到「已连接」，
+	// 用户点的那一下等于没点。
+	virtual void SetEduStopped(LPCWSTR product, bool stopped) {}
+	// 这款教室是不是处于「用户要求结束、不自动接管」的状态。菜单据此把它的
+	// 「结束」藏起来、把「启动」放出来 —— 抑制期间进程还会间歇存在，只看
+	// 进程在不在就会卡在「只能结束、启动不了」。
+	virtual bool IsEduStopped(LPCWSTR product) { return false; }
 	// 让已注入的电子教室宿主重读 ini。界面上改了显示相关开关（信息流保护、
 	// 允许监看）之后调用，否则要等宿主重启或者下一次保存设置才生效。
 	virtual void SyncCustomHosts() {}
@@ -159,6 +171,8 @@ public:
 	bool IsEduProductRunning(LPCWSTR product) override;
 	bool CanStartEduHost(LPCWSTR product) override;
 	bool StartEduHost(LPCWSTR product) override;
+	void SetEduStopped(LPCWSTR product, bool stopped) override;
+	bool IsEduStopped(LPCWSTR product) override;
 	void SyncCustomHosts() override;
 
 	// 扫描 EduProducts.h 里登记的学生端进程，命中就按通用宿主注入。
@@ -246,6 +260,15 @@ private:
 	ULONGLONG _EduKillWatchDeadline = 0;             // 安静这么久就收工
 	ULONGLONG _EduKillWatchHardDeadline = 0;         // 再能拉也不超过这个点
 	int _EduKillWatchRounds = 0;
+	// 用户点了「结束」之后不再自动接管的目标。极域单独一个开关（它不在产品
+	// 表里），其他教室按产品名记。启动对应产品、或者重启程序时清掉。
+	//
+	// 这些状态下 worker 会继续收被拉起来的进程，日志按 30 秒限流：守护进程
+	// 每几秒拉一次的话，不限流会把日志刷成一片。
+	bool _UserStopJiYu = false;
+	ULONGLONG _LastJiYuStopLog = 0;
+	std::set<std::wstring> _UserStopProducts;
+	std::map<std::wstring, ULONGLONG> _LastEduStopLog;
 	// 64 位注入助手的等待上限。手动注入时用户知道自己在等，给足 40 秒；
 	// 自动扫描是后台行为，卡住的是界面线程，所以压到几秒就放弃、下一轮再试。
 	DWORD _Injector64TimeoutMs = 40000;

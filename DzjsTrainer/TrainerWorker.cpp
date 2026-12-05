@@ -35,6 +35,27 @@ PSYSTEM_PROCESSES current_system_process = NULL;
 // 从实际路径取，别再写死 DzjsTrainerHooks.dll。
 static std::wstring ModuleNameOf(LPCWSTR path);
 
+// 「用户结束了它，就别再让它回来」用的杀手。不写日志：这条路径每两秒跑一次，
+// 遇到服务或守护反复拉起目标时会刷屏，压制过程看界面状态和那条限流的
+// 「被重新拉起」日志就够了。
+static bool KillQuietly(DWORD pid)
+{
+	if (pid <= 4) return false;
+	HANDLE process = nullptr;
+	if (!NT_SUCCESS(MOpenProcessNt(pid, &process)) || process == nullptr) {
+		NTSTATUS ignored = 0;
+		return XDriverLoaded() && KForceKill(pid, &ignored) != FALSE;
+	}
+	const NTSTATUS status = MTerminateProcessNt(0, process);
+	CloseHandle(process);
+	if (NT_SUCCESS(status)) return true;
+	if (status == STATUS_ACCESS_DENIED) {
+		NTSTATUS ignored = 0;
+		return XDriverLoaded() && KForceKill(pid, &ignored) != FALSE;
+	}
+	return false;
+}
+
 TrainerWorkerInternal::TrainerWorkerInternal()
 {
 	currentTrainerWorker = this;
@@ -451,7 +472,29 @@ void TrainerWorkerInternal::RunResetPid()
 	DWORD newPid = 0;
 	if (LocateStudentMain(&newPid)) { //找到极域
 
-		if (_StudentMainPid != newPid)
+		// 用户点过「结束」，这条线就不再接管了。极域的服务或教师端会把它重新
+		// 拉起来，所以看见了要收掉而不是注进去 —— 否则两秒后界面又写「已连接」，
+		// 用户点的那一下等于没点。
+		//
+		// PID 保持 0：这是「受控宿主」，我们并没有注入它。填上 PID 会让界面按
+		// 「已连接」来画，而实际情况是它正在被反复收掉。
+		if (_UserStopJiYu) {
+			if (_StudentMainPid != 0) {
+				_StudentMainPid = 0;
+				_VirusInstalled = false;
+				_StudentMainControlled = false;
+				_ControlHandshakeAttempts = 0;
+				UpdateState();
+				UpdateStudentMainInfo(false);
+			}
+			KillQuietly(newPid);
+			const ULONGLONG stoppedAt = GetTickCount64();
+			if (stoppedAt - _LastJiYuStopLog > 30000) {
+				_LastJiYuStopLog = stoppedAt;
+				currentLogger->LogWarn(L"极域 [PID %lu] 又被拉起，按结束要求继续收", newPid);
+			}
+		}
+		else if (_StudentMainPid != newPid)
 		{
 			_StudentMainPid = newPid;
 			_VirusInstalled = false;
@@ -1657,7 +1700,9 @@ void TrainerWorkerInternal::RunEduCompatInject()
 		NotifyEduHosts();
 	}
 
-	if (!_EduCompatEnabled) return;
+	// 自动接管关着的时候也照样往下扫：下面「用户结束过」那条清理是另一件事，
+	// 关掉自动接管不等于放任被守护拉起来的进程继续跑。真正的注入在扫描循环里
+	// 按 _EduCompatEnabled 单独拦。
 
 	// 这一轮跑在界面线程上：注入助手等不到就得放弃，下一轮再来。40 秒那个上限
 	// 是给手动注入用的（用户知道自己在等），放在这里会把窗口钉住几十秒。
@@ -1705,6 +1750,24 @@ void TrainerWorkerInternal::RunEduCompatInject()
 			if (!QueryProcessImagePath(pid, &path)) continue;
 			const wchar_t* product = EduCompatMatch(entry.szExeFile, path.c_str());
 			if (!product) continue;
+
+			// 用户点过「结束」的这款教室：又冒出来的进程要收掉，不是接管。
+			// 这里和盯梢是两套机制 —— 盯梢有期限（安静 90 秒就收工），这个
+			// 状态一直保留到用户点「启动」。
+			if (_UserStopProducts.find(product) != _UserStopProducts.end()) {
+				KillQuietly(pid);
+				const ULONGLONG stopLogAt = GetTickCount64();
+				auto logged = _LastEduStopLog.find(product);
+				if (logged == _LastEduStopLog.end() || stopLogAt - logged->second > 30000) {
+					_LastEduStopLog[product] = stopLogAt;
+					currentLogger->LogWarn(L"[%s] %s [PID %lu] 又被拉起，按结束要求收掉",
+						product, entry.szExeFile, pid);
+				}
+				continue;
+			}
+
+			// 自动接管关着：只做上面的清理，不再往下注入。
+			if (!_EduCompatEnabled) continue;
 
 			// 这款刚被「结束」过，正在盯梢：又冒出来的进程是要收掉的，不是要
 			// 接管的。注进去等于自己跟自己的清理动作对着干。
@@ -2624,6 +2687,8 @@ std::wstring TrainerWorkerInternal::GetEduPendingSummary()
 	int products = 0;
 	for (int i = 0; i < kEduProductCount; ++i) {
 		if (GetEduHostCountOf(kEduProducts[i].name) > 0) continue;  // 已接管的走另一档
+		// 用户点过「结束」的：进程在跑也不算「待接管」，它正被反复收掉。
+		if (_UserStopProducts.find(kEduProducts[i].name) != _UserStopProducts.end()) continue;
 		if (!AnyProductHostRunning(kEduProducts[i])) continue;
 		if (products > 0) text += L"、";
 		text += kEduProducts[i].name;
@@ -2744,6 +2809,53 @@ bool TrainerWorkerInternal::StartEduHost(LPCWSTR product)
 	return acted;
 }
 
+void TrainerWorkerInternal::SetEduStopped(LPCWSTR product, bool stopped)
+{
+	const bool all = (product == nullptr || product[0] == L'\0');
+	const bool jiYu = all || _wcsicmp(product, kJiYuProductName) == 0;
+
+	if (jiYu && _UserStopJiYu != stopped) {
+		_UserStopJiYu = stopped;
+		_LastJiYuStopLog = 0;
+		currentLogger->LogInfo(L"极域电子教室：%s自动接管",
+			stopped ? L"用户已结束，停止" : L"用户要求启动，恢复");
+	}
+
+	if (all) {
+		_UserStopProducts.clear();
+		_LastEduStopLog.clear();
+		if (stopped) {
+			for (int i = 0; i < kEduProductCount; ++i)
+				_UserStopProducts.insert(kEduProducts[i].name);
+			currentLogger->LogInfo(L"全部电子教室：用户已结束，停止自动接管");
+		}
+	}
+	else if (!jiYu) {
+		if (stopped) {
+			if (_UserStopProducts.insert(product).second) {
+				_LastEduStopLog.erase(product);
+				currentLogger->LogInfo(L"[%s]：用户已结束，停止自动接管", product);
+			}
+		}
+		else if (_UserStopProducts.erase(product) > 0) {
+			_LastEduStopLog.erase(product);
+			currentLogger->LogInfo(L"[%s]：用户要求启动，恢复自动接管", product);
+		}
+	}
+
+	// 抑制之后「待接管」那一档就不该再出现了，卡片要跟着改口。
+	NotifyEduHosts();
+	UpdateState();
+}
+
+bool TrainerWorkerInternal::IsEduStopped(LPCWSTR product)
+{
+	if (product == nullptr || product[0] == L'\0')
+		return _UserStopJiYu || !_UserStopProducts.empty();
+	if (_wcsicmp(product, kJiYuProductName) == 0) return _UserStopJiYu;
+	return _UserStopProducts.find(product) != _UserStopProducts.end();
+}
+
 void TrainerWorkerInternal::SetEduCompatAutoInject(bool enabled)
 {
 	if (_EduCompatEnabled == enabled) return;
@@ -2752,6 +2864,13 @@ void TrainerWorkerInternal::SetEduCompatAutoInject(bool enabled)
 	_LastEduCompatScan = 0;
 	// 关掉时把失败记录清空：重新打开后应该立刻重试，而不是接着压 10 分钟。
 	if (enabled) _EduInjectBlocked.clear();
+	// 重新打开自动接管等于「全部恢复」：之前逐款点过的「结束」不该在这个时候
+	// 继续拦着，否则界面开关是开的、进程却不接管，只能靠菜单一个个点回来。
+	if (enabled) {
+		_UserStopJiYu = false;
+		_UserStopProducts.clear();
+		_LastEduStopLog.clear();
+	}
 	currentLogger->LogInfo(L"EduCompat autoInject=%d（界面切换）", _EduCompatEnabled ? 1 : 0);
 }
 

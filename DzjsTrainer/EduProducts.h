@@ -107,6 +107,11 @@ static const EduProduct kEduProducts[] = {
 
 static const int kEduProductCount = _countof(kEduProducts);
 
+// 极域不在上面这张表里：它的注入、握手、PID 全绑在一条写死的线上。但「结束
+// 之后不要再接管」这件事两边是同一个语义，界面上也用同一个名字找它，所以给
+// 它一个和产品名同级的键。
+static const wchar_t* const kJiYuProductName = L"极域电子教室";
+
 inline bool EduPathContainsNoCase(const wchar_t* haystack, const wchar_t* needle)
 {
 	if (!haystack || !needle || !*needle) return false;
