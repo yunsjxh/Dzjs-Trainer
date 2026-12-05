@@ -4073,7 +4073,10 @@ static bool VEduShowMenuAt(HWND hWnd, POINT pt)
 	}
 
 	// 菜单要挂在当前前台窗口上，不然点空白处不消失。
-	SetForegroundWindow(hWnd);
+	// 走直通版本：hkSetForegroundWindow 对「窗口化且没记录成全屏」的窗口直接
+	// 回 TRUE 不执行，菜单会因为抢不到前台而关不掉。
+	if (raSetForegroundWindow) raSetForegroundWindow(hWnd);
+	else SetForegroundWindow(hWnd);
 	const ULONGLONG t0 = GetTickCount64();
 	const int cmd = TrackPopupMenu(g_eduMenu,
 		TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
@@ -4171,11 +4174,16 @@ static void VEduRequestClose(HWND hWnd)
 	// 只给紧接着的那一次 SC_CLOSE 用，取走即清。
 	InterlockedExchangePointer(&g_eduCloseConfirmed, hWnd);
 	const bool sameThread = GetWindowThreadProcessId(hWnd, nullptr) == GetCurrentThreadId();
-	if (sameThread) SendMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
-	else PostMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
-	// 宿主完全不接这个命令时再补一条 WM_CLOSE。两步都发过还活着就只记日志，
-	// 不再往下强拆 —— 那是别人的窗口，硬 DestroyWindow 只会把宿主带崩。
-	if (IsWindow(hWnd)) PostMessageW(hWnd, WM_CLOSE, 0, 0);
+	if (sameThread) {
+		SendMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+		// 同线程拿得到结果：宿主不接这条命令，窗口才还在，这时候补一条 WM_CLOSE。
+		if (IsWindow(hWnd)) PostMessageW(hWnd, WM_CLOSE, 0, 0);
+	} else {
+		// 跨线程只能投递，投出去就看不到结果，也别紧跟着补 WM_CLOSE：两条消息
+		// 排进同一个队列，宿主在自己的确认框里点「否」时窗口还活着，那条
+		// WM_CLOSE 照样把它关掉 —— 用户选了否却被关，比「点了没动静」更难解释。
+		PostMessageW(hWnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+	}
 	VDebugLog(L"close request hwnd=%p class=%s sameThread=%d alive=%d",
 		hWnd, cls[0] ? cls : L"-", sameThread ? 1 : 0, IsWindow(hWnd) ? 1 : 0);
 }
@@ -4203,9 +4211,18 @@ static void VEduMenuCommand(HWND hWnd, int cmd)
 		const int pct = cmd - kEduMenuSizeBase;
 		WCHAR cls[48];
 		VEduClassNameOf(hWnd, cls, _countof(cls));
+		// 先记成窗口化。记录还停在全屏的话，钩子和巡查都会放行宿主的下一次
+		// 保活撑满 —— 用户点完 70%，一秒后窗口又铺回去，看上去就是「调大小
+		// 没用」。VEduToggleFullScreen 切窗口时也是先改记录再缩窗口。
+		VEduSetMode(hWnd, kEduModeWindowed);
 		// 按窗口类记住这个百分比，下次广播新建窗口时直接沿用。
 		VEduRememberPercent(cls, pct);
-		if (IsZoomed(hWnd)) ShowWindow(hWnd, SW_RESTORE);
+		// 直通版本：这条 ShowWindow 是我们自己的动作，走钩子会被全屏判据
+		// 当成宿主的新请求，多问一句「请求铺满整个屏幕」。
+		if (IsZoomed(hWnd)) {
+			if (faShowWindow) faShowWindow(hWnd, SW_RESTORE);
+			else ShowWindow(hWnd, SW_RESTORE);
+		}
 		int x = 0, y = 0, cx = 0, cy = 0;
 		VEduWindowedRect(hWnd, x, y, cx, cy);
 		VEduEnsureResizable(hWnd);
@@ -4214,6 +4231,9 @@ static void VEduMenuCommand(HWND hWnd, int cmd)
 			raSetWindowPos(hWnd, NULL, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
 		VEduTrackWindow(hWnd, cx, cy);
 		VEduSetPinnedRect(hWnd, x, y, cx, cy);
+		// 从全屏切到小窗，宿主按全屏装的那套鼠标键盘钩子还挂着：点桌面、点
+		// 任务栏一律没反应，屏幕上却找不到挡着的东西。和缩窗口那条路一样，摘掉。
+		VReleaseBlockingInputHooks();
 		PostMessageW(hWnd, VEduFitChildMsg(), 0, 0);
 		VDebugLog(L"menu size hwnd=%p pct=%d -> %dx%d", hWnd, pct, cx, cy);
 	}
