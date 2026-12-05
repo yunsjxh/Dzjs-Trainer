@@ -2,6 +2,21 @@
 
 Notable changes in each Dzjs Trainer release.
 
+## [1.0.7.6] - 2026-12-05
+
+Installing over a classroom client that still had the old hooks DLL mapped failed:
+the file is locked as an image section, so the copy never landed and the app stayed
+unprotected. The embedded DLL is now staged under a random name in the install
+directory, and every module lookup follows the actual path.
+
+### Fixed
+
+- Overwriting the embedded hooks DLL failed whenever a classroom process still had
+  it loaded. The DLL is now written under a random name instead.
+- Remote cleanup and unload looked the module up by a hard-coded name; they now take
+  the name from the staged path.
+- Uninstall left renamed modules behind on disk.
+
 ## [1.0.7.5] - 2026-12-05
 
 Transitional release: bug fixes only, no interface changes. 1.0.7.1 can be installed over directly.
