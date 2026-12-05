@@ -2565,11 +2565,19 @@ int TrainerWorkerInternal::KillEduHosts(LPCWSTR product)
 	// 注入记录按「进程还在不在」收尾：连带的进程被清掉之后，宿主多半也没了。
 	// TerminateProcess 成功到进程真的消失之间有空档，等一下再判，否则成功的会被
 	// 记成失败。
+	//
+	// 等待预算所有目标共用。以前每个目标各等 1.5 秒，三款教室六个进程最坏九秒，
+	// 而这段代码跑在界面线程上 —— 用户看到的是「点了没反应」，然后一堆状态突然
+	// 跳出来。被杀进程一般几十毫秒内就消失，没消失的那个交给下一轮
+	// RunEduCompatInject 清记录，界面晚两秒刷新可以接受。
+	const ULONGLONG killWaitDeadline = GetTickCount64() + 600;
 	int removed = 0;
 	for (auto it = _CustomInjected.begin(); it != _CustomInjected.end(); ) {
 		if (it->product.empty()) { ++it; continue; }
 		if (!all && _wcsicmp(it->product.c_str(), product) != 0) { ++it; continue; }
-		if (IsProcessGone(it->pid) || WaitProcessGone(it->pid, 1500)) {
+		const ULONGLONG now2 = GetTickCount64();
+		const DWORD waitLeft = now2 < killWaitDeadline ? static_cast<DWORD>(killWaitDeadline - now2) : 0;
+		if (IsProcessGone(it->pid) || (waitLeft > 0 && WaitProcessGone(it->pid, waitLeft))) {
 			currentLogger->LogInfo(L"已结束电子教室 %s [PID %lu]", it->name.c_str(), it->pid);
 			it = _CustomInjected.erase(it);
 			++removed;
