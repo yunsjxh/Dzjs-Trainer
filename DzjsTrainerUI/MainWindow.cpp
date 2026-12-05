@@ -309,10 +309,10 @@ struct AboutCreditRow {
 	const wchar_t* url;
 };
 const AboutCreditRow kAboutCredits[kAboutCreditCount] = {
-	{ L"Ksword 卡利剑", L"源码可见的 ARK 工具，这一档里最强的一个", L"https://github.com/KSwordDEV/KSword" },
-	{ L"机房抗联", L"他们其他成员的作品，也给这个项目带来过不少思路", L"https://clra.woen.pics/" },
+	{ L"Ksword 卡利剑", L"源码可见的 ARK 工具", L"https://github.com/KSwordDEV/KSword" },
+	{ L"机房抗联", L"感谢其他成员的作品为本项目提供思路", L"https://clra.woen.pics/" },
 	{ L"JiyuKiller2", L"朋友写的同类项目", L"https://github.com/111111edf/JiyuKiller2" },
-	{ L"电子教室终结者", L"初代，把我领进这件事的引路人", L"https://dzjszjz.nkxingxh.top/" },
+	{ L"电子教室终结者", L"最早启发本项目的同类工具", L"https://dzjszjz.nkxingxh.top/" },
 };
 // 「赞助者」页的两颗按钮。它原来是一个只读弹层，弹层拆掉后编号沿用，
 // 免得和页面上其它 id 撞。
