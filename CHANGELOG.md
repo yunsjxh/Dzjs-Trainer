@@ -1,18 +1,17 @@
 # Changelog
 
-All notable changes to Dzjs Trainer are documented in this file.
+Notable changes in each Dzjs Trainer release.
 
 ## [1.0.7] - 2026-11-29
 
 ### Added
 
-- A classroom broadcast opens as a normal window: a title bar of our own with minimize, full
-  screen and close, edges you can drag, and the size you leave it at is kept.
-- The windowed picture scales to the window instead of being cropped, for hosts that paint the
-  frame themselves and for those that blit it.
-- Right-clicking a broadcast gives one menu: full screen, always on top, window size in percent,
-  close and help.
-- Closing a broadcast asks first, and says the window cannot be brought back afterwards.
+- Broadcasts open in a resizable window and remember its size. The custom title bar offers
+  minimize, full screen, and close controls.
+- The full picture scales to fit the window for hosts that paint or blit frames.
+- Right-click a broadcast for full screen, always on top, window size as a percentage, close,
+  and help.
+- A confirmation explains that the broadcast window cannot reopen once closed.
 
 ### Changed
 

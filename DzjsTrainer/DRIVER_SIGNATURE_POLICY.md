@@ -1,9 +1,8 @@
 # Driver signature allowlist
 
-Before DzjsTrainer asks the Service Control Manager to start a kernel driver,
-the user-mode loader validates the file with `WinVerifyTrust`. Embedded
-Authenticode signatures are checked first; installed Windows catalogs are used
-as a fallback for catalog-only drivers.
+The user-mode loader calls `WinVerifyTrust` before DzjsTrainer asks the Service
+Control Manager to start a kernel driver. It checks embedded Authenticode
+signatures first and uses installed Windows catalogs for catalog-only drivers.
 
 A driver is normally accepted only when both conditions are true:
 

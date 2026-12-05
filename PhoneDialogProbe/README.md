@@ -4,11 +4,11 @@
 WinForms phone dialog. It records newly created or changed top-level windows and
 their child controls to `%TEMP%\\PhoneDialogProbe-<pid>.log`.
 
-It has no validation-changing behavior and does not authorize process termination.
-The log identifies the WinForms window, the input control, and the sequence of UI
-state changes so the managed validation method can be observed in an isolated test
-environment. Keep the sample inside a disposable VM and deny it administrative
-rights while collecting traces with Process Monitor/API Monitor.
+The probe leaves validation unchanged and does not authorize terminating
+processes. Its log identifies the WinForms window, the input control, and the
+order of UI state changes for isolated observation of managed validation.
+Run the sample without administrator rights in a disposable VM while collecting
+traces with Process Monitor/API Monitor.
 
 Build for the target architecture:
 
