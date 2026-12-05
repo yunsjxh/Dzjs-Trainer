@@ -263,7 +263,7 @@ private:
 	// 交互元素比早期多得多（导航 10 + 页面按钮 + 诊断列表行），留够槽位。
 	// 原来 80 个槽，restoreTeacherView(81) 和 superTopMost(80) 已经越界。
 	// 弹窗越来越多，槽位跟着扩；索引不做边界检查，加 id 时记得同步这里。
-	std::array<float, 144> hoverProgress{};
+	std::array<float, 152> hoverProgress{};
 	// 开关滑块的插值位置（0=关，1=开）。防护策略 7 个、高级配置 6 个，
 	// 两页分槽（0-7 / 8-15），否则翻页时滑块会串味。
 	std::array<float, 24> toggleMotion{};
@@ -383,7 +383,7 @@ private:
 	RECT networkProjectRect{};
 	RECT aboutUpdateRect{};
 	RECT aboutFeedbackRect{};
-	RECT aboutCreditRects[4]{};
+	RECT aboutCreditRects[5]{};
 	RECT aboutExitRect{};
 	HWND aboutExitButton = nullptr;
 	RECT teacherLaunchRect{};

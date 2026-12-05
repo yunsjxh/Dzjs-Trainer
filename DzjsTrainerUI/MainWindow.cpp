@@ -297,18 +297,19 @@ constexpr int kFeedbackSubmit = 129;
 constexpr int kAboutFeedback = 130;
 // 总览页的五颗快捷卡。原来占 10..14，侧栏加上「赞助者」变成 11 项后，
 // 导航序号 10 和第一颗快捷卡撞号，键盘走 TargetRect 会取到错的矩形，
-// 于是整组挪到 139..143（hoverProgress 一共 144 格，正好塞得下）。
-constexpr int kOverviewActionFirst = 139;
-// 关于页「致谢」里的四条，点一下打开项目主页。占 hoverProgress 的 135..138。
+// 于是整组挪到 140..144（致谢加到五行后，135..139 归致谢）。
+constexpr int kOverviewActionFirst = 140;
+// 关于页「致谢」里的五行，点一下打开项目主页。占 hoverProgress 的 135..139。
 constexpr int kAboutCreditFirst = 135;
-constexpr int kAboutCreditCount = 4;
-// 顺序即展示顺序：都是记人情的地方，不按字母排。
+constexpr int kAboutCreditCount = 5;
+// 顺序即展示顺序：都是记人情的地方，不按字母排。上游排在最前。
 struct AboutCreditRow {
 	const wchar_t* name;
 	const wchar_t* note;
 	const wchar_t* url;
 };
 const AboutCreditRow kAboutCredits[kAboutCreditCount] = {
+	{ L"JiYu Trainer", L"本项目的上游，原作者 快乐的梦鱼", L"https://github.com/imengyu/JiYuTrainer" },
 	{ L"Ksword 卡利剑", L"源码可见的 ARK 工具", L"https://github.com/KSwordDEV/KSword" },
 	{ L"机房抗联", L"感谢其他成员的作品为本项目提供思路", L"https://clra.woen.pics/" },
 	{ L"JiyuKiller2", L"朋友写的同类项目", L"https://github.com/111111edf/JiyuKiller2" },
@@ -7068,16 +7069,18 @@ void MainWindow::PaintAbout(Graphics& g, int width, int height, int offsetY)
 	Text(g, L"\u4f7f\u7528\u63d0\u793a", x + 64, y + 398, 120, 22, 12, FontStyleBold, C(darkMode, 91, 66, 0, 255, 220, 141));
 	Text(g, L"\u8bf7\u4ec5\u5728\u5408\u6cd5\u3001\u6388\u6743\u7684\u73af\u5883\u4e2d\u4f7f\u7528\uff0c\u64cd\u4f5c\u524d\u8bf7\u9605\u8bfb\u5e2e\u52a9\u548c\u5f53\u524d\u65e5\u5fd7\u3002", x + 64, y + 424, w - 128, 22, 11, FontStyleRegular, C(darkMode, 91, 70, 20, 232, 211, 162));
 
-	// 致谢：四个项目各一行，点名字开主页。名字和说明分成两列，
+	// 致谢：五个项目各一行，点名字开主页。名字和说明分成两列，
 	// 中文名长短差得多，跟着名字走会参差不齐。
+	// 五行比四行多占 10px，卡高 122→130、行距 20→18，卡底落在 y+588，
+	// 给 y+590 起的「退出软件」留出两像素距离。
 	const Color creditPrimary = C(darkMode, 0, 107, 95, 130, 213, 199);
-	FillRound(g, RectF(x + 42, y + 458, w - 84, 122), 12, surface);
+	FillRound(g, RectF(x + 42, y + 458, w - 84, 130), 12, surface);
 	Text(g, L"致谢", x + 64, y + 466, 120, 22, 12, FontStyleBold, titleColor);
 	for (int i = 0; i < kAboutCreditCount; ++i) {
-		const float rowY = y + 496.0f + i * 20.0f;
+		const float rowY = y + 492.0f + i * 18.0f;
 		const bool hot = hoverTarget == kAboutCreditFirst + i || focusTarget == kAboutCreditFirst + i;
-		aboutCreditRects[i] = { static_cast<LONG>(x + 42), static_cast<LONG>(rowY - 3),
-			static_cast<LONG>(x + w - 42), static_cast<LONG>(rowY + 17) };
+		aboutCreditRects[i] = { static_cast<LONG>(x + 42), static_cast<LONG>(rowY - 2),
+			static_cast<LONG>(x + w - 42), static_cast<LONG>(rowY + 16) };
 		TextSingleLine(g, kAboutCredits[i].name, x + 64, rowY, 150, 18, 11, FontStyleBold,
 			hot ? creditPrimary : titleColor);
 		TextSingleLine(g, kAboutCredits[i].note, x + 214, rowY, w - 256, 18, 11, FontStyleRegular,
@@ -9368,7 +9371,7 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case 5: case 6: case 7: case 8: case 9: case 10:
 		found = navRects[target];
 		break;
-	case kOverviewActionFirst: case 140: case 141: case 142: case 143:
+	case kOverviewActionFirst: case 141: case 142: case 143: case 144:
 		found = actionRects[target - kOverviewActionFirst];
 		break;
 	case 20: case 21: case 22: case 23: case 24: case 25: case 26:
@@ -9402,7 +9405,7 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case 73: found = aboutExitRect; break;
 	case 74: found = aboutUpdateRect; break;
 	case kAboutFeedback: found = aboutFeedbackRect; break;
-	case kAboutCreditFirst: case 136: case 137: case 138:
+	case kAboutCreditFirst: case 136: case 137: case 138: case 139:
 		found = aboutCreditRects[target - kAboutCreditFirst];
 		break;
 	case kSponsorRefresh: found = sponsorRefreshRect; break;
