@@ -2,6 +2,26 @@
 
 Notable changes in each Dzjs Trainer release.
 
+## [1.0.7.1] - 2026-12-05
+
+### Added
+
+- A sponsors page in the sidebar. The list comes from the server, signed in both directions, and
+  each row can open the support page.
+- A credits card on the About page: four related projects, one row each, opening the project page.
+
+### Changed
+
+- An update check no longer stops trying for the rest of the session after one failed request.
+  Three failures in a row hand the work to the helper process for ten minutes; one success clears it.
+- An update check probes two endpoints instead of three and retries over a direct connection,
+  which cuts the worst-case wait from about 36 seconds to a few.
+
+### Fixed
+
+- The sponsors list no longer says nobody has sponsored when the request simply failed. Loading,
+  failed and genuinely empty are three different states.
+
 ## [1.0.7] - 2026-11-29
 
 ### Added
