@@ -2,6 +2,29 @@
 
 Notable changes in each Dzjs Trainer release.
 
+## [1.0.8] - 2026-12-06
+
+A Repair page now lists the switches classroom software tends to turn off and
+puts each one back, including the ones that only show up as "clicking it does
+nothing".
+
+### Added
+
+- Repair page: one button per locked item plus a fix-all action. Each row checks
+  the registry first and reports whether it was actually locked.
+- Covered: task manager, registry editor, command prompt, Run, Control Panel,
+  folder options, drive letters, desktop context menu, desktop icons, file
+  extensions, hidden files, display settings, shutdown and logoff, Win keys,
+  taskbar context menu, Add or Remove Programs and USB write protection.
+- Hidden files restores Hidden and ShowSuperHidden as well as clearing the
+  NoHidden policy; deleting the policy alone leaves the view hidden.
+- Folder options also clears NoSetFolders and NoFileMenu. Some classroom builds
+  set all three, and clearing only NoFolderOptions left the menu hidden.
+- Image File Execution Options hijack: the Debugger value is removed for
+  taskmgr, regedit, cmd, msconfig and control, which is the case where the
+  program opens nothing at all instead of showing a policy message.
+- The list scrolls with the wheel, and Tab only walks the rows currently shown.
+
 ## [1.0.7.7] - 2026-12-05
 
 The classroom menu now reads the process table at the moment it opens, and every

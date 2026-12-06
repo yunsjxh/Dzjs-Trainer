@@ -4131,6 +4131,10 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			InvalidateRect(hwnd, nullptr, FALSE);
 			return 0;
 		}
+		if (self->page == Page::Repair && PtInRect(&self->repairListRect, point)) {
+			self->ScrollRepair(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+			return 0;
+		}
 		break;
 	}
 	case WM_NCLBUTTONDOWN:
@@ -8358,6 +8362,11 @@ constexpr wchar_t kSysPolicyKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersi
 constexpr wchar_t kExplorerPolicyKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
 constexpr wchar_t kCmdPolicyKey[] = L"SOFTWARE\\Policies\\Microsoft\\Windows\\System";
 constexpr wchar_t kExplorerAdvancedKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+constexpr wchar_t kUninstallPolicyKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Uninstall";
+constexpr wchar_t kStoragePolicyKey[] = L"SYSTEM\\CurrentControlSet\\Control\\StorageDevicePolicies";
+// 映像劫持：别的程序可以把某个 exe 的调试器换掉，双击它就变成启动另一个程序，
+// 甚至直接返回、什么都不做。路径是 IFEO 键下一层子键，只能拼字面量，所以用宏。
+#define DZJS_IFEO_KEY(exe) L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" exe
 
 struct RepairOp {
 	HKEY root;              // 空表示这条没用上（数组后面几格）
@@ -8367,7 +8376,7 @@ struct RepairOp {
 	bool remove;
 };
 
-constexpr int kRepairOpMax = 6;
+constexpr int kRepairOpMax = 8;
 
 struct RepairEntry {
 	const wchar_t* title;
@@ -8424,7 +8433,30 @@ const RepairEntry kRepairEntries[] = {
 	{ L"显示设置", L"右键里的「显示设置」和控制面板的显示项被拿掉。",
 		{ { HKEY_CURRENT_USER, kSysPolicyKey, L"NoDispCPL", 0, true },
 		  { HKEY_LOCAL_MACHINE, kSysPolicyKey, L"NoDispCPL", 0, true } } },
+	{ L"关机与注销", L"关机、重启、注销都找不到，只能长按电源。",
+		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoClose", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoClose", 0, true } } },
+	{ L"Win 键", L"Win 键和 Win+R、Win+E 全都没反应。",
+		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoWinKeys", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoWinKeys", 0, true } } },
+	{ L"任务栏右键", L"右键任务栏是空的，从这里进任务管理器也不行。",
+		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoTrayContextMenu", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoTrayContextMenu", 0, true } } },
+	{ L"添加或删除程序", L"控制面板里卸载程序的入口不见了。",
+		{ { HKEY_CURRENT_USER, kUninstallPolicyKey, L"NoAddRemovePrograms", 0, true },
+		  { HKEY_LOCAL_MACHINE, kUninstallPolicyKey, L"NoAddRemovePrograms", 0, true } } },
+	{ L"U 盘写保护", L"U 盘能读不能写，往里拷东西就报错。",
+		{ { HKEY_LOCAL_MACHINE, kStoragePolicyKey, L"WriteProtect", 0, false } } },
+	// 劫持是「点开没反应」，不是「提示被禁用」，前面那些策略项一条都盖不住。
+	// 只清这几个常见目标的 Debugger 值，子键本身留着 —— 别的软件可能要靠它工作。
+	{ L"程序被劫持", L"任务管理器、regedit、cmd 点开没反应或弹出别的程序。",
+		{ { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"taskmgr.exe"), L"Debugger", 0, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"regedit.exe"), L"Debugger", 0, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"cmd.exe"), L"Debugger", 0, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"msconfig.exe"), L"Debugger", 0, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"control.exe"), L"Debugger", 0, true } } },
 };
+#undef DZJS_IFEO_KEY
 constexpr int kRepairEntryCount = static_cast<int>(sizeof(kRepairEntries) / sizeof(kRepairEntries[0]));
 
 struct RepairTool {
@@ -8450,7 +8482,7 @@ const RepairTool kRepairTools[] = {
 constexpr int kRepairToolCount = static_cast<int>(sizeof(kRepairTools) / sizeof(kRepairTools[0]));
 // 这两个数组的格数写死在 MainWindow.h 里（命中矩形要提前占位），条目数变了
 // 就会越界写，所以在这里卡住。
-static_assert(kRepairEntryCount == 12, "repairRowRects 是 12 格，改条目数要同步");
+static_assert(kRepairEntryCount == 18, "repairRowRects 是 18 格，改条目数要同步");
 static_assert(kRepairToolCount == 12, "repairToolRects 是 12 格，改工具数要同步");
 
 // 策略改完，外壳不会主动重读。广播一次比要求用户注销温和，超时就放弃 ——
@@ -8492,24 +8524,37 @@ void MainWindow::PaintRepair(Graphics& g, int width, int height, int offsetY)
 	const float rowH = 44.0f;
 	const float rowStep = 50.0f;
 	const float bottomReserve = 44.0f;
-	// 窗口够高就把行距摊开，别让卡片下半截空着；960×760 下正好是 47。
-	float step = rowStep;
-	if (rowTop + kRepairEntryCount * rowStep + bottomReserve > y + cardH) {
-		step = (std::max)(40.0f, (cardH - 74.0f - bottomReserve) / kRepairEntryCount);
-	}
-	for (int i = 0; i < kRepairEntryCount; ++i) {
+	// 条目比卡片能摆下的多，列表按首行下标滚动。可见行数每次绘制都重算，
+	// 窗口拉高就多露几行，滚到底也不会留下半行。
+	const float listH = (std::max)(rowStep, y + cardH - bottomReserve - rowTop);
+	repairVisibleRows = (std::max)(1, (std::min)(kRepairEntryCount,
+		static_cast<int>(listH / rowStep)));
+	const int maxOffset = kRepairEntryCount - repairVisibleRows;
+	repairListOffset = (std::max)(0, (std::min)(repairListOffset, maxOffset));
+	repairListRect = ToRect(RectF(x + 18, rowTop, leftW - 36, repairVisibleRows * rowStep));
+	// 滚出去的行把命中矩形清掉，否则点状态栏那一片会误触到最后一条。
+	for (RECT& rect : repairRowRects) rect = {};
+	for (int row = 0; row < repairVisibleRows; ++row) {
+		const int i = repairListOffset + row;
 		const RepairEntry& entry = kRepairEntries[i];
-		const float ry = rowTop + i * step;
-		const float rh = (std::min)(rowH, step - 6.0f);
-		FillRound(g, RectF(x + 18, ry, leftW - 36, rh), 10, C(d, 247, 250, 248, 42, 50, 47));
-		// 行高被条目数压扁时（窗口 760 高、12 条只剩 38），两行文字整体靠上摆，
-		// 标题和说明分别居中，别让说明钻到下一行的底色里去。
-		const float textTop = ry + (rh - 34.0f) * 0.5f;
+		const float ry = rowTop + row * rowStep;
+		FillRound(g, RectF(x + 18, ry, leftW - 36, rowH), 10, C(d, 247, 250, 248, 42, 50, 47));
+		// 标题和说明合成一块 34 高的文字，整体垂直居中。
+		const float textTop = ry + (rowH - 34.0f) * 0.5f;
 		TextSingleLine(g, entry.title, x + 34, textTop, leftW - 142, 17, 12, FontStyleBold, titleColor);
 		TextSingleLine(g, entry.detail, x + 34, textTop + 17, leftW - 142, 15, 10, FontStyleRegular, mutedColor);
-		repairRowRects[i] = ToRect(RectF(x + leftW - 96, ry + (rh - 28.0f) * 0.5f, 60, 28));
-		PaintButton(g, RectF(x + leftW - 96, ry + (rh - 28.0f) * 0.5f, 60, 28), L"修复",
+		repairRowRects[i] = ToRect(RectF(x + leftW - 96, ry + (rowH - 28.0f) * 0.5f, 60, 28));
+		PaintButton(g, RectF(x + leftW - 96, ry + (rowH - 28.0f) * 0.5f, 60, 28), L"修复",
 			kRepairRowFirst + i, ButtonStyle::Tonal, 14, -1);
+	}
+	if (maxOffset > 0) {
+		const float trackY = rowTop + 6.0f;
+		const float trackH = repairVisibleRows * rowStep - 12.0f;
+		const float thumbH = (std::max)(24.0f,
+			trackH * repairVisibleRows / static_cast<float>(kRepairEntryCount));
+		const float thumbY = trackY + (trackH - thumbH) * repairListOffset / static_cast<float>(maxOffset);
+		FillRound(g, RectF(x + leftW - 14, trackY, 4, trackH), 2, C(d, 212, 220, 216, 69, 78, 74));
+		FillRound(g, RectF(x + leftW - 14, thumbY, 4, thumbH), 2, primary);
 	}
 	if (!repairStatus.empty()) {
 		TextSingleLine(g, repairStatus.c_str(), x + 30, y + cardH - 32.0f, leftW - 60, 20, 10,
@@ -8549,6 +8594,16 @@ int MainWindow::HitRepairPageAt(POINT point) const
 		if (Hit(repairToolRects[i], point)) return kRepairToolFirst + i;
 	}
 	return -1;
+}
+
+void MainWindow::ScrollRepair(int notches)
+{
+	if (notches == 0) return;
+	const int maxOffset = (std::max)(0, kRepairEntryCount - repairVisibleRows);
+	const int next = (std::max)(0, (std::min)(maxOffset, repairListOffset - notches * 3));
+	if (next == repairListOffset) return;
+	repairListOffset = next;
+	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
 // 0 = 本来就没锁，1 = 已放开，2 = 写不进去（多半是没有管理员权限）。
@@ -10200,7 +10255,9 @@ std::vector<int> MainWindow::FocusableTargets() const
 		break;
 	case Page::Repair:
 		push(kRepairAll);
-		for (int i = 0; i < kRepairEntryCount; ++i) push(kRepairRowFirst + i);
+		// 列表是滚动的，Tab 只走露出来的那几行，否则焦点会落到看不见的按钮上。
+		for (int i = 0; i < repairVisibleRows && repairListOffset + i < kRepairEntryCount; ++i)
+			push(kRepairRowFirst + repairListOffset + i);
 		for (int i = 0; i < kRepairToolCount; ++i) push(kRepairToolFirst + i);
 		break;
 	case Page::Sponsors:

@@ -555,13 +555,19 @@ private:
 	int HitSponsorsPageAt(POINT point) const;
 	// 「系统修复」页：把常见的策略锁一条条放开。逐条点，也可以一次全修。
 	// 不做预扫描 —— 用户来这一页是要「修」，点下去那一下顺手读一遍现状就够了。
-	std::array<RECT, 12> repairRowRects{};
+	// 条目比窗口能摆下的多，左边列表按首行索引滚动，格数只装可见行 + 绝对下标。
+	std::array<RECT, 18> repairRowRects{};
 	std::array<RECT, 12> repairToolRects{};
 	RECT repairAllRect{};
+	RECT repairListRect{};        // 列表可视区域，滚轮只在它里面生效
+	int repairListOffset = 0;     // 首行下标
+	int repairVisibleRows = 0;    // 上次绘制算出来的可见行数
 	std::wstring repairStatus;
 	bool repairStatusError = false;
 	void PaintRepair(Gdiplus::Graphics& g, int width, int height, int offsetY);
 	int HitRepairPageAt(POINT point) const;
+	// 列表滚轮：notches 为向上滚的格数，负数往下。
+	void ScrollRepair(int notches);
 	// 0 = 本来就没锁，1 = 已放开，2 = 写不进去（多半是没有管理员权限）
 	int ApplyRepairEntry(int index, std::wstring* detail);
 	void RunRepair(int index);
