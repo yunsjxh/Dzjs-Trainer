@@ -51,3 +51,8 @@
 .download-qq:hover i{background:#fff}
 @media(max-width:560px){.download-qq i{margin-left:0}}
 
+/* 大卡正文加长后，深青底上的字要提亮、行宽放宽一点 */
+.feature-large p{color:#dcf2ec;max-width:330px}
+.feature-large a{color:#fff;border-bottom:1px solid rgba(255,255,255,.45)}
+.feature-large a:hover{border-color:#fff}
+
