@@ -62,7 +62,8 @@ private:
 	// 顺序即侧栏顺序，也即 Page 的整数值（导航用 static_cast<int>(page) 反查）。
 	// 「使用帮助」页已删除，位置由「进程注入」接替 —— Injection 放在第 6 位，
 	// 后面的 Network/Diagnostics/Logs/About 序号保持不变，少动就少出错。
-	enum class Page { Overview, Protection, Replacement, Antivirus, Advanced, Injection, Network, Diagnostics, Logs, About, Community, Sponsors };
+	// 「系统修复」插在设备诊断后面：它和诊断一样是排障用的，放一起顺手。
+	enum class Page { Overview, Protection, Replacement, Antivirus, Advanced, Injection, Network, Diagnostics, Repair, Logs, About, Community, Sponsors };
 
 	struct LogEntry {
 		std::wstring text;
@@ -260,10 +261,10 @@ private:
 	Page page = Page::Overview;
 	int hoverTarget = -1;
 	int pressTarget = -1;
-	// 交互元素比早期多得多（导航 10 + 页面按钮 + 诊断列表行），留够槽位。
-	// 原来 80 个槽，restoreTeacherView(81) 和 superTopMost(80) 已经越界。
+	// 交互元素比早期多得多（导航 13 + 页面按钮 + 诊断列表行 + 系统修复的 24 格），
+	// 原来 80 个槽，后来 152 也不够，2026-12-06 扩到 200。
 	// 弹窗越来越多，槽位跟着扩；索引不做边界检查，加 id 时记得同步这里。
-	std::array<float, 152> hoverProgress{};
+	std::array<float, 200> hoverProgress{};
 	// 开关滑块的插值位置（0=关，1=开）。防护策略 7 个、高级配置 6 个，
 	// 两页分槽（0-7 / 8-15），否则翻页时滑块会串味。
 	std::array<float, 24> toggleMotion{};
@@ -343,7 +344,7 @@ private:
 	bool setDoNotShowTrayIcon = false;
 	int autoShutSec = 0;
 
-	std::array<RECT, 12> navRects{};
+	std::array<RECT, 13> navRects{};
 	std::array<RECT, 5> actionRects{};
 	std::array<RECT, 10> toggleRects{};
 	// 「强制窗口化」卡片里那颗百分比胶囊的命中区。点一下换下一档。
@@ -552,6 +553,20 @@ private:
 	void FinishSponsorRefresh(bool ok, const std::string& body, const std::wstring& error);
 	void ApplySponsorText(const std::string& utf8);
 	int HitSponsorsPageAt(POINT point) const;
+	// 「系统修复」页：把常见的策略锁一条条放开。逐条点，也可以一次全修。
+	// 不做预扫描 —— 用户来这一页是要「修」，点下去那一下顺手读一遍现状就够了。
+	std::array<RECT, 11> repairRowRects{};
+	std::array<RECT, 12> repairToolRects{};
+	RECT repairAllRect{};
+	std::wstring repairStatus;
+	bool repairStatusError = false;
+	void PaintRepair(Gdiplus::Graphics& g, int width, int height, int offsetY);
+	int HitRepairPageAt(POINT point) const;
+	// 0 = 本来就没锁，1 = 已放开，2 = 写不进去（多半是没有管理员权限）
+	int ApplyRepairEntry(int index, std::wstring* detail);
+	void RunRepair(int index);
+	void RunAllRepairs();
+	void OpenRepairTool(int index);
 	void OpenFeedbackDialog();
 	void CloseFeedbackDialog();
 	void EnsureFeedbackEdits();

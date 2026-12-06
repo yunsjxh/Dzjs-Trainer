@@ -308,6 +308,11 @@ constexpr int kCommunityRetry = 148;
 constexpr wchar_t kCommunityNumber[] = L"1136828572";
 constexpr wchar_t kCommunityUrl[] = L"https://qm.qq.com/q/b4NiN7OUNy";
 constexpr wchar_t kCommunitySiteUrl[] = L"https://dzjstrainer.xn--9kq396ceqaq4si9m.cn/#changelog";
+// 「系统修复」页的悬停槽位：一键修复 159，11 条修复行 160..170，右侧 12 颗
+// 工具按钮 180..191。原来 hoverProgress 只有 152 格，这里一并扩到 200。
+constexpr int kRepairAll = 159;
+constexpr int kRepairRowFirst = 160;
+constexpr int kRepairToolFirst = 180;
 // 总览页的五颗快捷卡。原来占 10..14，侧栏加上「赞助者」变成 11 项后，
 // 导航序号 10 和第一颗快捷卡撞号，键盘走 TargetRect 会取到错的矩形，
 // 于是整组挪到 140..144（致谢加到五行后，135..139 归致谢）。
@@ -922,7 +927,7 @@ std::unique_ptr<PrivateFontCollection> materialIconCollection;
 std::unique_ptr<FontFamily> materialIconFamily;
 std::map<int, std::unique_ptr<Font>> materialIconFonts;
 std::unique_ptr<StringFormat> materialIconFormat;
-std::array<bool, 15> materialIconGlyphs{};
+std::array<bool, 16> materialIconGlyphs{};
 bool materialIconFontUsable = false;
 
 const wchar_t* MaterialIconGlyph(int icon);
@@ -1127,10 +1132,10 @@ void DrawNativeButton(const DRAWITEMSTRUCT* item, HFONT font, bool dark, COLORRE
 // 顺序必须与 MainWindow.h 的 Page 枚举逐项对齐（导航用 static_cast<int>(page) 反查）。
 // 「使用帮助」页已删除，第 6 项由「进程注入」接替。
 const wchar_t* kNavLabels[] = {
-	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e\u8f6f\u4ef6", L"\u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
+	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u7cfb\u7edf\u4fee\u590d", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e\u8f6f\u4ef6", L"\u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
 };
 const wchar_t* kPageTitles[] = {
-	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u7801\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e Dzjs Trainer", L"QQ \u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
+	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u7801\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u7cfb\u7edf\u4fee\u590d", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e Dzjs Trainer", L"QQ \u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
 };
 // 侧栏项数。三处循环（布局、悬停命中、点击命中）原本各写一个 11，
 // 删页时漏改任何一处都会让最后一项点不动 —— 收成一个常量，由数组长度推出，
@@ -1227,6 +1232,7 @@ const wchar_t* MaterialIconGlyph(int icon)
 	case 12: return L"\uE002"; // warning
 	case 13: return L"\uE87D"; // favorite（赞助者）
 	case 14: return L"\uE7EF"; // group（交流群）
+	case 15: return L"\uE869"; // build（系统修复）
 	default: return nullptr;
 	}
 }
@@ -1331,6 +1337,12 @@ void DrawIcon(Graphics& g, int icon, float x, float y, const Color& color, float
 		g.DrawArc(&pen, X(3.5f), Y(10.5f), 13 * s, 11 * s, 200, 140);
 		g.DrawEllipse(&pen, X(14), Y(5), 4.5f * s, 4.5f * s);
 		g.DrawArc(&pen, X(13), Y(11), 7 * s, 8 * s, 205, 125);
+		break;
+	case 15: // build（系统修复）：开口扳手，斜柄 + 顶端六角口
+		g.DrawLine(&pen, X(4.5f), Y(16), X(11.5f), Y(9));
+		g.DrawEllipse(&pen, X(2), Y(13.5f), 5 * s, 5 * s);
+		g.DrawArc(&pen, X(9.5f), Y(1.5f), 8.5f * s, 8.5f * s, 120, 250);
+		g.DrawLine(&pen, X(15), Y(8.5f), X(18), Y(5.5f));
 		break;
 	default: g.DrawEllipse(&pen, X(3), Y(3), 14 * s, 14 * s); break;
 	}
@@ -4566,6 +4578,7 @@ void MainWindow::Paint()
 	case Page::Advanced: PaintAdvanced(g, width, height, offset); break;
 	case Page::Network: PaintNetwork(g, width, height, offset); break;
 	case Page::Diagnostics: PaintDiagnostics(g, width, height, offset); break;
+	case Page::Repair: PaintRepair(g, width, height, offset); break;
 	case Page::Logs: PaintLogs(g, width, height, offset); break;
 	case Page::About: PaintAbout(g, width, height, offset); break;
 	case Page::Community: PaintCommunity(g, width, height, offset); break;
@@ -4671,32 +4684,38 @@ void MainWindow::PaintNavigation(Graphics& g, int height)
 	Text(g, L"\u8bbe\u5907\u9632\u62a4\u4e2d\u5fc3", 76, 44, 128, 18, 11, FontStyleRegular, C(d, 67, 72, 70, 191, 200, 196));
 	Text(g, L"\u5de5\u4f5c\u533a", 24, 94, 150, 18, 11, FontStyleBold, C(d, 91, 97, 94, 164, 174, 169));
 
-	const int navIcons[] = { 0, 1, 5, 5, 6, 6, 0, 2, 3, 6, 14, 13 };
+	// 13 项按 45px 步进会一直排到左下角那张状态卡上，所以步进和条目高度
+	// 都跟着窗口高度收：760 高的默认窗口里是 41.5 / 38.5，刚好留出 30px。
+	const float step = (std::min)(45.0f,
+		(static_cast<float>(height) - 220.0f) / static_cast<float>(kNavCount));
+	const float itemH = (std::min)(40.0f, step - 3.0f);
+	const int navIcons[] = { 0, 1, 5, 5, 6, 6, 0, 2, 3, 15, 6, 14, 13 };
 	static_assert(sizeof(navIcons) / sizeof(navIcons[0]) == sizeof(kNavLabels) / sizeof(kNavLabels[0]),
 		"navIcons and kNavLabels must have the same length");
 	for (int i = 0; i < kNavCount; ++i) {
-		const float y = 110.0f + i * 45.0f;
-		navRects[i] = { 12, static_cast<LONG>(y), 208, static_cast<LONG>(y + 40) };
+		const float y = 110.0f + i * step;
+		navRects[i] = { 12, static_cast<LONG>(y), 208, static_cast<LONG>(y + itemH) };
 		const bool active = static_cast<int>(page) == i;
 		if (!active && hoverProgress[i] > 0.002f) {
 			// 两个端点必须落在侧栏底色的同一侧。原来起点比底色亮、终点比底色暗，
 			// 浅色主题下悬停会先亮一下再暗回去，看着像两套配色打架。现在起点就是
 			// 底色本身，终点按主题往「远离底色」的方向走：深色加亮、浅色压暗。
-			FillRound(g, RectF(12, y, 196, 40), 20,
+			FillRound(g, RectF(12, y, 196, itemH), itemH * 0.5f,
 				Blend(C(d, 226, 234, 230, 24, 29, 27), C(d, 212, 224, 218, 41, 50, 47), hoverProgress[i]));
 		}
 	}
 	{
 		// 选中胶囊按浮点位置绘制，翻页时从上一项滑到下一项，不是瞬间跳。
-		const float pillY = 110.0f + navIndicator * 45.0f;
-		FillRound(g, RectF(12, pillY, 196, 40), 20, C(d, 183, 232, 222, 42, 79, 72));
+		const float pillY = 110.0f + navIndicator * step;
+		FillRound(g, RectF(12, pillY, 196, itemH), itemH * 0.5f, C(d, 183, 232, 222, 42, 79, 72));
 	}
 	for (int i = 0; i < kNavCount; ++i) {
-		const float y = 110.0f + i * 45.0f;
+		const float y = 110.0f + i * step;
 		const bool active = static_cast<int>(page) == i;
 		const Color navColor = active ? C(d, 0, 81, 72, 156, 240, 225) : C(d, 58, 64, 61, 197, 207, 202);
-		DrawIcon(g, navIcons[i], 30, y + 10, navColor, 18);
-		Text(g, kNavLabels[i], 66, y + 9, 126, 22, 11, active ? FontStyleBold : FontStyleRegular, navColor);
+		DrawIcon(g, navIcons[i], 30, y + (itemH - 18.0f) * 0.5f, navColor, 18);
+		Text(g, kNavLabels[i], 66, y + (itemH - 22.0f) * 0.5f, 126, 22, 11,
+			active ? FontStyleBold : FontStyleRegular, navColor);
 	}
 
 	FillRound(g, RectF(16, static_cast<float>(height - 82), 188, 62), 12, C(d, 255, 255, 255, 33, 40, 37));
@@ -8330,6 +8349,304 @@ int MainWindow::HitCommunityPageAt(POINT point) const
 	return -1;
 }
 
+// --------------------------------------------------------------- 系统修复
+// 机房软件锁东西用的是同一批策略键：任务管理器、注册表编辑器、命令提示符、
+// 运行框、控制面板、驱动器盘符、右键菜单……这里一条条对过去。修的方式统一
+// 是「把那个值删掉」；只有文件扩展名例外 —— 它属于资源管理器的视图选项而不是
+// 策略，删掉会回到「隐藏」，必须显式写 0。
+constexpr wchar_t kSysPolicyKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+constexpr wchar_t kExplorerPolicyKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
+constexpr wchar_t kCmdPolicyKey[] = L"SOFTWARE\\Policies\\Microsoft\\Windows\\System";
+constexpr wchar_t kExplorerAdvancedKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+
+struct RepairOp {
+	HKEY root;              // 空表示这条没用上（数组后面几格）
+	const wchar_t* key;
+	const wchar_t* name;
+	DWORD value;            // remove 为 false 时才写
+	bool remove;
+};
+
+constexpr int kRepairOpMax = 4;
+
+struct RepairEntry {
+	const wchar_t* title;
+	const wchar_t* detail;
+	RepairOp ops[kRepairOpMax];
+};
+
+const RepairEntry kRepairEntries[] = {
+	{ L"任务管理器", L"打开就提示「已被管理员禁用」。",
+		{ { HKEY_CURRENT_USER, kSysPolicyKey, L"DisableTaskMgr", 0, true },
+		  { HKEY_LOCAL_MACHINE, kSysPolicyKey, L"DisableTaskMgr", 0, true } } },
+	{ L"注册表编辑器", L"regedit 一闪就关，或者直接报禁用。",
+		{ { HKEY_CURRENT_USER, kSysPolicyKey, L"DisableRegistryTools", 0, true },
+		  { HKEY_LOCAL_MACHINE, kSysPolicyKey, L"DisableRegistryTools", 0, true } } },
+	{ L"命令提示符", L"cmd 刚开就消失，批处理跑不起来。",
+		{ { HKEY_CURRENT_USER, kCmdPolicyKey, L"DisableCMD", 0, true },
+		  { HKEY_LOCAL_MACHINE, kCmdPolicyKey, L"DisableCMD", 0, true } } },
+	{ L"「运行」对话框", L"Win+R 弹「操作由于限制被取消」。",
+		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoRun", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoRun", 0, true } } },
+	{ L"控制面板", L"control 和系统设置里的入口都打不开。",
+		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoControlPanel", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoControlPanel", 0, true } } },
+	{ L"文件夹选项", L"「查看 → 选项」整项消失。",
+		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoFolderOptions", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoFolderOptions", 0, true } } },
+	{ L"驱动器盘符", L"只有 C 盘，其它盘不见或者打不开。",
+		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoDrives", 0, true },
+		  { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoViewOnDrive", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoDrives", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoViewOnDrive", 0, true } } },
+	{ L"桌面右键菜单", L"右键桌面只剩「刷新」，新建都没有。",
+		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoViewContextMenu", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoViewContextMenu", 0, true } } },
+	{ L"桌面图标", L"桌面一片空白，只剩任务栏和墙纸。",
+		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoDesktop", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoDesktop", 0, true } } },
+	{ L"文件扩展名", L"所有文件都不显示后缀，分不清类型。",
+		{ { HKEY_CURRENT_USER, kExplorerAdvancedKey, L"HideFileExt", 0, false } } },
+	{ L"显示设置", L"右键里的「显示设置」和控制面板的显示项被拿掉。",
+		{ { HKEY_CURRENT_USER, kSysPolicyKey, L"NoDispCPL", 0, true },
+		  { HKEY_LOCAL_MACHINE, kSysPolicyKey, L"NoDispCPL", 0, true } } },
+};
+constexpr int kRepairEntryCount = static_cast<int>(sizeof(kRepairEntries) / sizeof(kRepairEntries[0]));
+
+struct RepairTool {
+	const wchar_t* label;
+	const wchar_t* command;
+};
+
+// 右边那排入口。都是系统自带的老面孔，写死命令比去猜快捷方式位置可靠。
+const RepairTool kRepairTools[] = {
+	{ L"控制面板", L"control.exe" },
+	{ L"任务管理器", L"taskmgr.exe" },
+	{ L"设备管理器", L"devmgmt.msc" },
+	{ L"服务", L"services.msc" },
+	{ L"事件查看器", L"eventvwr.msc" },
+	{ L"注册表", L"regedit.exe" },
+	{ L"组策略", L"gpedit.msc" },
+	{ L"防火墙", L"wf.msc" },
+	{ L"系统信息", L"msinfo32.exe" },
+	{ L"磁盘管理", L"diskmgmt.msc" },
+	{ L"命令提示符", L"cmd.exe" },
+	{ L"程序和功能", L"appwiz.cpl" },
+};
+constexpr int kRepairToolCount = static_cast<int>(sizeof(kRepairTools) / sizeof(kRepairTools[0]));
+// 这两个数组的格数写死在 MainWindow.h 里（命中矩形要提前占位），条目数变了
+// 就会越界写，所以在这里卡住。
+static_assert(kRepairEntryCount == 11, "repairRowRects 是 11 格，改条目数要同步");
+static_assert(kRepairToolCount == 12, "repairToolRects 是 12 格，改工具数要同步");
+
+// 策略改完，外壳不会主动重读。广播一次比要求用户注销温和，超时就放弃 ——
+// 这一下不该把界面卡住超过 0.6 秒。
+void NotifyPolicyChanged()
+{
+	SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
+		reinterpret_cast<LPARAM>(L"Policy"), SMTO_ABORTIFHUNG, 600, nullptr);
+}
+
+void MainWindow::PaintRepair(Graphics& g, int width, int height, int offsetY)
+{
+	const float x = 248.0f;
+	const float y = 94.0f + offsetY;
+	const float w = static_cast<float>(width - 276);
+	const bool d = darkMode;
+	const Color titleColor = C(d, 30, 36, 33, 225, 233, 229);
+	const Color mutedColor = C(d, 116, 125, 120, 146, 158, 152);
+	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
+	const Color errorColor = C(d, 155, 45, 36, 244, 178, 165);
+
+	const float cardH = static_cast<float>(height) - y - 20.0f;
+	// 右侧工具卡固定宽度，左边吃剩下的。960 的最小宽度下左边还有 388。
+	const float toolsW = 268.0f;
+	const float leftW = w - toolsW - 16.0f;
+
+	SoftShadow(g, RectF(x, y, leftW, cardH), 12, d);
+	FillRound(g, RectF(x, y, leftW, cardH), 12, C(d, 255, 255, 255, 33, 40, 37));
+	DrawIcon(g, 15, x + 30, y + 24, primary, 20);
+	Text(g, L"被锁住的项", x + 60, y + 18, 220, 26, 16, FontStyleBold, titleColor);
+	TextSingleLine(g, L"逐条点右边放开，也可以一次全修。", x + 60, y + 44, leftW - 250, 18, 10,
+		FontStyleRegular, mutedColor);
+
+	repairAllRect = ToRect(RectF(x + leftW - 166, y + 18, 134, 40));
+	PaintButton(g, RectF(x + leftW - 166, y + 18, 134, 40), L"一键修复", kRepairAll,
+		ButtonStyle::Primary, 20, 11);
+
+	const float rowTop = y + 74.0f;
+	const float rowH = 44.0f;
+	const float rowStep = 50.0f;
+	const float bottomReserve = 44.0f;
+	// 窗口够高就把行距摊开，别让卡片下半截空着；960×760 下正好是 47。
+	float step = rowStep;
+	if (rowTop + kRepairEntryCount * rowStep + bottomReserve > y + cardH) {
+		step = (std::max)(40.0f, (cardH - 74.0f - bottomReserve) / kRepairEntryCount);
+	}
+	for (int i = 0; i < kRepairEntryCount; ++i) {
+		const RepairEntry& entry = kRepairEntries[i];
+		const float ry = rowTop + i * step;
+		const float rh = (std::min)(rowH, step - 6.0f);
+		FillRound(g, RectF(x + 18, ry, leftW - 36, rh), 10, C(d, 247, 250, 248, 42, 50, 47));
+		TextSingleLine(g, entry.title, x + 34, ry + 6, leftW - 142, 18, 12, FontStyleBold, titleColor);
+		TextSingleLine(g, entry.detail, x + 34, ry + 25, leftW - 142, 16, 10, FontStyleRegular, mutedColor);
+		repairRowRects[i] = ToRect(RectF(x + leftW - 96, ry + (rh - 28.0f) * 0.5f, 60, 28));
+		PaintButton(g, RectF(x + leftW - 96, ry + (rh - 28.0f) * 0.5f, 60, 28), L"修复",
+			kRepairRowFirst + i, ButtonStyle::Tonal, 14, -1);
+	}
+	if (!repairStatus.empty()) {
+		TextSingleLine(g, repairStatus.c_str(), x + 30, y + cardH - 32.0f, leftW - 60, 20, 10,
+			repairStatusError ? FontStyleBold : FontStyleRegular,
+			repairStatusError ? errorColor : primary);
+	}
+
+	const float tx = x + leftW + 16.0f;
+	const float chipGap = 8.0f;
+	const float chipW = (toolsW - 36.0f - chipGap) * 0.5f;
+	const float chipH = 34.0f;
+	const float toolRows = static_cast<float>((kRepairToolCount + 1) / 2);
+	const float toolsCardH = (std::min)(cardH, 62.0f + toolRows * (chipH + chipGap) + 46.0f);
+	SoftShadow(g, RectF(tx, y, toolsW, toolsCardH), 12, d);
+	FillRound(g, RectF(tx, y, toolsW, toolsCardH), 12, C(d, 255, 255, 255, 33, 40, 37));
+	DrawIcon(g, 2, tx + 22, y + 20, C(d, 70, 78, 74, 190, 202, 196), 18);
+	Text(g, L"系统工具", tx + 50, y + 17, 160, 24, 14, FontStyleBold, titleColor);
+	for (int i = 0; i < kRepairToolCount; ++i) {
+		const float cx = tx + 18 + (i % 2) * (chipW + chipGap);
+		const float cy = y + 54 + (i / 2) * (chipH + chipGap);
+		repairToolRects[i] = ToRect(RectF(cx, cy, chipW, chipH));
+		PaintButton(g, RectF(cx, cy, chipW, chipH), kRepairTools[i].label,
+			kRepairToolFirst + i, ButtonStyle::Ghost, 10, -1);
+	}
+	Text(g, L"改完的项多数要注销或重开资源管理器才彻底生效。", tx + 18,
+		y + toolsCardH - 38.0f, toolsW - 36, 32, 10, FontStyleRegular, mutedColor);
+}
+
+int MainWindow::HitRepairPageAt(POINT point) const
+{
+	if (page != Page::Repair) return -1;
+	if (Hit(repairAllRect, point)) return kRepairAll;
+	for (int i = 0; i < kRepairEntryCount; ++i) {
+		if (Hit(repairRowRects[i], point)) return kRepairRowFirst + i;
+	}
+	for (int i = 0; i < kRepairToolCount; ++i) {
+		if (Hit(repairToolRects[i], point)) return kRepairToolFirst + i;
+	}
+	return -1;
+}
+
+// 0 = 本来就没锁，1 = 已放开，2 = 写不进去（多半是没有管理员权限）。
+int MainWindow::ApplyRepairEntry(int index, std::wstring* detail)
+{
+	if (index < 0 || index >= kRepairEntryCount) return 0;
+	const RepairEntry& entry = kRepairEntries[index];
+	int locked = 0;
+	int changed = 0;
+	DWORD lastError = ERROR_SUCCESS;
+	for (int i = 0; i < kRepairOpMax; ++i) {
+		const RepairOp& op = entry.ops[i];
+		if (op.key == nullptr || op.name == nullptr) continue;
+		HKEY handle = nullptr;
+		// 只是清一个值，不用整个键的写权限；键打不开说明这一项本来就没被锁。
+		// 主程序是 32 位：HKLM\SOFTWARE 会被重定向到 WOW6432Node，而策略值在
+		// 64 位视图里，必须显式要 KEY_WOW64_64KEY，否则读不到也删不掉。
+		REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+		if (op.root == HKEY_LOCAL_MACHINE) access |= KEY_WOW64_64KEY;
+		if (RegOpenKeyExW(op.root, op.key, 0, access, &handle) != ERROR_SUCCESS) {
+			continue;
+		}
+		DWORD type = 0;
+		DWORD size = 0;
+		const LONG query = RegQueryValueExW(handle, op.name, nullptr, &type, nullptr, &size);
+		if (query != ERROR_SUCCESS && query != ERROR_MORE_DATA) {
+			RegCloseKey(handle);
+			continue;
+		}
+		++locked;
+		LONG status = ERROR_SUCCESS;
+		if (op.remove) {
+			status = RegDeleteValueW(handle, op.name);
+		} else {
+			const DWORD data = op.value;
+			status = RegSetValueExW(handle, op.name, 0, REG_DWORD,
+				reinterpret_cast<const BYTE*>(&data), sizeof(data));
+		}
+		RegCloseKey(handle);
+		if (status == ERROR_SUCCESS) ++changed;
+		else lastError = static_cast<DWORD>(status);
+	}
+	if (locked == 0) {
+		if (detail) *detail = L" —— 本来就没被锁";
+		return 0;
+	}
+	if (changed == 0) {
+		if (detail) *detail = lastError == ERROR_ACCESS_DENIED
+			? L" —— 没有权限，用管理员身份运行"
+			: L" —— 写入失败";
+		return 2;
+	}
+	if (detail) *detail = L" —— 已放开";
+	return 1;
+}
+
+void MainWindow::RunRepair(int index)
+{
+	if (index < 0 || index >= kRepairEntryCount) return;
+	std::wstring detail;
+	const int result = ApplyRepairEntry(index, &detail);
+	repairStatus = std::wstring(L"「") + kRepairEntries[index].title + L"」" + detail;
+	repairStatusError = result == 2;
+	if (currentLogger) {
+		if (result == 1) currentLogger->LogInfo(L"系统修复：%s 已放开", kRepairEntries[index].title);
+		else if (result == 2) currentLogger->LogWarn(L"系统修复：%s 写入失败", kRepairEntries[index].title);
+	}
+	NotifyPolicyChanged();
+	ShowFastTip(repairStatus.c_str());
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::RunAllRepairs()
+{
+	int fixedCount = 0;
+	int cleanCount = 0;
+	int failedCount = 0;
+	for (int i = 0; i < kRepairEntryCount; ++i) {
+		const int result = ApplyRepairEntry(i, nullptr);
+		if (result == 1) ++fixedCount;
+		else if (result == 0) ++cleanCount;
+		else ++failedCount;
+	}
+	wchar_t text[192] = {};
+	if (failedCount == 0) {
+		swprintf_s(text, L"已放开 %d 项，%d 项本来就是正常的", fixedCount, cleanCount);
+	} else {
+		swprintf_s(text, L"已放开 %d 项，%d 项没改动（需要管理员权限）", fixedCount, failedCount);
+	}
+	repairStatus = text;
+	repairStatusError = failedCount > 0;
+	if (currentLogger) {
+		currentLogger->LogInfo(L"系统修复：全量执行，放开 %d 项、正常 %d 项、失败 %d 项",
+			fixedCount, cleanCount, failedCount);
+	}
+	NotifyPolicyChanged();
+	ShowFastTip(repairStatus.c_str());
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::OpenRepairTool(int index)
+{
+	if (index < 0 || index >= kRepairToolCount) return;
+	const wchar_t* command = kRepairTools[index].command;
+	const HINSTANCE result = ShellExecuteW(_hWnd, L"open", command, nullptr, nullptr, SW_SHOWNORMAL);
+	if (reinterpret_cast<INT_PTR>(result) <= 32) {
+		// gpedit.msc 在家庭版上本来就不存在，照实说，别装成"已打开"。
+		repairStatus = std::wstring(L"打不开「") + kRepairTools[index].label + L"」";
+		repairStatusError = true;
+		if (currentLogger) currentLogger->LogWarn(L"系统工具：%s 启动失败", command);
+		ShowFastTip(repairStatus.c_str());
+		InvalidateRect(_hWnd, nullptr, FALSE);
+	}
+}
+
 void MainWindow::PaintCommunity(Graphics& g, int width, int height, int offsetY)
 {
 	const float x = 248.0f;
@@ -9662,6 +9979,10 @@ int MainWindow::HitTargetAt(POINT point)
 		const int communityTarget = HitCommunityPageAt(point);
 		if (communityTarget >= 0) target = communityTarget;
 	}
+	if (page == Page::Repair) {
+		const int repairTarget = HitRepairPageAt(point);
+		if (repairTarget >= 0) target = repairTarget;
+	}
 	if (page == Page::Sponsors) {
 		if (Hit(sponsorSupportRect, point)) target = kSponsorSupport;
 		if (Hit(sponsorRefreshRect, point)) target = kSponsorRefresh;
@@ -9696,6 +10017,7 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case kFeedbackSubmit: found = feedbackSubmitRect; break;
 	case 0: case 1: case 2: case 3: case 4:
 	case 5: case 6: case 7: case 8: case 9: case 10:
+	case 11: case 12:
 		found = navRects[target];
 		break;
 	case kOverviewActionFirst: case 141: case 142: case 143: case 144:
@@ -9741,6 +10063,15 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case kCommunityJoin: found = communityJoinRect; break;
 	case kCommunitySite: found = communitySiteRect; break;
 	case kCommunityRetry: found = communityRetryRect; break;
+	case kRepairAll: found = repairAllRect; break;
+	case 160: case 161: case 162: case 163: case 164: case 165: case 166:
+	case 167: case 168: case 169: case 170:
+		found = repairRowRects[target - kRepairRowFirst];
+		break;
+	case 180: case 181: case 182: case 183: case 184: case 185:
+	case 186: case 187: case 188: case 189: case 190: case 191:
+		found = repairToolRects[target - kRepairToolFirst];
+		break;
 	case 75: found = temporaryVideoEnableRect; break;
 	case 76: found = temporaryVideoImageModeRect; break;
 	case 77: found = temporaryVideoFileModeRect; break;
@@ -9849,6 +10180,11 @@ std::vector<int> MainWindow::FocusableTargets() const
 		// 重试按钮只在取不到日志时存在，所以它是否进 Tab 序列要看当前状态。
 		push(kCommunityJoin); push(kCommunitySite);
 		if (changelogFailed && changelogEntries.empty()) push(kCommunityRetry);
+		break;
+	case Page::Repair:
+		push(kRepairAll);
+		for (int i = 0; i < kRepairEntryCount; ++i) push(kRepairRowFirst + i);
+		for (int i = 0; i < kRepairToolCount; ++i) push(kRepairToolFirst + i);
 		break;
 	case Page::Sponsors:
 		push(kSponsorSupport); push(kSponsorRefresh);
@@ -10034,6 +10370,21 @@ void MainWindow::HandleClick(POINT point)
 		}
 		if (target == kCommunityRetry) {
 			StartChangelogFetch(true);
+			return;
+		}
+	}
+	if (page == Page::Repair) {
+		const int target = HitRepairPageAt(point);
+		if (target == kRepairAll) {
+			RunAllRepairs();
+			return;
+		}
+		if (target >= kRepairRowFirst && target < kRepairRowFirst + kRepairEntryCount) {
+			RunRepair(target - kRepairRowFirst);
+			return;
+		}
+		if (target >= kRepairToolFirst && target < kRepairToolFirst + kRepairToolCount) {
+			OpenRepairTool(target - kRepairToolFirst);
 			return;
 		}
 	}
