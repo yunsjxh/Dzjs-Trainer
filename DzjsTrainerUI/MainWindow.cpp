@@ -8367,7 +8367,7 @@ struct RepairOp {
 	bool remove;
 };
 
-constexpr int kRepairOpMax = 4;
+constexpr int kRepairOpMax = 6;
 
 struct RepairEntry {
 	const wchar_t* title;
@@ -8392,8 +8392,15 @@ const RepairEntry kRepairEntries[] = {
 		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoControlPanel", 0, true },
 		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoControlPanel", 0, true } } },
 	{ L"文件夹选项", L"「查看 → 选项」整项消失。",
+		// 三个键管的是同一件事的不同入口：NoFolderOptions 藏「选项」按钮本身，
+		// NoSetFolders 把控制面板里的「文件夹选项」和旧式「工具」菜单一起去掉，
+		// NoFileMenu 干脆摘掉整个菜单栏。机房软件经常两个一起写，只删一个还是看不见。
 		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoFolderOptions", 0, true },
-		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoFolderOptions", 0, true } } },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoFolderOptions", 0, true },
+		  { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoSetFolders", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoSetFolders", 0, true },
+		  { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoFileMenu", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoFileMenu", 0, true } } },
 	{ L"驱动器盘符", L"只有 C 盘，其它盘不见或者打不开。",
 		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoDrives", 0, true },
 		  { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoViewOnDrive", 0, true },
@@ -8407,6 +8414,13 @@ const RepairEntry kRepairEntries[] = {
 		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoDesktop", 0, true } } },
 	{ L"文件扩展名", L"所有文件都不显示后缀，分不清类型。",
 		{ { HKEY_CURRENT_USER, kExplorerAdvancedKey, L"HideFileExt", 0, false } } },
+	{ L"隐藏文件", L"隐藏文件和系统文件都看不见。",
+		// 这一条和上面相反：原来是靠策略强行藏（NoHidden），删掉策略还不够，
+		// 必须把视图开关本身写回「显示」，否则删完还是隐藏状态。
+		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoHidden", 0, true },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoHidden", 0, true },
+		  { HKEY_CURRENT_USER, kExplorerAdvancedKey, L"Hidden", 1, false },
+		  { HKEY_CURRENT_USER, kExplorerAdvancedKey, L"ShowSuperHidden", 1, false } } },
 	{ L"显示设置", L"右键里的「显示设置」和控制面板的显示项被拿掉。",
 		{ { HKEY_CURRENT_USER, kSysPolicyKey, L"NoDispCPL", 0, true },
 		  { HKEY_LOCAL_MACHINE, kSysPolicyKey, L"NoDispCPL", 0, true } } },
@@ -8436,7 +8450,7 @@ const RepairTool kRepairTools[] = {
 constexpr int kRepairToolCount = static_cast<int>(sizeof(kRepairTools) / sizeof(kRepairTools[0]));
 // 这两个数组的格数写死在 MainWindow.h 里（命中矩形要提前占位），条目数变了
 // 就会越界写，所以在这里卡住。
-static_assert(kRepairEntryCount == 11, "repairRowRects 是 11 格，改条目数要同步");
+static_assert(kRepairEntryCount == 12, "repairRowRects 是 12 格，改条目数要同步");
 static_assert(kRepairToolCount == 12, "repairToolRects 是 12 格，改工具数要同步");
 
 // 策略改完，外壳不会主动重读。广播一次比要求用户注销温和，超时就放弃 ——
@@ -8488,8 +8502,11 @@ void MainWindow::PaintRepair(Graphics& g, int width, int height, int offsetY)
 		const float ry = rowTop + i * step;
 		const float rh = (std::min)(rowH, step - 6.0f);
 		FillRound(g, RectF(x + 18, ry, leftW - 36, rh), 10, C(d, 247, 250, 248, 42, 50, 47));
-		TextSingleLine(g, entry.title, x + 34, ry + 6, leftW - 142, 18, 12, FontStyleBold, titleColor);
-		TextSingleLine(g, entry.detail, x + 34, ry + 25, leftW - 142, 16, 10, FontStyleRegular, mutedColor);
+		// 行高被条目数压扁时（窗口 760 高、12 条只剩 38），两行文字整体靠上摆，
+		// 标题和说明分别居中，别让说明钻到下一行的底色里去。
+		const float textTop = ry + (rh - 34.0f) * 0.5f;
+		TextSingleLine(g, entry.title, x + 34, textTop, leftW - 142, 17, 12, FontStyleBold, titleColor);
+		TextSingleLine(g, entry.detail, x + 34, textTop + 17, leftW - 142, 15, 10, FontStyleRegular, mutedColor);
 		repairRowRects[i] = ToRect(RectF(x + leftW - 96, ry + (rh - 28.0f) * 0.5f, 60, 28));
 		PaintButton(g, RectF(x + leftW - 96, ry + (rh - 28.0f) * 0.5f, 60, 28), L"修复",
 			kRepairRowFirst + i, ButtonStyle::Tonal, 14, -1);

@@ -555,7 +555,7 @@ private:
 	int HitSponsorsPageAt(POINT point) const;
 	// 「系统修复」页：把常见的策略锁一条条放开。逐条点，也可以一次全修。
 	// 不做预扫描 —— 用户来这一页是要「修」，点下去那一下顺手读一遍现状就够了。
-	std::array<RECT, 11> repairRowRects{};
+	std::array<RECT, 12> repairRowRects{};
 	std::array<RECT, 12> repairToolRects{};
 	RECT repairAllRect{};
 	std::wstring repairStatus;
