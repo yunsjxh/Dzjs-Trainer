@@ -40,6 +40,11 @@ const EduProduct* FindProduct(const std::wstring& name);
 // family: 0=<10.0, 1=10.0~11.0, 2=11.0 首个发布, 3=11.06 第三版~12.0（默认）。
 std::wstring JiFangTempPassword(int family, const SYSTEMTIME& date, const std::wstring& computerName);
 
+// 机房管理助手 7.5+ 的随机名进程：名字长度 >= 8、点号前只含 f..v、
+// 位于 Program Files 下，且不是 smss/sihost/spoolsv。
+// 判定逻辑与 MythwareToolkit 的 assistant.cpp 一致。
+DWORD FindJiFangRandomProcess(std::wstring* nameOut);
+
 // 极域 U 盘限制：服务 TDFileFilter。deleteService=true 时会删除服务（不可逆）。
 bool RemoveUsbRestriction(bool deleteService, std::wstring* report);
 

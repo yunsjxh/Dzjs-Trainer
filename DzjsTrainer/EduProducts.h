@@ -66,9 +66,12 @@ static const EduProcessRule kVeyonRules[] = {
 // prozs.exe、zmserv.exe。名字本身足够独特，不再要求路径特征。
 // 进程名来源：MythwareToolkit 文档（BengbuGuards/MythwareToolkit）。
 static const EduProcessRule kJiFangRules[] = {
-	{ L"jfglzs.exe", L"" },
-	{ L"prozs.exe",  L"" },
-	{ L"zmserv.exe", L"" },
+	{ L"jfglzs.exe",  L"" },
+	{ L"jfglzsp.exe", L"" },
+	{ L"jfglzsn.exe", L"" },
+	{ L"prozs.exe",   L"" },
+	{ L"przs.exe",    L"" },
+	{ L"zmserv.exe",  L"" },
 };
 
 static const EduProduct kEduProducts[] = {

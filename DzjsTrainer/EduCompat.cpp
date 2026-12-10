@@ -126,6 +126,20 @@ bool EndProcesses(const EduProduct& product, std::wstring* report)
 		AppendReport(report, (ok ? L"已结束：" : L"结束失败：") + item.path);
 		any = any || ok != FALSE;
 	}
+	// 机房管理助手 7.5+ 的学生端用随机进程名，规则表命中不了，单独按启发式补一刀。
+	if (wcscmp(product.name, L"机房管理助手") == 0) {
+		std::wstring randomPath;
+		const DWORD randomPid = FindJiFangRandomProcess(&randomPath);
+		if (randomPid != 0) {
+			HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, randomPid);
+			if (process) {
+				const BOOL ok = TerminateProcess(process, 0);
+				CloseHandle(process);
+				AppendReport(report, (ok ? L"已结束随机名实例：" : L"结束随机名实例失败：") + randomPath);
+				any = any || ok != FALSE;
+			}
+		}
+	}
 	if (!any) AppendReport(report, std::wstring(L"[") + product.name + L"] 没有正在运行的实例");
 	return any;
 }
@@ -262,6 +276,50 @@ bool RemoveUsbRestriction(bool deleteService, std::wstring* report)
 	CloseServiceHandle(service);
 	CloseServiceHandle(manager);
 	return ok;
+}
+
+
+DWORD FindJiFangRandomProcess(std::wstring* nameOut)
+{
+	// 依据 MythwareToolkit assistant.cpp 的启发式：
+	//   - 进程名长度 >= 8，点号前每个字符都在 'f'..'v'
+	//   - 排除 smss.exe / sihost.exe / spoolsv.exe
+	//   - 可执行文件位于 Program Files 下
+	// 命中的第一个即为机房管理助手 7.5+ 的随机名宿主。
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snapshot == INVALID_HANDLE_VALUE) return 0;
+
+	DWORD result = 0;
+	PROCESSENTRY32W entry{ sizeof(entry) };
+	if (Process32FirstW(snapshot, &entry)) {
+		do {
+			const std::wstring name = entry.szExeFile;
+			if (name.size() < 8) continue;
+			const size_t dot = name.find(L'.');
+			if (dot == std::wstring::npos || dot < 4) continue;
+
+			bool lettersOk = true;
+			for (size_t i = 0; i < dot; ++i) {
+				const wchar_t ch = name[i];
+				if (ch < L'f' || ch > L'v') { lettersOk = false; break; }
+			}
+			if (!lettersOk) continue;
+			if (_wcsicmp(name.c_str(), L"smss.exe") == 0) continue;
+			if (_wcsicmp(name.c_str(), L"sihost.exe") == 0) continue;
+			if (_wcsicmp(name.c_str(), L"spoolsv.exe") == 0) continue;
+
+			const std::wstring path = QueryImagePath(entry.th32ProcessID);
+			if (path.empty()) continue;
+			// 只认 Program Files 下的实例，避免误伤用户目录里的同名程序。
+			if (_wcsnicmp(path.c_str(), L"C:\\Program Files", 16) != 0) continue;
+
+			result = entry.th32ProcessID;
+			if (nameOut) *nameOut = path;
+			break;
+		} while (Process32NextW(snapshot, &entry));
+	}
+	CloseHandle(snapshot);
+	return result;
 }
 
 } // namespace edu
