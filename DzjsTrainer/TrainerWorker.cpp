@@ -1278,12 +1278,17 @@ void TrainerWorkerInternal::RunEduCompatInject()
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snapshot == INVALID_HANDLE_VALUE) return;
 
-	bool injectedOne = false;
+	// 一轮最多处理 4 个目标：64 位目标要起注入助手并等待，太多会拖慢定时器。
+	// 同一种产品的多个进程（例如联想传奇的 PsGhost + Student）都要注入，不能
+	// 命中一个就收工，否则"自动识别"只覆盖第一个进程。
+	const int kMaxPerRound = 4;
+	int injectedThisRound = 0;
+	std::set<std::wstring> activeProducts;
 	PROCESSENTRY32W entry = {};
 	entry.dwSize = sizeof(entry);
 	if (Process32FirstW(snapshot, &entry)) {
 		do {
-			if (injectedOne) break;
+			if (injectedThisRound >= kMaxPerRound) break;
 
 			const DWORD pid = entry.th32ProcessID;
 			if (pid <= 4) continue;
@@ -1303,7 +1308,8 @@ void TrainerWorkerInternal::RunEduCompatInject()
 			std::wstring status;
 			const std::wstring target = std::to_wstring(pid);
 			if (InjectCustomProcess(target.c_str(), &status)) {
-				injectedOne = true;
+				++injectedThisRound;
+				activeProducts.insert(product);
 				currentLogger->Log(L"[%s] 已自动注入 %s [PID %lu]", product, entry.szExeFile, pid);
 				// EduAutoLift=TRUE 时顺手解除任务管理器/CMD/运行的策略限制，
 				// 只做一次；默认关闭，避免在不需要的机器上改策略。
@@ -1323,6 +1329,19 @@ void TrainerWorkerInternal::RunEduCompatInject()
 		} while (Process32NextW(snapshot, &entry));
 	}
 	CloseHandle(snapshot);
+
+	// 产品切换：不重启、不停注入，只记录进入/退出，便于日志里还原现场。
+	if (activeProducts != _EduActiveProducts) {
+		for (const auto& name : activeProducts) {
+			if (_EduActiveProducts.find(name) == _EduActiveProducts.end())
+				currentLogger->LogInfo(L"[EduCompat] 检测到产品：%s", name.c_str());
+		}
+		for (const auto& name : _EduActiveProducts) {
+			if (activeProducts.find(name) == activeProducts.end())
+				currentLogger->LogInfo(L"[EduCompat] 产品已退出：%s", name.c_str());
+		}
+		_EduActiveProducts = activeProducts;
+	}
 }
 
 std::wstring TrainerWorkerInternal::GetCustomInjectedList()

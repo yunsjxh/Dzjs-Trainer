@@ -3,6 +3,7 @@
 #include <string>
 #include <list>
 #include <map>
+#include <set>
 #include "SysHlp.h"
 
 enum TrainerWorkerOp {
@@ -153,6 +154,8 @@ private:
 	std::map<DWORD, ULONGLONG> _EduInjectBlocked;
 	// EduAutoLift 打开时，同一次运行只解除一次限制。
 	bool _EduLifted = false;
+	// 上一轮检测到的产品集合，用于记录进入/退出（产品切换不重启）。
+	std::set<std::wstring> _EduActiveProducts;
 	bool ResolveCustomTarget(LPCWSTR target, DWORD* outPid, std::wstring* outName, std::wstring* status);
 	bool IsSelfCustomTarget(DWORD pid, LPCWSTR name, std::wstring* status);
 	bool DetectTargetBitness(DWORD pid, bool* outIs64, std::wstring* status);
