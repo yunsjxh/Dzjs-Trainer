@@ -125,6 +125,9 @@ private:
 	bool trayIconRegistered = false;
 	HMENU hMenuTray = nullptr;
 	int WM_TASKBARCREATED = 0;
+	// 角放鼠标手势：右上角左右键同按切换广播窗口模式。
+	bool gestureLatched = false;
+	void CheckMouseGesture();
 	int hotkeyShowHide = 0;
 	int hotkeySwFull = 0;
 	HHOOK keyboardInputHook = nullptr;
