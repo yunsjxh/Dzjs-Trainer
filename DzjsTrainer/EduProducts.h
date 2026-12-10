@@ -49,10 +49,18 @@ static const EduProcessRule kParasagaRules[] = {
 	{ L"Student.exe", L"parasaga" },
 };
 
+// Veyon（开源课堂管理）：服务进程 veyon-server.exe，会话侧 veyon-worker.exe，
+// 安装目录默认 C:\Program Files\Veyon。规则来自其公开文档与安装布局，尚未实机验证。
+static const EduProcessRule kVeyonRules[] = {
+	{ L"veyon-server.exe", L"veyon" },
+	{ L"veyon-worker.exe", L"veyon" },
+};
+
 static const EduProduct kEduProducts[] = {
 	{ L"伽卡他卡", kGakatakaRules,  _countof(kGakatakaRules) },
 	{ L"红蜘蛛",   kRedSpiderRules, _countof(kRedSpiderRules) },
 	{ L"联想传奇", kParasagaRules,  _countof(kParasagaRules) },
+	{ L"Veyon",    kVeyonRules,    _countof(kVeyonRules) },
 };
 
 static const int kEduProductCount = _countof(kEduProducts);
