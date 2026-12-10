@@ -151,6 +151,8 @@ private:
 	bool _EduCompatEnabled = true;
 	ULONGLONG _LastEduCompatScan = 0;
 	std::map<DWORD, ULONGLONG> _EduInjectBlocked;
+	// EduAutoLift 打开时，同一次运行只解除一次限制。
+	bool _EduLifted = false;
 	bool ResolveCustomTarget(LPCWSTR target, DWORD* outPid, std::wstring* outName, std::wstring* status);
 	bool IsSelfCustomTarget(DWORD pid, LPCWSTR name, std::wstring* status);
 	bool DetectTargetBitness(DWORD pid, bool* outIs64, std::wstring* status);

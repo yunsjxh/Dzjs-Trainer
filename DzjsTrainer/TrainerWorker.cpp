@@ -14,6 +14,7 @@
 #include "SettingHlp.h"
 #include "RegHlp.h"
 #include "EduProducts.h"
+#include "EduCompat.h"
 #include <TlHelp32.h>
 
 extern JTApp *currentApp;
@@ -1304,6 +1305,15 @@ void TrainerWorkerInternal::RunEduCompatInject()
 			if (InjectCustomProcess(target.c_str(), &status)) {
 				injectedOne = true;
 				currentLogger->Log(L"[%s] 已自动注入 %s [PID %lu]", product, entry.szExeFile, pid);
+				// EduAutoLift=TRUE 时顺手解除任务管理器/CMD/运行的策略限制，
+				// 只做一次；默认关闭，避免在不需要的机器上改策略。
+				if (!_EduLifted && currentApp && currentApp->GetSettings()
+					&& currentApp->GetSettings()->GetSettingBool(L"EduAutoLift", false)) {
+					std::wstring liftReport;
+					const int changed = edu::LiftRestrictions(&liftReport);
+					_EduLifted = true;
+					currentLogger->LogInfo(L"[%s] 自动解除限制 %d 项", product, changed);
+				}
 			}
 			else {
 				_EduInjectBlocked[pid] = now;

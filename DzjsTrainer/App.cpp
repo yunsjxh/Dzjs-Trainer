@@ -1,4 +1,5 @@
 ﻿#include "stdafx.h"
+#include "EduCompat.h"
 #include "../DzjsTrainerUpdater/BuiltinUpdate.h"
 #include "resource.h"
 #include "DzjsTrainer.h"
@@ -829,6 +830,53 @@ int JTAppInternal::RunInternal()
 		if (oldStatus == -1)
 			return 0;
 	}
+	if (!appEduAction.empty()) {
+		// 一次性 CLI：不建 UI、不装驱动，只做识别/结束/解除。
+		std::wstring report;
+		if (appEduAction == L"list") {
+			const auto detected = edu::DetectRunning();
+			if (detected.empty()) report = L"没有检测到已登记的学生端";
+			for (const auto& item : detected) {
+				if (!report.empty()) report += L"\r\n";
+				report += std::wstring(item.product->name) + L" pid=" + std::to_wstring(item.pid) + L" " + item.path;
+			}
+		}
+		else if (appEduAction == L"end") {
+			const EduProduct* product = edu::FindProduct(appEduProductName);
+			if (!product) {
+				report = L"未知产品：" + appEduProductName;
+			}
+			else {
+				edu::StopServices(*product, &report);
+				edu::EndProcesses(*product, &report);
+				const int changed = edu::LiftRestrictions(&report);
+				report += L"\r\n解除限制项：" + std::to_wstring(changed);
+			}
+		}
+		else if (appEduAction == L"pass") {
+			// 机房管理助手临时密码：按四个版本区间各算一遍，避免猜错版本。
+			SYSTEMTIME today{};
+			GetLocalTime(&today);
+			wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1] = {};
+			DWORD computerLength = _countof(computer);
+			GetComputerNameW(computer, &computerLength);
+			const wchar_t* labels[] = { L"<10.0", L"10.0~11.0", L"11.0 首个", L"11.06 第三版~12.0" };
+			for (int family = 0; family < 4; ++family) {
+				if (!report.empty()) report += L"\r\n";
+				report += std::wstring(labels[family]) + L" = " +
+					edu::JiFangTempPassword(family, today, computer);
+			}
+		}
+		else if (appEduAction == L"usb") {
+			edu::RemoveUsbRestriction(false, &report);
+		}
+		else {
+			const int changed = edu::LiftRestrictions(&report);
+			report += L"\r\n解除限制项：" + std::to_wstring(changed);
+		}
+		appLogger->LogInfo(L"EDU-CLI action=%s\r\n%s", appEduAction.c_str(), report.c_str());
+		return 0;
+	}
 	if (CheckAndInstall()) return APP_FAIL_INSTALL;
 	if (appIsInstaller) return 0;
 	CloseSourceDir();
@@ -1229,6 +1277,17 @@ void JTAppInternal::InitArgs()
 	if (FindArgInCommandLine(appArgList, appArgCount, L"b") != -1) appArgBreak = true;
 	if (FindArgInCommandLine(appArgList, appArgCount, L"break") != -1) appArgBreak = true;
 	if (FindArgInCommandLine(appArgList, appArgCount, L"r1") != -1) appIsRecover = true;
+	if (FindArgInCommandLine(appArgList, appArgCount, L"edu-list") != -1) appEduAction = L"list";
+	if (FindArgInCommandLine(appArgList, appArgCount, L"edu-lift") != -1) appEduAction = L"lift";
+	if (FindArgInCommandLine(appArgList, appArgCount, L"edu-pass") != -1) appEduAction = L"pass";
+	if (FindArgInCommandLine(appArgList, appArgCount, L"edu-usb") != -1) appEduAction = L"usb";
+	{
+		const int eduEnd = FindArgInCommandLine(appArgList, appArgCount, L"edu-end");
+		if (eduEnd >= 0 && eduEnd + 1 < appArgCount) {
+			appEduAction = L"end";
+			appEduProductName = appArgList[eduEnd + 1];
+		}
+	}
 	if (FindArgInCommandLine(appArgList, appArgCount, L"h") != -1) appIsHiddenMode = true;
 	if (FindArgInCommandLine(appArgList, appArgCount, L"hidden") != -1) appIsHiddenMode = true;
 	if (FindArgInCommandLine(appArgList, appArgCount, L"config") != -1) appIsConfigMode = true;

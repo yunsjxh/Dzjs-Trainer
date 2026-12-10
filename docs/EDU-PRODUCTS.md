@@ -25,7 +25,7 @@
 | 红蜘蛛 | `REDAgent.exe` + `3000soft` / `red spider` | REDAgent | 通用钩子表 | 初步适配 |
 | 联想传奇 | `PsGhost.exe` / `Student.exe` + `cyberclass` / `parasaga` | 两者都注入 | 通用钩子表 | 初步适配 |
 | Veyon | `veyon-server.exe` / `veyon-worker.exe` + 路径含 `veyon` | 服务进程与会话进程 | 通用钩子表 | **未实机验证**，规则来自其公开文档与安装布局 |
-| 机房管理助手 | 待采集 | 待定 | 待定 | 只有"适配基础"，缺进程/服务清单 |
+| 机房管理助手 | `jfglzs.exe` / `prozs.exe` / `zmserv.exe`（仅进程名） | 上述进程 | 通用钩子表 | 规则来自 MythwareToolkit 文档；进程名固定部分已覆盖 |
 | 凌波 / 科优达 / 希沃管家 | 待采集 | 待定 | 待定 | 无可靠资料，未写规则 |
 
 ## 三、为什么不照搬 ECTools

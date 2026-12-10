@@ -121,6 +121,9 @@ private:
 	bool appArgForceCheckFileMd5 = false;
 	bool appArgRemoveUpdater = false;
 	bool appArgBreak = false;
+	// 电子教室产品处理（一次性命令行）：--edu-list / --edu-end <名称> / --edu-lift
+	std::wstring appEduAction;
+	std::wstring appEduProductName;
 	bool appNeedInstallIniTemple = false;
 	bool appIsInstaller = false;
 	bool appIsRecover = false;
