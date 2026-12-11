@@ -1,4 +1,4 @@
-# 其他电子教室产品：识别、执行策略与待采集项
+﻿# 其他电子教室产品：识别、执行策略与待采集项
 
 本文件说明除极域之外的学生端怎么被认出来、认出之后走哪条路径，以及**没有可靠资料时宁可
 不写规则**的理由。规则表在 `DzjsTrainer/EduProducts.h`。
@@ -25,7 +25,7 @@
 | 红蜘蛛 | `REDAgent.exe` + `3000soft` / `red spider` | REDAgent | 通用钩子表 | 初步适配 |
 | 联想传奇 | `PsGhost.exe` / `Student.exe` + `cyberclass` / `parasaga` | 两者都注入 | 通用钩子表 | 初步适配 |
 | Veyon | `veyon-server.exe` / `veyon-worker.exe` + 路径含 `veyon` | 服务进程与会话进程 | 通用钩子表 | **未实机验证**，规则来自其公开文档与安装布局 |
-| 机房管理助手 | `jfglzs.exe` / `prozs.exe` / `zmserv.exe`（仅进程名） | 上述进程 | 通用钩子表 | 规则来自 MythwareToolkit 文档；进程名固定部分已覆盖 |
+| 机房管理助手 | 六个固定名 + 7.5+ 随机名（注册表 + `zmserv` 服务 + Program Files 三重校验） | 上述进程 | 通用钩子表 | 规则来自 MythwareToolkit 文档；随机名需三重证据才认 |
 | 凌波 / 科优达 / 希沃管家 | 待采集 | 待定 | 待定 | 无可靠资料，未写规则 |
 
 ## 三、为什么不照搬 ECTools
