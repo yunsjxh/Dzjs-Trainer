@@ -14,6 +14,7 @@
 #include "SettingHlp.h"
 #include "RegHlp.h"
 #include "EduProducts.h"
+#include "EduPure.h"
 #include "EduCompat.h"
 #include <TlHelp32.h>
 
@@ -642,8 +643,7 @@ bool TrainerWorkerInternal::ReadTopDomanPassword(BOOL forceKnock)
 		
 		if (StrEqual(Data, L"Passwd[123456]")) goto READ_EX; //6.0以后读取不了了，都显示Passwd[123456]，用新的方法读取
 		else {
-			_TopDomainPassword = Data;
-			_TopDomainPassword = _TopDomainPassword.substr(6, _TopDomainPassword.size() - 6);
+			_TopDomainPassword = EduStripUninstallPrefix(Data);
 			return true;
 		}
 

@@ -1,5 +1,6 @@
 ﻿#include "stdafx.h"
 #include "EduCompat.h"
+#include "EduPure.h"
 
 #include <tlhelp32.h>
 #include <shlobj.h>
@@ -281,42 +282,8 @@ int LiftRestrictions(std::wstring* report)
 
 std::wstring JiFangTempPassword(int family, const SYSTEMTIME& date, const std::wstring& computerName)
 {
-	// 算法来源：MythwareToolkit 文档里的"助手临时密码算法（v9.x ~ v12.0）"。
-	// 四个分支对应四个版本区间，调用方自己选 family。
-	const int year = date.wYear;
-	const int month = date.wMonth;
-	const int day = date.wDay;
-	auto toBase7 = [](long long value) {
-		if (value <= 0) return std::wstring(L"0");
-		std::wstring digits;
-		while (value > 0) {
-			digits.insert(digits.begin(), static_cast<wchar_t>(L'0' + (value % 7)));
-			value /= 7;
-		}
-		return digits;
-	};
-
-	switch (family) {
-	case 0: {
-		// 10.0 前：首位 8，其后为 16 × (年×91 + 月×13 + 日×57)
-		const long long body = 16LL * (year * 91LL + month * 13LL + day * 57LL);
-		return std::wstring(L"8") + std::to_wstring(body);
-	}
-	case 1: {
-		// 10.0 ~ 11.0：上一版结果 + 11
-		const long long body = 16LL * (year * 91LL + month * 13LL + day * 57LL) + 11;
-		return std::wstring(L"8") + std::to_wstring(body);
-	}
-	case 2: {
-		// 11.0 ~ 11.06 首个发布版
-		return std::to_wstring(year * 789LL + month * 123LL + day * 456LL + 111LL);
-	}
-	default: {
-		// 11.06 第三版 ~ 12.0：月×159 + 日×357 + 计算机名末位 ASCII×258，转 7 进制
-		const int last = computerName.empty() ? 0 : static_cast<int>(computerName.back());
-		return toBase7(month * 159LL + day * 357LL + last * 258LL);
-	}
-	}
+	const wchar_t last = computerName.empty() ? L'\0' : computerName.back();
+	return EduJiFangTempPassword(family, date.wYear, date.wMonth, date.wDay, last);
 }
 
 bool RemoveUsbRestriction(bool deleteService, std::wstring* report)
@@ -385,20 +352,8 @@ DWORD FindJiFangRandomProcess(std::wstring* nameOut)
 	PROCESSENTRY32W entry{ sizeof(entry) };
 	if (Process32FirstW(snapshot, &entry)) {
 		do {
-			const std::wstring name = entry.szExeFile;
-			if (name.size() < 8) continue;
-			const size_t dot = name.find(L'.');
-			if (dot == std::wstring::npos || dot < 4) continue;
-
-			bool lettersOk = true;
-			for (size_t i = 0; i < dot; ++i) {
-				const wchar_t ch = name[i];
-				if (ch < L'f' || ch > L'v') { lettersOk = false; break; }
-			}
-			if (!lettersOk) continue;
-			if (_wcsicmp(name.c_str(), L"smss.exe") == 0) continue;
-			if (_wcsicmp(name.c_str(), L"sihost.exe") == 0) continue;
-			if (_wcsicmp(name.c_str(), L"spoolsv.exe") == 0) continue;
+			// 形状判定在 EduPure.h 里，由 tests/edu_pure_tests.cpp 覆盖边界。
+			if (!EduLooksLikeJiFangRandomName(entry.szExeFile)) continue;
 
 			const std::wstring path = QueryImagePath(entry.th32ProcessID);
 			if (path.empty()) continue;
