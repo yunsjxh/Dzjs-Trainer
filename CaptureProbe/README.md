@@ -47,6 +47,14 @@ CaptureProbe 用于验证截屏替换的兼容性。
 
 ## 跑起来
 
+本工具不在主解决方案中。先在 Git Bash 中检查并调整 `build.sh` 的 `ROOT`、`VC`、`KIT`、`SDKVER` 和 `CL` 路径；脚本当前使用维护者电脑的绝对路径，不能直接照搬到其他电脑。然后在仓库根目录运行：
+
+```sh
+sh CaptureProbe/build.sh
+```
+
+产物位于 `Release/captureprobe-x86/` 和 `Release/captureprobe-x64/`。验证 Hooks 时，先通过主程序的「进程注入」页向探针加载相同位数的兼容模块，再运行测试。
+
 ```
 CaptureProbe-x64.exe                   图形界面，F5 跑全部，Enter 跑选中
 CaptureProbe-x64.exe --all             跑一遍就退，结果写进 probe-out\

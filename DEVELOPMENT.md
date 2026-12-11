@@ -1,8 +1,12 @@
 # 开发者说明
 
-[README](README.md) 介绍运行方式、系统要求和驱动签名。本文介绍代码结构、实现约定、构建和验证。
+[README](README.md) 介绍下载、使用和常见问题。本文供想编译、修改代码或发布自己版本的人阅读。
 
-以实际发布的代码为准（当前开发分支 `baseline-1.0.6`；`main` 落后多个发布版本）。本文与代码不一致时，改本文。
+第一次参与开发，建议先看[构建](#构建)，再根据[代码结构](#代码结构)找到要改的模块。验证方法见[调试](#调试)，提交前看[提交约定](#提交约定)。要分发自己的版本，还需要准备[发布构建](#发布构建)所需的签名和令牌。
+
+请确认检出的提交与目标版本一致。分支名不代表版本号，也不要默认 `main` 包含最新发布代码。本文保留了实现细节和历史排错记录；当前设置以源码和 [README 的配置说明](README.md#配置)为准。
+
+历史故障段落中的异常地址、样本路径和验证结果来自当时的测试，不表示当前版本仍会出现同样故障。钩子数量、发布者数量等容易变化的信息，请以对应源码中的表为准。
 
 ## 代码结构
 
@@ -17,39 +21,54 @@
 | `JiYuAvKernel/`、`JiYuAvCtl/`、`JiYuAvShared/` | 辅助 AV 驱动及其控制端 |
 | `CaptureProbe/` | 抓屏路径验证器，不进解决方案，见下面的「验证工具」 |
 | `tools/` | 驱动签名、令牌生成、发布打包脚本 |
-| `update-server/` | 更新通道服务端（PHP），不在本仓库 |
+| `update-server/` | 本地更新服务相关材料；正式服务端的部署与签发材料不随开源源码完整提供 |
 | `website/` | 站点静态资源 |
 
 依赖是单向的：`DzjsTrainer` 依赖 `DzjsTrainerUI` 和 `DzjsTrainerHooks`，反过来不成立。UI 通过 `TrainerWorkerCallback` 拿状态，不直接碰驱动。
+
+从整体上看，主程序负责协调，UI 负责显示和交互，驱动提供内核能力，Hooks 兼容层处理目标进程里的窗口、输入和显示行为。UI 是链接进主程序的静态库，不是独立运行的应用。
+
+```mermaid
+flowchart TD
+    UI[桌面界面] <--> App[主程序与工作线程]
+    App --> Driver[x64 主驱动]
+    App --> Hooks32[32 位兼容模块]
+    App --> Helper[64 位注入助手]
+    Helper --> Hooks64[64 位兼容模块]
+    App --> AV[辅助 AV 驱动]
+    App --> Updater[独立更新子进程]
+```
+
+排查启动和资源释放，从 `App.cpp` 看起；排查检测、接管和状态同步，从 `TrainerWorker.cpp` 看起；修改产品匹配规则看 `EduProducts.h`；页面和系统修复主要在 `DzjsTrainerUI/MainWindow.cpp`。本地可能有历史源码副本，先确认文件是否被当前工程引用。
 
 ## 三条运行路径
 
 理解这个项目最关键的一点：**驱动、注入层、主程序是三条可以独立失败的路径。**
 
 1. **主程序**：装不上驱动也照常起。`PrepareAndStartProtectionEarly` 失败只写一条 warn，后面继续安装、继续开界面。
-2. **驱动**：可选能力。没有它，缺的是内核级杀进程、进程自保护和 AV 扫描，其余功能不受影响。
+2. **驱动**：主驱动和辅助 AV 驱动提供各自的内核能力。缺少对应驱动时，相关进程操作、自我保护或扫描不可用。
 3. **注入层**：由主程序按目标进程释放并注入，跟驱动是否存在无关。
 
 所以排查问题先问「哪一条路径坏了」，不要一上来就当整体故障。
 
 ## 构建
 
-```powershell
-& "D:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\amd64\MSBuild.exe" `
-  DzjsTrainer.sln /t:Build /p:Configuration=Release /p:Platform=x86 /m
-```
+只想使用软件，请下载发布包。下面介绍源码构建：**编译通过、程序能运行、驱动能加载、能接收正式更新，需要分别检查。** 仓库使用示例卸载令牌和更新公钥，普通构建不能直接当作正式发行版分发。
+
+以下命令在包含 `DzjsTrainer.sln` 的仓库根目录执行，根据工程文件整理。首次构建请按[完整准备顺序](#换一台电脑时的完整准备顺序)补齐内嵌资源。本次文档整理未执行完整构建或干净机器验证。
 
 ### 环境
 
 构建环境需要以下组件。
 
-- **Visual Studio**，本机是 18 Community（MSVC 14.51）。装的时候勾「使用 C++ 的桌面开发」，组件里要有 **v143 生成工具**——新版默认给的是 v145，而工程全部固定 `v143`，缺了就报找不到工具集。
-- **Windows SDK**，本机 10.0.28000。
-- **WDK**，勾「Windows 驱动程序工具包」。装完才有 `WindowsKernelModeDriver10.0` 这个平台工具集，驱动工程靠它。
+- **Visual Studio 与 C++ 桌面开发组件**：用户态工程指定 `v143`。使用较新的 VS 时，也要安装 v143，不能只装默认工具集。
+- **Windows SDK 与 WDK**：主驱动、辅助 AV 驱动和部分测试工程指定 `10.0.28000.0`。驱动需要 WDK 提供的 `WindowsKernelModeDriver10.0` 工具集。
+- **Boost 头文件**：仓库不附带 Boost，通过 `BoostIncludeDir` 指向包含 `boost/asio.hpp` 的目录。
+- **其他工具按需安装**：独立探针使用 CMake 或 Git Bash；密钥生成和发布脚本可能使用 Python、OpenSSL、SignTool 和 UPX。
 
-**别用 Build Tools 顶替 Visual Studio。** 驱动工具集只在完整 VS 实例里注册，Build Tools 加 WDK 的裸组合编驱动会直接报工具集缺失，而且报错不会告诉你是这个原因。
+完整构建包含驱动，建议使用已完成 WDK 集成的 Visual Studio 环境。只安装 C++ Build Tools 不代表驱动工具链已经可用；遇到工具集缺失时，先检查安装和集成状态。
 
-SDK 版本对不上时：用户态工程写的是 `10.0`，自动取本机最新，不用管；`DzjsTrainerDriver.vcxproj` 里固定写死 `10.0.28000.0`，装不到这个版本就改这一行，换成实际装上的版本号。
+部分用户态工程使用 `10.0`，由工具链选择已安装版本。如果要改用其他 SDK，需要检查主驱动、AV 和测试工程中的固定版本，并重新验证兼容性。
 
 确认装在哪：
 
@@ -60,30 +79,91 @@ SDK 版本对不上时：用户态工程写的是 `10.0`，自动取本机最新
 (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
 ```
 
-本机两者都不在默认的 C 盘：VS 在 `D:\Program Files\Microsoft Visual Studio\18\Community`，Kits 在 `D:\Windows Kits\10`。普通 PowerShell 里 `MSBuild.exe` 不在 PATH，要么写完整路径，要么用 VS 附带的「开发者 PowerShell」。
+下面的 PowerShell 构建命令使用 VS 附带的「开发者 PowerShell」。普通终端找不到 `MSBuild.exe` 时，可根据 `vswhere.exe` 返回的安装目录定位它。
 
 ### 构建约束
 
-- **解决方案的平台名是 `x86`，工程文件里叫 `Win32`。** 跑解决方案用 `x86`；单独构建某个 `.vcxproj` 时要写 `Platform=Win32`，写成 `x86` 会报 MSB4126。
-- **单工程构建必须显式给 `-p:SolutionDir=<仓库根>\`。** 否则 `$(SolutionDir)` 会解析到 vcxproj 所在目录，资源路径和输出路径全错。
+- **32 位平台在主解决方案中叫 `x86`，在工程中叫 `Win32`。** 单独构建 32 位工程使用 `Platform=Win32`，64 位工程使用 `Platform=x64`。
+- **单工程构建显式传入 `SolutionDir`。** 它应指向带结尾反斜杠的仓库根目录，避免资源和输出路径偏移。
 - **`-p:BuildProjectReferences=false` 不会重建 `DzjsTrainerUI` 静态库。** 只改 UI 时先单独编 UI，再编主程序；判据是新符号真的进了 `Release/DzjsTrainerUI.lib`（`dumpbin /symbols` 或直接 grep），不是构建返回 0。
 - **发版时重建主程序会把压好的 `DzjsTrainerUpdater.exe` 覆盖回未压缩版。** 主工程对它有 ProjectReference，`-t:Rebuild` 会连带重建依赖，`upx -9` 白做，内嵌进主程序的是 275 KB 的胖版。压完只能 `-t:Build -p:BuildProjectReferences=false` 重链；判据是内嵌资源的 size（压缩后约 130 KB），不是"构建成功"。
-- **内存紧张时 `MainWindow.cpp` 会报 `C1060: 编译器的堆空间不足`。** 32 位 cl.exe 的堆先到顶，跟代码无关——本机开着两个 VMware 虚拟机、空闲内存只剩 1 GB 时必现。临时给 `Release|Win32` 的 `AdditionalOptions` 加 `/Zm500` 编一次，编完还原；根治是少开一个虚拟机。`PreferredToolArchitecture=x64` 不行，它会把工具集换成 14.42。
-- **`/t:Build` 会静默跳过它认为「最新」的工程。** 构建成功与否看产物时间戳，不看退出码。
-- **带中文注释的源文件必须是 UTF-8 BOM。** MSVC 在没有 BOM 时按本地代码页读，中文注释会把后面的换行和字符串一起吃掉，报出来的错误位置和真实位置对不上。
+- **`C1060` 表示编译器内存不足。** 先释放内存，检查编译器架构和工具集版本。维护记录中曾通过临时调整 `/Zm` 完成编译，具体处理仍应以完整错误和当前环境为准。
+- **`/t:Build` 会跳过它认为已经最新的工程。** 除了检查退出码，还要核对构建日志、产物时间戳和内嵌资源，确认没有复用旧产物。
+- **保留源文件现有编码。** 部分工程依赖 UTF-8 BOM，部分文件使用 `/utf-8`。修改中文注释时不要顺手去掉 BOM。
 - **Boost 只能外部提供。** `DzjsTrainerUI` 的 `TeacherEndpoint/` 用 asio，仓库不含 Boost 本体，通过 `-p:BoostIncludeDir=` 传入；路径不对会在编译前直接报错，不会编到一半才炸。
-- **`MSB6001 命令行的开关无效` 通常不是参数写错。** 这个报错往外带的是 `System.ArgumentException: 已添加项。字典中的关键字:"Path" 所添加的关键字:"PATH"` —— 说明当前进程的环境块里同时存在 `Path` / `PATH` / `path` 几份同名变量，MSBuild 给 cl.exe 拼环境时字典撞了。换个干净的 shell 跑就没事（本机 PowerShell 会话里是脏的，走 Git Bash 反而正常）。查法：`[Environment]::GetEnvironmentVariables().Keys | ? { $_ -match '(?i)^path$' }`，返回好几个就是它。
+- **`MSB6001` 要看完整错误。** 如果内层异常提到重复的 `Path` / `PATH`，换一个干净的开发者终端再试。可用 `[Environment]::GetEnvironmentVariables().Keys | Where-Object { $_ -match '(?i)^path$' }` 检查；其他情况按实际错误排查。
 
-构建顺序（手工分步时）：驱动 x64 → `DzjsTrainerHooks`（两个位数）→ `DzjsTrainerInjector64` → `DzjsTrainerUpdaterExe` → `DzjsTrainerUI` → `DzjsTrainer`。用解决方案构建就不用管，依赖已经配好。
+构建顺序（手工分步时）：主驱动 x64、辅助 AV 驱动 → `DzjsTrainerHooks`（两个位数）→ `DzjsTrainerInjector64` → `DzjsTrainerUpdaterExe` → `DzjsTrainerUI` → `DzjsTrainer`。解决方案会处理其中已声明的工程依赖。
 
-驱动单独构建时平台写 `x64`，这是唯一不用 `x86` / `Win32` 的工程：
+上面的解决方案依赖只覆盖已加入的工程。干净环境仍要先准备 x64 Hooks、独立的 64 位注入助手，以及 `JiYuAvRelease/JiYuAvKernel.sys`，否则主程序内嵌资源不齐。
+
+主驱动单独构建时使用 `x64`：
 
 ```powershell
-& "D:\Program Files\Microsoft Visual Studio\18\Community\MSBuild\Current\Bin\amd64\MSBuild.exe" `
-  DzjsTrainerDriver\DzjsTrainerDriver.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 /m
+$repoRoot = (Get-Location).Path + '\'
+MSBuild.exe DzjsTrainerDriver\DzjsTrainerDriver.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 "/p:SolutionDir=$repoRoot" /m
 ```
 
 注意 `DzjsTrainerInjector64` 不在解决方案里，用 `cl.exe` + `build.sh` 单独出。同理 `CaptureProbe`。
+
+### 换一台电脑时的完整准备顺序
+
+先获取包含目标版本的源码并记录提交。复现发行版时，使用与该版本对应的源码引用。
+
+准备 Boost，找到包含 `boost` 文件夹的那一级目录。工程默认值是维护者本机路径，换机器要通过参数覆盖：
+
+```powershell
+$boostInclude = 'C:\deps\boost'
+Test-Path "$boostInclude\boost\asio.hpp"
+```
+
+返回 `True` 后，在 VS 开发者 PowerShell 的仓库根目录先构建额外资源：
+
+```powershell
+$repoRoot = (Get-Location).Path + '\'
+MSBuild.exe DzjsTrainerHooks\DzjsTrainerHooks.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 "/p:SolutionDir=$repoRoot" /m
+MSBuild.exe JiYuAv.sln /t:Build /p:Configuration=Release /p:Platform=x64 /m
+```
+
+64 位注入助手的 `build.sh` 包含本机绝对路径。换机器时，可以在 **x64 Native Tools Command Prompt for VS** 中切到仓库根目录，运行下面的 CMD 命令，沿用脚本的编译参数：
+
+```bat
+if not exist x64\Release mkdir x64\Release
+cl.exe /nologo /W3 /O2 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DWIN32 /Fe:x64\Release\DzjsTrainerInjector64.exe /Fo:x64\Release\DzjsTrainerInjector64.obj DzjsTrainerInjector64\DzjsTrainerInjector64.cpp /link /SUBSYSTEM:CONSOLE kernel32.lib shell32.lib
+```
+
+确认以下文件存在：
+
+| 文件 | 来源 |
+| --- | --- |
+| `x64\Release\DzjsTrainerHooks.dll` | x64 Hooks 工程 |
+| `x64\Release\DzjsTrainerInjector64.exe` | 上面的独立编译命令 |
+| `JiYuAvRelease\JiYuAvKernel.sys` | `JiYuAv.sln` |
+
+再回到开发者 PowerShell，构建主解决方案：
+
+```powershell
+$boostInclude = 'C:\deps\boost'
+MSBuild.exe DzjsTrainer.sln /t:Build /p:Configuration=Release /p:Platform=x86 "/p:BoostIncludeDir=$boostInclude" /m
+```
+
+主程序常用发布配置为 x86，解决方案会把主驱动映射到 x64。完成后检查 `Release\DzjsTrainer.exe` 的时间戳和内嵌资源，确认没有误用旧产物。
+
+当前主工程引用仓库内的 `DzjsTrainer\DllInjector\DllInjector.cpp`，不需要另行复制工作区旁边的注入器目录。
+
+### 常见构建问题
+
+| 错误 | 处理方向 |
+| --- | --- |
+| 找不到 `MSBuild.exe` | 使用 VS 开发者 PowerShell，或通过 `vswhere.exe` 找安装位置 |
+| 找不到 `v143` | 在 VS Installer 中补装对应 C++ 工具集 |
+| 找不到驱动工具集 | 检查 WDK 是否安装并与 VS 集成 |
+| 缺少指定 SDK | 安装匹配版本，或统一调整相关工程后重新验证 |
+| 找不到 `boost/asio.hpp` | 指定包含 `boost` 文件夹的 `BoostIncludeDir` |
+| 资源编译找不到 DLL、EXE 或 SYS | 检查上面三项额外资源及其输出路径 |
+| `MSB4126` | 检查解决方案的 `x86` 与工程的 `Win32` 是否混用 |
+
+发布脚本依赖已经准备好的工具链和签名材料，不是从零安装依赖的一键脚本。
 
 ## 驱动
 
@@ -189,7 +269,7 @@ hooks 以资源形式编在主程序里，注入前必须先有磁盘路径。�
 
 - **只认 `B8G8R8A8_UNORM`**。duplication 纹理基本就这一种，别的格式记一行日志跳过。
 - **写纹理用的是宿主 device 的 immediate context**，而 D3D11 的 immediate context 不是线程安全的。宿主若在另一线程同时用它编码，理论上会撞；目前用一把自己的 SRW 锁把「Map → 填 → CopyResource」串起来，宿主那边串不了。
-- **`DxgiRewrite` 默认 0**：只装钩子、只记日志、不改像素。确认某台机器真走这条路之后再打开。
+- **`DxgiRewrite` 默认 0**：不安装通用 DXGI 钩子；`1` 安装并记录日志，`2` 安装并改写像素。确认目标使用这条路径后再选择相应档位。
 
 进程里没有 `dxgi.dll` 时不主动 `LoadLibraryW`：宿主不加载就说明它不走 DXGI，硬拉进来只会改模块列表。后台线程每 1.5 秒看一次 `GetModuleHandleW`，出现才装。
 
@@ -248,13 +328,15 @@ Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-serv
 
 两个 ini 开关用来切范围，不用重编：`SkipFrameHooks=1` 让 BitBlt / GetDIBits / StretchBlt / PrintWindow 只透传，`SkipDisplayHooks=1` 连整个显示域都不装。
 
-### 强制窗口化（2026-11-22）
+### 强制窗口化
+
+当前默认直接窗口化，`AskFullScreen=FALSE`。防护策略页的尺寸按钮为 50/60/70/80/90%，广播菜单为 40/55/70/85%。本节保留实现调整的原因，询问框说明只在开启询问模式时适用。
 
 其他教室的「全屏」都是 `SetWindowPos(0, 0, 屏宽, 屏高)` 加一个 TOPMOST。以前的做法是把请求整个吞掉，问题在于宿主那边仍然以为自己是全屏：底下的绘制层照旧按整屏铺，屏幕上就只剩一片黑，中间嵌一个窗口化的小窗。现在的做法是**把请求改小再放行**，宿主收到的是真实的小窗口，画面跟着重排。
 
 - 判据在 `VEduCoversMonitor`：只有尺寸达到**监视器**（±2px）才算全屏请求，多显示器按窗口所在那块算。**工作区（扣掉任务栏）的尺寸不算** —— 那是最大化的尺寸，用户自己要放大的时候拦下来，表现就是「点最大化没反应」。电子教室的广播画面用的是整块屏，高度连任务栏那块一起占，和最大化分得很清楚。
 - 改写后的矩形是工作区的百分比，默认 70%，`[JTSettings] WindowedPercent` 可调（25..95）。界面上是「强制窗口化」那张卡片里的百分比胶囊，点一下 50/60/70/80/90 循环。
-- **先问一句还是直接改，是可选的**（`[JTSettings] AskFullScreen`，默认 TRUE，卡片上的「询问 / 直改」胶囊点一下互换）。问的时候弹的是 `MessageBoxW`：答「是」原样放行（也保留置顶），答「否」才改成窗口。答案按窗口记 10 分钟 —— 广播会连着发一串全屏请求，每帧问一次没法用；10 分钟后、或者宿主换了新窗口，会重新问。**框是从调用线程弹的**，宿主正想抢屏幕，停下来等一句话不影响它。30 秒没人答自动关掉，按「否」处理。
+- **询问模式由 `[JTSettings] AskFullScreen` 控制，默认 FALSE。** 点击「询问 / 直改」切换。开启后通过 `MessageBoxW` 询问：答「是」放行全屏并保留置顶，答「否」改成窗口。答案按窗口缓存 10 分钟；30 秒无人响应时按「否」处理。弹框发生在宿主调用线程，会阻塞该次调用，排查卡顿时需要考虑这一点。
 - **框开着的时候只给它自己放行**（`VEduIsAskBox`：`#32770` + 标题都匹配）。以前这里是「一律放行」，结果宿主趁这段时间继续 `SetWindowPos(整屏)` + `HWND_TOPMOST`，广播层把框压在底下，用户只看到屏幕铺满、根本不知道有东西在等他回；退出广播才看见框。现在询问期间宿主的新请求照常改小、摘置顶，框自己重新加 TOPMOST 也不拦。框建出来之后还会主动 `SetWindowPos(HWND_TOPMOST)` 抬一次 —— `MB_TOPMOST` 在广播层已经置顶时不稳。询问期间再来全屏请求直接改小，不叠第二层框。
 - **改小之后还得能拖**（`VEduInstallDragProxy`）。广播窗口是自绘/分层窗口，命中测试把整块都当客户区，点在边上不进系统的缩放循环。这里用 `SetWindowSubclass`（comctl32 动态取，宿主没加载 v6 就跳过）挂一层：`WM_NCHITTEST` 自己按 `SM_CXSIZEFRAME` 认四边四角并返回缩放方向。卸载时 `VEduResetWindowedState` 逐个摘掉子类过程 —— DLL 一卸，窗口过程里那一跳就指向不存在的代码，宿主下次收到鼠标消息直接崩。
 - 同一处还把 `WS_EX_TRANSPARENT` 摘掉。分层窗口带这一位时鼠标整个穿透过去，点在窗口上消息落到后面那层，表现同样是「拖不动」。
@@ -364,7 +446,7 @@ Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-serv
 
 - **包里有什么**：`logs/DzjsTrainer-YYYY-MM-DD.log`（超过 1.5 MB 只取尾部）、`logs/DzjsTrainerHooks-debug.log`（384 KB 尾部）、`system.txt`（版本、构建时间、运行环境、窗口 DPI、分辨率、CPU、内存、驱动状态、自我保护、拦截策略、日志目录）、`feedback.txt`（用户填的三段，给人看）。zip 是自己写的 store-only 实现，`XZip.cpp` 不在任何工程里，链接会报 LNK2001。
 - **接口**：multipart 两个 part（`meta` / `bundle`），单包上限 8 MB。限流、落盘和验签都在服务端，实现不在本仓库。
-- **请求必须签名，这是"只收官方客户端"的唯一依据。** 接口在公网上，User-Agent 谁都能抄，限流换个 IP 就绕过去了。客户端拿内嵌的 RSA-2048 私钥签 `DZJS-FEEDBACK/1|<ts>|<nonce>|<metaSha>|<bundleSha>`，服务端用对应公钥验。两个摘要都对着服务端**实收的字节**算，header 里声称的值不作数 —— 中途改一个字节就验不过。
+- **请求需要签名。** 客户端用内嵌 RSA-2048 私钥签 `DZJS-FEEDBACK/1|<ts>|<nonce>|<metaSha>|<bundleSha>`，服务端用对应公钥验证，摘要按实际收到的字节计算。内嵌私钥可以被提取，因此签名不能单独证明请求来自未修改的官方客户端。服务端仍需检查时间窗、nonce、请求大小和频率。
 - **回复也签名，方向相反。** 成功响应带 `X-Dzjs-Reply: 1|<ts>|<sha256(body)>|<sig>`，客户端用编进 exe 的票据公钥验。这条挡的是"企业代理换张根证书伪造一个 200"：TLS 只证明连到了一个证书合法的对端，证明不了那是我们。两个方向合起来才算双向。
 - **私钥加密存放，但别当成保密措施。** `tools/make-feedback-key.py` 把 PKCS#1 DER 用 AES-256-CBC 包成 `FeedbackSignKey.h`。AES 密钥与密文必然同处一个文件，它把"`grep` 一下就有"抬成"要真正逆向"，仅此而已。真正的防线是服务端那四道：验签、时间窗、nonce、限流。
 - **换钥必须两边一起改。** 换私钥 → 重跑脚本 → 重编发版，同时替换服务端的验签公钥。只改一半的表现是所有反馈 403「签名验证失败」。开源构建用 `FeedbackSignKey.h.example`（示例私钥，公开），它的请求会被正式服务端拒掉 —— 客户端在签名前就报「当前为开源示例构建」，不用等服务器。
@@ -383,7 +465,7 @@ Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-serv
 
 ## 调试
 
-同名的 `.ini` 配置文件和 `.log` 日志保存在 exe 所在目录。该目录不可写时，日志改写到 `%LOCALAPPDATA%\DzjsTrainer\DzjsTrainer.log`。
+配置文件默认保存在 exe 旁边，例如 `DzjsTrainer.ini`。运行日志按天写入程序目录的 `logs\DzjsTrainer-YYYY-MM-DD.log`；该日志目录不可写时，改写到 `%LOCALAPPDATA%\DzjsTrainer\logs\`。旧版单文件 `DzjsTrainer.log` 已不再作为当前主日志写入。
 
 `[JTSettings]` 下有几个开关，只在排查时用：
 
@@ -392,6 +474,9 @@ Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-serv
 | `HooksLimit=N` | 全量集只装前 N 个钩子，用来二分「哪个钩子把极域卡死」 |
 | `HooksTrace=1` | 打开逐次钩子调用跟踪，默认只做采样 |
 | `CaptureExclusion=0` | 关掉窗口的抓屏排除，本机截图/录像验证时才需要 |
+| `DxgiRewrite=0/1/2` | 默认 0 不安装通用 DXGI 钩子；1 安装并记录；2 安装并改写像素 |
+
+手动改配置前先正常退出并备份 INI，每次只调整一个条件，再重试同样的操作。界面显示“已接管”后，也要实际检查需要的功能；注入状态不能替代广播或媒体效果验证。
 
 ### 验证工具
 
@@ -409,7 +494,7 @@ Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-serv
 [E] Driver unload authorization failed; service stop was not attempted
 ```
 
-故意的，不是 bug。要能卸载就得走下面的签名流程重新生成令牌；调试阶段等不及，手工 `sc stop <驱动服务名>` 再重启也行。
+这是示例令牌的限制。验证正常卸载需要生成与驱动匹配的令牌。驱动可能拒绝未经授权的停止请求，不能把 `sc stop` 当作绕过授权的办法；调试前应准备好可重启的测试环境。
 
 `tools/` 下的脚本负责这一段，`Complete-DriverSigning.ps1` 签名并回嵌，`Build-DzjsTrainerRelease.ps1` 校验产物。手工发版时有两个地方容易翻车：
 
@@ -426,7 +511,7 @@ Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-serv
 
 `UpdaterTicket.h` 用 `__has_include` 回退到 `.example`，所以克隆下来直接就能编。代价是编出来的程序连不上正式更新服务器，会提示「此版本内置的是开源示例公钥」。
 
-要构建能接收正式更新的发行版，先把自己的公钥生成进去：
+要为自己的更新服务构建客户端，先准备配套的签发密钥和服务端点，再生成公钥头文件：
 
 ```powershell
 python tools\make-ticket-key.py
@@ -434,7 +519,7 @@ python tools\make-ticket-key.py
 
 脚本读 `update-server/ticket-sign.pub.der`（构建机上的目录，不在仓库），生成被 Git 忽略的 `DzjsTrainerUpdater/UpdaterTicketKey.h`。加 `--check` 可以确认现有头文件有没有和 DER 脱节。
 
-这份 DER 也不进版本库，否则任何人都能一键编出一个连得上正式服务器的客户端，占位符就白做了。它从私钥导出：
+当前发布流程不把这份 DER 放进版本库，但公钥本身不需要保密，也不能用来限制谁能访问服务器。签发私钥才是需要保密的材料。公钥从私钥导出：
 
 ```powershell
 openssl pkey -in update-server\ticket-sign.pem -pubout -outform DER -out update-server\ticket-sign.pub.der
@@ -457,3 +542,16 @@ openssl pkey -in update-server\ticket-sign.pem -pubout -outform DER -out update-
 - 修改行为时，请提供系统版本、目标软件版本、复现步骤和相关日志片段。
 - 提交 AI 生成的代码之前人工过一遍，重点确认三件事：问题是不是**共性**的（不是只在本机这套环境下成立）、改动是不是**必要**的（有没有更小的改法）、上下文有没有被收窄到只看得见自己那一份日志。把本机环境问题当成普适缺陷提交，比不提 PR 更费时间。
 - 安全问题不要在公开 Issue 里贴可复现细节。
+
+PR 说明建议写四项：触发问题的操作、修改后的表现、实际验证结果、尚未验证的场景。涉及行为变化时，按下面的范围补充验证：
+
+| 改动 | 验证重点 |
+| --- | --- |
+| 文档 | 本地链接、文件路径、命令是否实际运行 |
+| 产品规则 | 匹配用例、同名无关进程、路径大小写 |
+| UI | 页面操作、缩放和 DPI 表现 |
+| Hooks | 对应位数构建、目标软件版本、加载和卸载 |
+| 驱动 | 测试系统、签名、加载、请求与卸载 |
+| 更新 | 成功、失败、超时和界面响应 |
+
+编译通过、离线用例通过、真机验证通过要分开写。缺少环境的部分直接标为未验证。文档保持现有分工：面向使用者的操作和排错放在 README，构建和实现细节放在本文，版本变化放在 CHANGELOG。
