@@ -1134,9 +1134,18 @@ void VOutPutStatus(const wchar_t* str, ...) {
 }
 bool VWindowTextIsGb(const wchar_t* text) {
 
-	return StringHlp::StrContainsW(text, L"广播", nullptr) || StringHlp::StrContainsW(text, L"演示", nullptr)
-		|| StringHlp::StrContainsW(text, L"共享", nullptr) || StringHlp::StrEqualW(text, L"屏幕演播室窗口") 
-		|| StringHlp::StrContainsW(text, L"共享屏幕", nullptr);
+	if (StringHlp::StrContainsW(text, L"广播", nullptr) || StringHlp::StrContainsW(text, L"演示", nullptr)
+		|| StringHlp::StrContainsW(text, L"共享", nullptr) || StringHlp::StrEqualW(text, L"屏幕演播室窗口")
+		|| StringHlp::StrContainsW(text, L"共享屏幕", nullptr)) {
+		return true;
+	}
+	// 其他电子教室的广播窗口标题（来源见 docs/EDU-PRODUCTS.md）：
+	// - Veyon：plugins/demo/DemoClient.cpp 里 setWindowTitle(tr("Veyon Demo"))
+	// - 伽卡他卡 / 红蜘蛛 / 联想传奇：标题带产品名
+	return StringHlp::StrContainsW(text, L"Veyon", nullptr)
+		|| StringHlp::StrContainsW(text, L"伽卡他卡", nullptr)
+		|| StringHlp::StrContainsW(text, L"红蜘蛛", nullptr)
+		|| StringHlp::StrContainsW(text, L"传奇", nullptr);
 }
 void VHookFWindow(const wchar_t* hWndStr) {
 	HWND hWnd = (HWND)_wtol(hWndStr);

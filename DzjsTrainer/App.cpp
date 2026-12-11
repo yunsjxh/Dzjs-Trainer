@@ -1,4 +1,5 @@
 ﻿#include "stdafx.h"
+#include "EduCompat.h"
 #include "../DzjsTrainerUpdater/BuiltinUpdate.h"
 #include "resource.h"
 #include "DzjsTrainer.h"
@@ -673,7 +674,10 @@ int JTAppInternal::FindArgInCommandLine(LPWSTR *szArgList, int argCount, const w
 	swprintf_s(argBufferS, L"-%s", arg);
 	swprintf_s(argBufferR, L"/%s", arg);
 	for (int i = 0; i < argCount; i++) {
-		if (wcscmp(szArgList[i], argBufferS) == 0 || wcscmp(szArgList[i], argBufferR) == 0)
+		// 同时接受 --name：跳过第二个连字符再比较，文档里写的是双横线。
+		const wchar_t* token = szArgList[i];
+		if (token && token[0] == L'-' && token[1] == L'-') ++token;
+		if (wcscmp(token, argBufferS) == 0 || wcscmp(token, argBufferR) == 0)
 			return i;
 	}
 	return -1;
@@ -806,22 +810,68 @@ int JTAppInternal::RunInternal()
 	appLogger->SetLogOutPut(LogOutPutFile);
 	appLogger->SetLogOutPutFile(fullLogPath.c_str());
 
-	// Fast protection path: do not parse arguments, read settings, check a
-	// previous instance, install resources, create workers, or create UI before
-	// both kernel protection drivers have been attempted.
-	const bool earlyProtectionStarted = PrepareAndStartProtectionEarly();
-	if (!earlyProtectionStarted)
-		appLogger->LogWarn(L"最早期内核保护未完全建立，后续安装流程将再次尝试");
-
+	// 一次性 --edu-* 操作先处理：只读查询不应触发驱动释放/安装。
 	InitCommandLine();
 	InitArgs();
-	InitSettings();
-
-	if (SysHlp::GetSystemVersion() == SystemVersionNotSupport) {
-		appLogger->LogError2(L"系统版本不支持本软件的运行");
-		return APP_FAIL_SYSTEM_NOT_SUPPORT;
+	if (!appEduAction.empty()) {
+		// 一次性 CLI：不建 UI、不装驱动，只做识别/结束/解除。
+		std::wstring report;
+		if (appEduAction == L"list") {
+			const auto detected = edu::DetectRunning();
+			if (detected.empty()) report = L"没有检测到已登记的学生端";
+			for (const auto& item : detected) {
+				if (!report.empty()) report += L"\r\n";
+				report += std::wstring(item.product->name) + L" pid=" + std::to_wstring(item.pid) + L" " + item.path;
+			}
+		}
+		else if (appEduAction == L"end") {
+			if (appEduProductName.empty()) {
+				report = L"--edu-end 缺少产品名。可用：" + [] {
+					std::wstring names;
+					for (int i = 0; i < kEduProductCount; ++i) {
+						if (!names.empty()) names += L" / ";
+						names += kEduProducts[i].name;
+					}
+					return names;
+				}();
+			}
+			else {
+				const EduProduct* product = edu::FindProduct(appEduProductName);
+				if (!product) {
+					report = L"未知产品：" + appEduProductName;
+				}
+				else {
+					edu::StopServices(*product, &report);
+					edu::EndProcesses(*product, &report);
+					const int changed = edu::LiftRestrictions(&report);
+					report += L"\r\n解除限制项：" + std::to_wstring(changed);
+				}
+			}
+		}
+		else if (appEduAction == L"pass") {
+			// 机房管理助手临时密码：按四个版本区间各算一遍，避免猜错版本。
+			SYSTEMTIME today{};
+			GetLocalTime(&today);
+			wchar_t computer[MAX_COMPUTERNAME_LENGTH + 1] = {};
+			DWORD computerLength = _countof(computer);
+			GetComputerNameW(computer, &computerLength);
+			const wchar_t* labels[] = { L"<10.0", L"10.0~11.0", L"11.0 首个", L"11.06 第三版~12.0" };
+			for (int family = 0; family < 4; ++family) {
+				if (!report.empty()) report += L"\r\n";
+				report += std::wstring(labels[family]) + L" = " +
+					edu::JiFangTempPassword(family, today, computer);
+			}
+		}
+		else if (appEduAction == L"usb") {
+			edu::RemoveUsbRestriction(false, &report);
+		}
+		else {
+			const int changed = edu::LiftRestrictions(&report);
+			report += L"\r\n解除限制项：" + std::to_wstring(changed);
+		}
+		appLogger->LogInfo(L"EDU-CLI action=%s\r\n%s", appEduAction.c_str(), report.c_str());
+		return 0;
 	}
-
 	if (!appIsRecover) {
 		int oldStatus = RunCheckRunningApp();
 		if (oldStatus == 1)
@@ -829,6 +879,20 @@ int JTAppInternal::RunInternal()
 		if (oldStatus == -1)
 			return 0;
 	}
+
+	// Fast protection path: do not install resources, create workers, or create UI
+	// before both kernel protection drivers have been attempted.
+	const bool earlyProtectionStarted = PrepareAndStartProtectionEarly();
+	if (!earlyProtectionStarted)
+		appLogger->LogWarn(L"最早期内核保护未完全建立，后续安装流程将再次尝试");
+
+	InitSettings();
+
+	if (SysHlp::GetSystemVersion() == SystemVersionNotSupport) {
+		appLogger->LogError2(L"系统版本不支持本软件的运行");
+		return APP_FAIL_SYSTEM_NOT_SUPPORT;
+	}
+
 	if (CheckAndInstall()) return APP_FAIL_INSTALL;
 	if (appIsInstaller) return 0;
 	CloseSourceDir();
@@ -1229,6 +1293,18 @@ void JTAppInternal::InitArgs()
 	if (FindArgInCommandLine(appArgList, appArgCount, L"b") != -1) appArgBreak = true;
 	if (FindArgInCommandLine(appArgList, appArgCount, L"break") != -1) appArgBreak = true;
 	if (FindArgInCommandLine(appArgList, appArgCount, L"r1") != -1) appIsRecover = true;
+	if (FindArgInCommandLine(appArgList, appArgCount, L"edu-list") != -1) appEduAction = L"list";
+	if (FindArgInCommandLine(appArgList, appArgCount, L"edu-lift") != -1) appEduAction = L"lift";
+	if (FindArgInCommandLine(appArgList, appArgCount, L"edu-pass") != -1) appEduAction = L"pass";
+	if (FindArgInCommandLine(appArgList, appArgCount, L"edu-usb") != -1) appEduAction = L"usb";
+	{
+		const int eduEnd = FindArgInCommandLine(appArgList, appArgCount, L"edu-end");
+		if (eduEnd >= 0) {
+			// 即使漏了产品名也必须进 CLI 分支：否则会退回普通启动并去装驱动。
+			appEduAction = L"end";
+			if (eduEnd + 1 < appArgCount) appEduProductName = appArgList[eduEnd + 1];
+		}
+	}
 	if (FindArgInCommandLine(appArgList, appArgCount, L"h") != -1) appIsHiddenMode = true;
 	if (FindArgInCommandLine(appArgList, appArgCount, L"hidden") != -1) appIsHiddenMode = true;
 	if (FindArgInCommandLine(appArgList, appArgCount, L"config") != -1) appIsConfigMode = true;

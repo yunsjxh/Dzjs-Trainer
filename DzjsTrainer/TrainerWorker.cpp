@@ -14,6 +14,8 @@
 #include "SettingHlp.h"
 #include "RegHlp.h"
 #include "EduProducts.h"
+#include "EduPure.h"
+#include "EduCompat.h"
 #include <TlHelp32.h>
 
 extern JTApp *currentApp;
@@ -641,8 +643,7 @@ bool TrainerWorkerInternal::ReadTopDomanPassword(BOOL forceKnock)
 		
 		if (StrEqual(Data, L"Passwd[123456]")) goto READ_EX; //6.0以后读取不了了，都显示Passwd[123456]，用新的方法读取
 		else {
-			_TopDomainPassword = Data;
-			_TopDomainPassword = _TopDomainPassword.substr(6, _TopDomainPassword.size() - 6);
+			_TopDomainPassword = EduStripUninstallPrefix(Data);
 			return true;
 		}
 
@@ -1264,35 +1265,63 @@ void TrainerWorkerInternal::RunEduCompatInject()
 	if (!_EduCompatEnabled) return;
 
 	const ULONGLONG now = GetTickCount64();
-	if (now - _LastEduCompatScan < 10000) return;
+	// 非极域产品没有内核级保护，只能靠"被杀后尽快重注入"。3 秒一轮，
+	// 兼顾 CPU：每轮只做进程快照 + 路径查询，没命中的进程都跳过。
+	if (now - _LastEduCompatScan < 3000) return;
 	_LastEduCompatScan = now;
 
 	// 失败记录压 10 分钟。PID 会被系统复用，过期就清掉重新试。
 	for (auto it = _EduInjectBlocked.begin(); it != _EduInjectBlocked.end(); )
 	{
-		if (now - it->second > 10 * 60 * 1000) it = _EduInjectBlocked.erase(it);
+		// 注入失败只压 60 秒：产品可能刚启动还没就绪，压太久等于放弃。
+		if (now - it->second > 60 * 1000) it = _EduInjectBlocked.erase(it);
 		else ++it;
 	}
+
+	// 随机名宿主每轮只查一次：FindJiFangRandomProcess 内部要建快照并遍历进程，
+	// 放在循环里会变成近似二次方枚举。
+	std::wstring jiFangRandomPath;
+	const DWORD jiFangRandomPid = edu::FindJiFangRandomProcess(&jiFangRandomPath);
 
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snapshot == INVALID_HANDLE_VALUE) return;
 
-	bool injectedOne = false;
+	// 一轮最多处理 4 个目标：64 位目标要起注入助手并等待，太多会拖慢定时器。
+	// 同一种产品的多个进程（例如联想传奇的 PsGhost + Student）都要注入，不能
+	// 命中一个就收工，否则"自动识别"只覆盖第一个进程。
+	const int kMaxPerRound = 4;
+	int injectedThisRound = 0;
+	std::set<std::wstring> activeProducts;
 	PROCESSENTRY32W entry = {};
 	entry.dwSize = sizeof(entry);
 	if (Process32FirstW(snapshot, &entry)) {
 		do {
-			if (injectedOne) break;
+			if (injectedThisRound >= kMaxPerRound) break;
 
 			const DWORD pid = entry.th32ProcessID;
 			if (pid <= 4) continue;
-			if (_EduInjectBlocked.find(pid) != _EduInjectBlocked.end()) continue;
 
-			// 先取路径再匹配：产品表要求路径特征，只看进程名会误伤同名程序。
+			// 先按进程名预筛，避免对每个进程都 OpenProcess；命中候选再取路径做
+			// 路径特征校验（产品表要求双命中，防止误伤同名程序）。
 			std::wstring path;
-			if (!QueryProcessImagePath(pid, &path)) continue;
-			const wchar_t* product = EduCompatMatch(entry.szExeFile, path.c_str());
+			const wchar_t* product = nullptr;
+			if (EduExeNameCandidate(entry.szExeFile)) {
+				if (!QueryProcessImagePath(pid, &path)) continue;
+				product = EduCompatMatch(entry.szExeFile, path.c_str());
+			}
+			else {
+				// 机房管理助手 7.5+ 的宿主是随机名，名字预筛必然漏掉。
+				// 用本轮缓存的随机宿主结果比较，不再逐个进程重复扫描。
+				if (jiFangRandomPid == 0 || jiFangRandomPid != pid) continue;
+				path = jiFangRandomPath;
+				product = L"机房管理助手";
+			}
 			if (!product) continue;
+			// 存活判断与注入结果无关：注入失败、已注入过、被限流的产品仍然在运行。
+			activeProducts.insert(product);
+
+			// 注入冷却放在身份识别之后：否则被压住的 pid 会被当作"产品已退出"。
+			if (_EduInjectBlocked.find(pid) != _EduInjectBlocked.end()) continue;
 
 			bool alreadyInjected = false;
 			for (const auto& record : _CustomInjected)
@@ -1302,8 +1331,17 @@ void TrainerWorkerInternal::RunEduCompatInject()
 			std::wstring status;
 			const std::wstring target = std::to_wstring(pid);
 			if (InjectCustomProcess(target.c_str(), &status)) {
-				injectedOne = true;
+				++injectedThisRound;
 				currentLogger->Log(L"[%s] 已自动注入 %s [PID %lu]", product, entry.szExeFile, pid);
+				// EduAutoLift=TRUE 时顺手解除任务管理器/CMD/运行的策略限制，
+				// 只做一次；默认关闭，避免在不需要的机器上改策略。
+				if (!_EduLifted && currentApp && currentApp->GetSettings()
+					&& currentApp->GetSettings()->GetSettingBool(L"EduAutoLift", false)) {
+					std::wstring liftReport;
+					const int changed = edu::LiftRestrictions(&liftReport);
+					_EduLifted = true;
+					currentLogger->LogInfo(L"[%s] 自动解除限制 %d 项", product, changed);
+				}
 			}
 			else {
 				_EduInjectBlocked[pid] = now;
@@ -1313,6 +1351,19 @@ void TrainerWorkerInternal::RunEduCompatInject()
 		} while (Process32NextW(snapshot, &entry));
 	}
 	CloseHandle(snapshot);
+
+	// 产品切换：不重启、不停注入，只记录进入/退出，便于日志里还原现场。
+	if (activeProducts != _EduActiveProducts) {
+		for (const auto& name : activeProducts) {
+			if (_EduActiveProducts.find(name) == _EduActiveProducts.end())
+				currentLogger->LogInfo(L"[EduCompat] 检测到产品：%s", name.c_str());
+		}
+		for (const auto& name : _EduActiveProducts) {
+			if (activeProducts.find(name) == activeProducts.end())
+				currentLogger->LogInfo(L"[EduCompat] 产品已退出：%s", name.c_str());
+		}
+		_EduActiveProducts = activeProducts;
+	}
 }
 
 std::wstring TrainerWorkerInternal::GetCustomInjectedList()
