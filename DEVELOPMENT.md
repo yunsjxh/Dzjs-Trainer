@@ -198,7 +198,7 @@ hooks 以资源形式编在主程序里，注入前必须先有磁盘路径。�
 
 ## 其他电子教室
 
-伽卡他卡、红蜘蛛、联想传奇走的是**另一条路**，不碰极域那套单进程语义。
+伽卡他卡、红蜘蛛、联想传奇、Veyon 走的是**另一条路**，不碰极域那套单进程语义。
 
 极域这条线写死了：`StudentMain.exe` 一个 PID，注入状态、握手、`hkb:` 协议全绑在一起，主程序按 2 秒一次的定时器盯着它。这些产品没有这套东西，所以复用「进程注入」的通用宿主路径（`g_customHost`），装同一张 34 项钩子表。
 
@@ -207,6 +207,12 @@ hooks 以资源形式编在主程序里，注入前必须先有磁盘路径。�
 **伽卡他卡是这条规则的例外，也是它起初整个没被认出来的原因。** 它在国内基本装在中文目录下（`D:\咖卡他卡安装\Student\`），`gakataka` 一个字母都匹配不上；主程序又叫 `Student.exe`，跟联想传奇撞名，不能放宽成只认名字。折中办法是「伴生文件」：`EduProcessRule` 多一个 `companion` 字段，路径特征留空时改看同目录（或上一级）里有没有另一个进程 —— `Student.exe` 和 `Smonitor.exe` 装在一起，认出其中一个就等于认出这一款。两个字段都为空表示只认名字，留给 `Smonitor.exe` 这种本身够独特的名字。
 
 守护那条规则现在自带 `isHost`：它是不是学生端本身，写在表里，不再靠「这个名字在不在 rules 里」推。伽卡他卡把 `Student.exe` 登记进来之后，`Smonitor.exe` 会被那个旧判据算成宿主，结束就变成杀守护进程 —— 正好是红蜘蛛那段要避免的事。
+
+Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-server.exe` 跑在 session 0，没有窗口，注进去没有任何可做的事，所以它只当守护（`guards` 里 `isHost = false`，按 exe 反查服务）；`veyon-worker.exe` 才是会话侧那个画广播画面的进程。`veyon-master.exe` 是讲台上的教师端控制台，不属于学生机，故意不登记。
+
+它的路径特征写的是 `\Veyon\`，不是 `veyon`。判据是「整条路径含这一串」，而路径必然含它自己的文件名，`veyon` 配 `veyon-worker.exe` 等于任何位置复制一份都能命中，路径检查整个作废。广播窗口标题只认 `Veyon Demo`（`plugins/demo/DemoClient.cpp` 里 `tr("Veyon Demo")`），写宽到 `Veyon` 会把它的其他小窗口也算成广播窗口，那些窗口会被补上 `WS_OVERLAPPEDWINDOW` 并被接管窗口过程。
+
+**这台机器上没有 Veyon 样本**，规则是按安装布局和源码写的。第一次在真机上跑，先看日志里那行「已自动注入 Veyon [PID …]」注到的是哪个进程；如果标题被翻译过、窗口化没生效，改 `VWindowTextIsGb` 里那串字就行。
 
 **命中产品表的宿主（`g_eduHost`）显示域与极域同口径，泛化的注入宿主不是。** 这条区别是整套适配的核心：
 
@@ -392,6 +398,7 @@ hooks 以资源形式编在主程序里，注入前必须先有磁盘路径。�
 - `CaptureProbe/`：14 项真实抓屏路径的验证器，输出 REPL / SOLID / PASS / CLEAN。**必须注入探针进程跑才有意义**，在别的进程里跑等于没测。它故意不按钩子的覆盖表挑路径，避免「表里有的都过、表里漏的都漏」。虚拟机或远程桌面里 DXGI 那几项失败是环境没有 Desktop Duplication，不是漏画面。
 - `DriverPublisherTests/`：发布者判定与 pin 的用例。
 - `JiYuAvPatternTests/`：AV 规则匹配的用例。
+- `EduProductsTests/`：产品表的用例。改 `EduProducts.h` 之后跑一遍，`MSBuild EduProductsTests\EduProductsTests.vcxproj /p:Configuration=Release /p:Platform=Win32`，退出码 0 才算过。它盯的是三件事：路径特征的大小写、同名 exe 在别处不该命中、以及「路径特征是 exe 名子串」这种把判据写废的情况（`veyon` 配 `veyon-worker.exe` 就是，路径里一定含文件名，等于恒真）。
 
 ## 发布构建
 

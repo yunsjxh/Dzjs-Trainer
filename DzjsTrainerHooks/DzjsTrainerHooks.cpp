@@ -1845,9 +1845,16 @@ bool VWindowTitle(HWND hWnd, wchar_t* buf, int cch)
 
 bool VWindowTextIsGb(const wchar_t* text) {
 
-	return StringHlp::StrContainsW(text, L"广播", nullptr) || StringHlp::StrContainsW(text, L"演示", nullptr)
+	// 极域那套中文关键词，靠的是广播窗口标题本身。
+	if (StringHlp::StrContainsW(text, L"广播", nullptr) || StringHlp::StrContainsW(text, L"演示", nullptr)
 		|| StringHlp::StrContainsW(text, L"共享", nullptr) || StringHlp::StrEqualW(text, L"屏幕演播室窗口") 
-		|| StringHlp::StrContainsW(text, L"共享屏幕", nullptr);
+		|| StringHlp::StrContainsW(text, L"共享屏幕", nullptr))
+		return true;
+	// Veyon 的演示窗口标题来自 plugins/demo/DemoClient.cpp 的 tr("Veyon Demo")。
+	// 只认这一串：命中之后 VFixGuangBoWindow 会给窗口补 WS_OVERLAPPEDWINDOW 并
+	// 接管窗口过程，不看窗口大小，宽到只写 "Veyon" 就会把它自己的小窗口也捎上。
+	// 别的语言可能把这个标题翻译掉，真机上窗口化没生效先去看标题。
+	return StringHlp::StrContainsW(text, L"Veyon Demo", nullptr);
 }
 void VHookFWindow(const wchar_t* hWndStr) {
 	HWND hWnd = (HWND)_wtol(hWndStr);

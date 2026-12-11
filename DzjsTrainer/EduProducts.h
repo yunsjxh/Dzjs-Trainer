@@ -99,10 +99,33 @@ static const EduGuardRule kParasagaGuards[] = {
 	{ L"PsGhost.exe", nullptr, true },
 };
 
+// Veyon（开源课堂管理，GPL-2.0）：默认装在 C:\Program Files\Veyon\bin。
+//
+// 只登记 veyon-worker.exe。veyon-server.exe 是跑在 session 0 的服务，没有窗口，
+// 注进去也做不了任何事，反而把一个服务进程拖进我们的宿主路径；它在这里的角色
+// 是守护 —— worker 由它拉起，结束前得先把服务停掉。veyon-master.exe 是讲台那台
+// 机器上的教师端控制台，不属于学生机，故意不登记。
+//
+// 规则来源是它的安装布局和 plugins/demo/DemoClient.cpp（广播窗口标题
+// "Veyon Demo"）。没有实机样本，所以只做「进程名 + 目录名」双命中，
+// 出错时的代价就是多一个不生效的宿主，不会误伤别的程序。
+//
+// 路径特征必须是 **\Veyon\** 这种带目录边界的写法，不能直接写 "veyon"：
+// 判据是「整条路径含这一串」，而路径一定含 exe 自己的名字，写 "veyon" 就等于
+// 任何位置的一个 veyon-worker.exe 都会命中，路径检查退化成摆设。
+static const EduProcessRule kVeyonRules[] = {
+	{ L"veyon-worker.exe", L"\\Veyon\\" },
+};
+// 服务名随发行版和语言变，按「服务的二进制路径里含这个 exe 名」反查。
+static const EduGuardRule kVeyonGuards[] = {
+	{ L"veyon-server.exe", nullptr, false },
+};
+
 static const EduProduct kEduProducts[] = {
 	{ L"伽卡他卡", kGakatakaRules,  _countof(kGakatakaRules),  kGakatakaGuards,  _countof(kGakatakaGuards) },
 	{ L"红蜘蛛",   kRedSpiderRules, _countof(kRedSpiderRules), kRedSpiderGuards, _countof(kRedSpiderGuards) },
 	{ L"联想传奇", kParasagaRules,  _countof(kParasagaRules),  kParasagaGuards,  _countof(kParasagaGuards) },
+	{ L"Veyon",    kVeyonRules,     _countof(kVeyonRules),     kVeyonGuards,     _countof(kVeyonGuards) },
 };
 
 static const int kEduProductCount = _countof(kEduProducts);
