@@ -23,7 +23,7 @@ Add-Line ''
 
 # --- 可疑进程 ---------------------------------------------------------------
 Add-Line '== candidate student processes =='
-$keywords = 'student|agent|monitor|class|teach|edu|school|red|spider|gaka|veyon|seewo|lingbo|keyouda|jifang|assistant|guard|ghost'
+$keywords = 'student|agent|monitor|class|teach|edu|school|red|spider|gaka|veyon|seewo|lingbo|keyouda|jifang|assistant|guard|ghost|jfglzs|jfglzsp|jfglzsn|prozs|przs|zmserv'
 Get-CimInstance Win32_Process | ForEach-Object {
     $name = $_.Name
     if ($name -notmatch $keywords) { return }

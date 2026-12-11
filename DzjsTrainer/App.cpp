@@ -825,15 +825,27 @@ int JTAppInternal::RunInternal()
 			}
 		}
 		else if (appEduAction == L"end") {
-			const EduProduct* product = edu::FindProduct(appEduProductName);
-			if (!product) {
-				report = L"未知产品：" + appEduProductName;
+			if (appEduProductName.empty()) {
+				report = L"--edu-end 缺少产品名。可用：" + [] {
+					std::wstring names;
+					for (int i = 0; i < kEduProductCount; ++i) {
+						if (!names.empty()) names += L" / ";
+						names += kEduProducts[i].name;
+					}
+					return names;
+				}();
 			}
 			else {
-				edu::StopServices(*product, &report);
-				edu::EndProcesses(*product, &report);
-				const int changed = edu::LiftRestrictions(&report);
-				report += L"\r\n解除限制项：" + std::to_wstring(changed);
+				const EduProduct* product = edu::FindProduct(appEduProductName);
+				if (!product) {
+					report = L"未知产品：" + appEduProductName;
+				}
+				else {
+					edu::StopServices(*product, &report);
+					edu::EndProcesses(*product, &report);
+					const int changed = edu::LiftRestrictions(&report);
+					report += L"\r\n解除限制项：" + std::to_wstring(changed);
+				}
 			}
 		}
 		else if (appEduAction == L"pass") {
@@ -1287,9 +1299,10 @@ void JTAppInternal::InitArgs()
 	if (FindArgInCommandLine(appArgList, appArgCount, L"edu-usb") != -1) appEduAction = L"usb";
 	{
 		const int eduEnd = FindArgInCommandLine(appArgList, appArgCount, L"edu-end");
-		if (eduEnd >= 0 && eduEnd + 1 < appArgCount) {
+		if (eduEnd >= 0) {
+			// 即使漏了产品名也必须进 CLI 分支：否则会退回普通启动并去装驱动。
 			appEduAction = L"end";
-			appEduProductName = appArgList[eduEnd + 1];
+			if (eduEnd + 1 < appArgCount) appEduProductName = appArgList[eduEnd + 1];
 		}
 	}
 	if (FindArgInCommandLine(appArgList, appArgCount, L"h") != -1) appIsHiddenMode = true;

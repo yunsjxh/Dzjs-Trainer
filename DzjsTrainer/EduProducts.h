@@ -75,13 +75,16 @@ static const EduProcessRule kJiFangRules[] = {
 	{ L"zmserv.exe",  L"" },
 };
 
+// zmserv 是该产品的服务宿主；不停服务，结束进程后 SCM 会拉起。
+static const wchar_t* const kJiFangServices[] = { L"zmserv" };
+
 static const EduProduct kEduProducts[] = {
 	{ L"伽卡他卡", kGakatakaRules,  _countof(kGakatakaRules),  kGakatakaServices, _countof(kGakatakaServices) },
 	// 红蜘蛛、联想传奇、Veyon：服务名没有可靠来源，留空（只结束进程，不停服务）。
 	{ L"红蜘蛛",   kRedSpiderRules, _countof(kRedSpiderRules), nullptr, 0 },
 	{ L"联想传奇", kParasagaRules,  _countof(kParasagaRules),  nullptr, 0 },
 	{ L"Veyon",    kVeyonRules,    _countof(kVeyonRules),    nullptr, 0 },
-	{ L"机房管理助手", kJiFangRules, _countof(kJiFangRules), nullptr, 0 },
+	{ L"机房管理助手", kJiFangRules, _countof(kJiFangRules), kJiFangServices, _countof(kJiFangServices) },
 };
 
 static const int kEduProductCount = _countof(kEduProducts);

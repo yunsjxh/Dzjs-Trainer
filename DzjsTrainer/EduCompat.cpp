@@ -41,12 +41,26 @@ bool EqualNoCase(const std::wstring& a, const wchar_t* b)
 bool JiFangInstalled()
 {
 	HKEY key = nullptr;
+	// 用逻辑路径 + KEY_WOW64_32KEY：64 位系统自动落到 WOW6432Node，
+	// 32 位系统直接用该键，不再硬编码节点名。
 	const LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
-		L"SOFTWARE\\WOW6432Node\\ZM软件工作室\\学生机房管理助手",
+		L"SOFTWARE\\ZM软件工作室\\学生机房管理助手",
 		0, KEY_QUERY_VALUE | KEY_WOW64_32KEY, &key);
 	if (status != ERROR_SUCCESS) return false;
 	RegCloseKey(key);
 	return true;
+}
+
+// zmserv 只随该产品安装；作为"身份"的第二重证据，避免注册表残留时误判。
+bool JiFangServiceExists()
+{
+	SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+	if (!manager) return false;
+	SC_HANDLE service = OpenServiceW(manager, L"zmserv", SERVICE_QUERY_STATUS);
+	const bool exists = service != nullptr;
+	if (service) CloseServiceHandle(service);
+	CloseServiceHandle(manager);
+	return exists;
 }
 
 std::wstring KnownFolderPath(REFKNOWNFOLDERID id)
@@ -65,10 +79,15 @@ std::wstring KnownFolderPath(REFKNOWNFOLDERID id)
 // 不写死 C: 盘（Windows 可以装在别的盘）。
 bool IsUnderProgramFiles(const std::wstring& path)
 {
-	const std::wstring roots[] = {
+	std::wstring roots[] = {
 		KnownFolderPath(FOLDERID_ProgramFiles),
 		KnownFolderPath(FOLDERID_ProgramFilesX86),
 	};
+	// 32 位进程在 64 位系统上，FOLDERID_ProgramFiles 会被重定向到 x86 目录，
+	// 原生 Program Files 需从 ProgramW6432 取。
+	wchar_t native[ MAX_PATH ] = {};
+	if (GetEnvironmentVariableW(L"ProgramW6432", native, _countof(native)) > 0)
+		roots[0] = native;
 	for (const std::wstring& root : roots) {
 		if (root.empty() || path.size() <= root.size()) continue;
 		if (_wcsnicmp(path.c_str(), root.c_str(), root.size()) != 0) continue;
@@ -339,7 +358,9 @@ bool RemoveUsbRestriction(bool deleteService, std::wstring* report)
 
 DWORD FindJiFangRandomProcess(std::wstring* nameOut)
 {
-	if (!JiFangInstalled()) return 0;
+	// 三重证据：注册表安装标记 + zmserv 服务 + Program Files 目录边界。
+	// 只有形状和目录会被 gvim.exe 这类程序命中，所以服务这一层不能省。
+	if (!JiFangInstalled() || !JiFangServiceExists()) return 0;
 	// 依据 MythwareToolkit assistant.cpp 的启发式：
 	//   - 进程名长度 >= 8，点号前每个字符都在 'f'..'v'
 	//   - 排除 smss.exe / sihost.exe / spoolsv.exe

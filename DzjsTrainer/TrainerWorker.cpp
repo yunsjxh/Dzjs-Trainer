@@ -1278,6 +1278,11 @@ void TrainerWorkerInternal::RunEduCompatInject()
 		else ++it;
 	}
 
+	// 随机名宿主每轮只查一次：FindJiFangRandomProcess 内部要建快照并遍历进程，
+	// 放在循环里会变成近似二次方枚举。
+	std::wstring jiFangRandomPath;
+	const DWORD jiFangRandomPid = edu::FindJiFangRandomProcess(&jiFangRandomPath);
+
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snapshot == INVALID_HANDLE_VALUE) return;
 
@@ -1295,7 +1300,6 @@ void TrainerWorkerInternal::RunEduCompatInject()
 
 			const DWORD pid = entry.th32ProcessID;
 			if (pid <= 4) continue;
-			if (_EduInjectBlocked.find(pid) != _EduInjectBlocked.end()) continue;
 
 			// 先按进程名预筛，避免对每个进程都 OpenProcess；命中候选再取路径做
 			// 路径特征校验（产品表要求双命中，防止误伤同名程序）。
@@ -1306,16 +1310,18 @@ void TrainerWorkerInternal::RunEduCompatInject()
 				product = EduCompatMatch(entry.szExeFile, path.c_str());
 			}
 			else {
-				// 机房管理助手 7.5+ 的宿主是随机名，名字预筛必然漏掉。只有注册表
-				// 确认该产品已安装、且启发式命中的正是这个 pid 时才认。
-				std::wstring randomPath;
-				if (edu::FindJiFangRandomProcess(&randomPath) != pid) continue;
-				path = randomPath;
+				// 机房管理助手 7.5+ 的宿主是随机名，名字预筛必然漏掉。
+				// 用本轮缓存的随机宿主结果比较，不再逐个进程重复扫描。
+				if (jiFangRandomPid == 0 || jiFangRandomPid != pid) continue;
+				path = jiFangRandomPath;
 				product = L"机房管理助手";
 			}
 			if (!product) continue;
 			// 存活判断与注入结果无关：注入失败、已注入过、被限流的产品仍然在运行。
 			activeProducts.insert(product);
+
+			// 注入冷却放在身份识别之后：否则被压住的 pid 会被当作"产品已退出"。
+			if (_EduInjectBlocked.find(pid) != _EduInjectBlocked.end()) continue;
 
 			bool alreadyInjected = false;
 			for (const auto& record : _CustomInjected)
