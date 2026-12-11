@@ -40,11 +40,11 @@ ECTools 的能力是"结束/自动脱控/冻结 + 解除系统限制"，与本�
 
 ## 四、未知产品怎么补（采集流程）
 
-在没有安装样本的机器上不要猜进程名。把 `scripts/Collect-EduProduct.ps1` 拷到目标机器，
+在没有安装样本的机器上不要猜进程名。把 `tools/Collect-EduProduct.ps1` 拷到目标机器，
 在**教师端正在广播**的状态下运行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\Collect-EduProduct.ps1 -Output edu-report.txt
+powershell -ExecutionPolicy Bypass -File tools\Collect-EduProduct.ps1 -Output edu-report.txt
 ```
 
 脚本输出：

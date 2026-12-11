@@ -70,9 +70,9 @@ $rows = New-Object System.Collections.Generic.List[object]
     $cls = New-Object System.Text.StringBuilder 256
     [void][WinEnum]::GetWindowTextW($hWnd, $title, 256)
     [void][WinEnum]::GetClassNameW($hWnd, $cls, 256)
-    $pid = 0
-    [void][WinEnum]::GetWindowThreadProcessId($hWnd, [ref]$pid)
-    $proc = Get-Process -Id $pid
+    $procId = [uint32]0
+    [void][WinEnum]::GetWindowThreadProcessId($hWnd, [ref]$procId)
+    $proc = Get-Process -Id $procId
     if ($proc) {
         $rows.Add([pscustomobject]@{ Process = $proc.ProcessName; Class = $cls.ToString(); Title = $title.ToString() })
     }
@@ -104,8 +104,9 @@ Add-Line 'the path fragment specific (install directory name, not "Program Files
 
 $text = $lines -join [Environment]::NewLine
 if ($Output) {
-    [IO.File]::WriteAllText((Resolve-Path -LiteralPath (Split-Path -Parent $Output)).Path + '\' + (Split-Path -Leaf $Output), $text, (New-Object System.Text.UTF8Encoding($false)))
-    Write-Host "written: $Output"
+    $full = [IO.Path]::GetFullPath((Join-Path (Get-Location) $Output))
+    [IO.File]::WriteAllText($full, $text, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "written: $full"
 }
 else {
     Write-Output $text

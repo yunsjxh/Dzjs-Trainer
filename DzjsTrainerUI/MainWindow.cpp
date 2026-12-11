@@ -9715,10 +9715,14 @@ void MainWindow::CheckMouseGesture()
 	}
 	POINT point{};
 	GetCursorPos(&point);
-	RECT work{};
-	if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) return;
+	// 用指针所在显示器的工作区：副屏可能在任意方向，只看主屏边界会误触。
+	HMONITOR monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+	MONITORINFO info{ sizeof(info) };
+	if (!monitor || !GetMonitorInfoW(monitor, &info)) return;
+	const RECT& work = info.rcWork;
 	const int margin = 120;
-	const bool inCorner = point.x >= work.right - margin && point.y <= work.top + margin;
+	const bool inCorner = point.x >= work.right - margin && point.x < work.right &&
+		point.y >= work.top && point.y <= work.top + margin;
 	if (!inCorner) {
 		gestureLatched = false;
 		return;

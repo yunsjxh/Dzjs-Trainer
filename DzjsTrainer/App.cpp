@@ -674,7 +674,10 @@ int JTAppInternal::FindArgInCommandLine(LPWSTR *szArgList, int argCount, const w
 	swprintf_s(argBufferS, L"-%s", arg);
 	swprintf_s(argBufferR, L"/%s", arg);
 	for (int i = 0; i < argCount; i++) {
-		if (wcscmp(szArgList[i], argBufferS) == 0 || wcscmp(szArgList[i], argBufferR) == 0)
+		// 同时接受 --name：跳过第二个连字符再比较，文档里写的是双横线。
+		const wchar_t* token = szArgList[i];
+		if (token && token[0] == L'-' && token[1] == L'-') ++token;
+		if (wcscmp(token, argBufferS) == 0 || wcscmp(token, argBufferR) == 0)
 			return i;
 	}
 	return -1;
@@ -807,22 +810,9 @@ int JTAppInternal::RunInternal()
 	appLogger->SetLogOutPut(LogOutPutFile);
 	appLogger->SetLogOutPutFile(fullLogPath.c_str());
 
-	// Fast protection path: do not parse arguments, read settings, check a
-	// previous instance, install resources, create workers, or create UI before
-	// both kernel protection drivers have been attempted.
-	const bool earlyProtectionStarted = PrepareAndStartProtectionEarly();
-	if (!earlyProtectionStarted)
-		appLogger->LogWarn(L"最早期内核保护未完全建立，后续安装流程将再次尝试");
-
+	// 一次性 --edu-* 操作先处理：只读查询不应触发驱动释放/安装。
 	InitCommandLine();
 	InitArgs();
-	InitSettings();
-
-	if (SysHlp::GetSystemVersion() == SystemVersionNotSupport) {
-		appLogger->LogError2(L"系统版本不支持本软件的运行");
-		return APP_FAIL_SYSTEM_NOT_SUPPORT;
-	}
-
 	if (!appEduAction.empty()) {
 		// 一次性 CLI：不建 UI、不装驱动，只做识别/结束/解除。
 		std::wstring report;
@@ -877,6 +867,20 @@ int JTAppInternal::RunInternal()
 		if (oldStatus == -1)
 			return 0;
 	}
+
+	// Fast protection path: do not install resources, create workers, or create UI
+	// before both kernel protection drivers have been attempted.
+	const bool earlyProtectionStarted = PrepareAndStartProtectionEarly();
+	if (!earlyProtectionStarted)
+		appLogger->LogWarn(L"最早期内核保护未完全建立，后续安装流程将再次尝试");
+
+	InitSettings();
+
+	if (SysHlp::GetSystemVersion() == SystemVersionNotSupport) {
+		appLogger->LogError2(L"系统版本不支持本软件的运行");
+		return APP_FAIL_SYSTEM_NOT_SUPPORT;
+	}
+
 	if (CheckAndInstall()) return APP_FAIL_INSTALL;
 	if (appIsInstaller) return 0;
 	CloseSourceDir();

@@ -2,6 +2,7 @@
 #include "EduCompat.h"
 
 #include <tlhelp32.h>
+#include <shlobj.h>
 #include <string>
 #include <vector>
 
@@ -34,6 +35,48 @@ bool EqualNoCase(const std::wstring& a, const wchar_t* b)
 	return b && _wcsicmp(a.c_str(), b) == 0;
 }
 
+// 机房管理助手是否真的装在这台机器上：注册表版本键是它的安装痕迹。
+// 随机名判定必须以此为前提，否则 gvim.exe 这类名字也会命中。
+bool JiFangInstalled()
+{
+	HKEY key = nullptr;
+	const LONG status = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+		L"SOFTWARE\\WOW6432Node\\ZM软件工作室\\学生机房管理助手",
+		0, KEY_QUERY_VALUE | KEY_WOW64_32KEY, &key);
+	if (status != ERROR_SUCCESS) return false;
+	RegCloseKey(key);
+	return true;
+}
+
+std::wstring KnownFolderPath(REFKNOWNFOLDERID id)
+{
+	PWSTR path = nullptr;
+	if (FAILED(SHGetKnownFolderPath(id, 0, nullptr, &path)) || !path) {
+		if (path) CoTaskMemFree(path);
+		return {};
+	}
+	std::wstring result(path);
+	CoTaskMemFree(path);
+	return result;
+}
+
+// 按目录边界比较，且同时认 Program Files 与 Program Files (x86)，
+// 不写死 C: 盘（Windows 可以装在别的盘）。
+bool IsUnderProgramFiles(const std::wstring& path)
+{
+	const std::wstring roots[] = {
+		KnownFolderPath(FOLDERID_ProgramFiles),
+		KnownFolderPath(FOLDERID_ProgramFilesX86),
+	};
+	for (const std::wstring& root : roots) {
+		if (root.empty() || path.size() <= root.size()) continue;
+		if (_wcsnicmp(path.c_str(), root.c_str(), root.size()) != 0) continue;
+		const wchar_t boundary = path[root.size()];
+		if (boundary == L'\\' || boundary == L'/') return true;
+	}
+	return false;
+}
+
 } // namespace
 
 std::vector<Detected> DetectRunning()
@@ -58,6 +101,20 @@ std::vector<Detected> DetectRunning()
 		} while (Process32NextW(snapshot, &entry));
 	}
 	CloseHandle(snapshot);
+
+	// 机房管理助手 7.5+ 的宿主是随机名，固定名规则命中不了。只有注册表确认
+	// 该产品确实安装时才补这一条，避免把同形状的普通程序当成学生端。
+	if (JiFangInstalled()) {
+		std::wstring randomPath;
+		const DWORD randomPid = FindJiFangRandomProcess(&randomPath);
+		if (randomPid != 0) {
+			for (const EduProduct& candidate : kEduProducts) {
+				if (wcscmp(candidate.name, L"机房管理助手") != 0) continue;
+				found.push_back({ &candidate, randomPid, randomPath });
+				break;
+			}
+		}
+	}
 	return found;
 }
 
@@ -94,17 +151,29 @@ bool StopServices(const EduProduct& product, std::wstring* report)
 			AppendReport(report, std::wstring(L"停止服务 ") + name + L" 失败，错误 " + std::to_wstring(error));
 		}
 		else {
-			// 等它真正停下来，否则紧接着结束进程会被 SCM 重新拉起。
+			// 必须等查询到 SERVICE_STOPPED 才报成功；查询失败或超时都按未停止处理，
+			// 否则后面立刻结束进程会被 SCM 重新拉起。
+			bool stopped = false;
+			bool queryFailed = false;
 			for (int wait = 0; wait < 50; ++wait) {
 				SERVICE_STATUS_PROCESS current{};
 				DWORD needed = 0;
 				if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
-					reinterpret_cast<LPBYTE>(&current), sizeof(current), &needed)) break;
-				if (current.dwCurrentState == SERVICE_STOPPED) break;
+					reinterpret_cast<LPBYTE>(&current), sizeof(current), &needed)) {
+					queryFailed = true;
+					break;
+				}
+				if (current.dwCurrentState == SERVICE_STOPPED) { stopped = true; break; }
 				Sleep(100);
 			}
-			AppendReport(report, std::wstring(L"已停止服务 ") + name);
-			anyStopped = true;
+			if (stopped) {
+				AppendReport(report, std::wstring(L"已停止服务 ") + name);
+				anyStopped = true;
+			}
+			else {
+				AppendReport(report, std::wstring(L"服务 ") + name +
+					(queryFailed ? L" 状态查询失败，未确认停止" : L" 仍在停止中，超时"));
+			}
 		}
 		CloseServiceHandle(service);
 	}
@@ -269,16 +338,22 @@ bool RemoveUsbRestriction(bool deleteService, std::wstring* report)
 	}
 	SERVICE_STATUS status{};
 	if (ControlService(service, SERVICE_CONTROL_STOP, &status)) {
+		bool stopped = false;
 		for (int wait = 0; wait < 50; ++wait) {
 			SERVICE_STATUS_PROCESS current{};
 			DWORD needed = 0;
 			if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
 				reinterpret_cast<LPBYTE>(&current), sizeof(current), &needed)) break;
-			if (current.dwCurrentState == SERVICE_STOPPED) break;
+			if (current.dwCurrentState == SERVICE_STOPPED) { stopped = true; break; }
 			Sleep(100);
 		}
-		AppendReport(report, L"已停止 TDFileFilter");
-		ok = true;
+		if (stopped) {
+			AppendReport(report, L"已停止 TDFileFilter");
+			ok = true;
+		}
+		else {
+			AppendReport(report, L"TDFileFilter 未确认停止，未报告成功");
+		}
 	}
 	if (deleteService) {
 		if (DeleteService(service)) {
@@ -297,6 +372,7 @@ bool RemoveUsbRestriction(bool deleteService, std::wstring* report)
 
 DWORD FindJiFangRandomProcess(std::wstring* nameOut)
 {
+	if (!JiFangInstalled()) return 0;
 	// 依据 MythwareToolkit assistant.cpp 的启发式：
 	//   - 进程名长度 >= 8，点号前每个字符都在 'f'..'v'
 	//   - 排除 smss.exe / sihost.exe / spoolsv.exe
@@ -326,8 +402,8 @@ DWORD FindJiFangRandomProcess(std::wstring* nameOut)
 
 			const std::wstring path = QueryImagePath(entry.th32ProcessID);
 			if (path.empty()) continue;
-			// 只认 Program Files 下的实例，避免误伤用户目录里的同名程序。
-			if (_wcsnicmp(path.c_str(), L"C:\\Program Files", 16) != 0) continue;
+			// 只认系统 Program Files 下的实例（含非 C 盘安装），避免误伤用户目录。
+			if (!IsUnderProgramFiles(path)) continue;
 
 			result = entry.th32ProcessID;
 			if (nameOut) *nameOut = path;

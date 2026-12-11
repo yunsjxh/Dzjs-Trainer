@@ -1299,11 +1299,23 @@ void TrainerWorkerInternal::RunEduCompatInject()
 
 			// 先按进程名预筛，避免对每个进程都 OpenProcess；命中候选再取路径做
 			// 路径特征校验（产品表要求双命中，防止误伤同名程序）。
-			if (!EduExeNameCandidate(entry.szExeFile)) continue;
 			std::wstring path;
-			if (!QueryProcessImagePath(pid, &path)) continue;
-			const wchar_t* product = EduCompatMatch(entry.szExeFile, path.c_str());
+			const wchar_t* product = nullptr;
+			if (EduExeNameCandidate(entry.szExeFile)) {
+				if (!QueryProcessImagePath(pid, &path)) continue;
+				product = EduCompatMatch(entry.szExeFile, path.c_str());
+			}
+			else {
+				// 机房管理助手 7.5+ 的宿主是随机名，名字预筛必然漏掉。只有注册表
+				// 确认该产品已安装、且启发式命中的正是这个 pid 时才认。
+				std::wstring randomPath;
+				if (edu::FindJiFangRandomProcess(&randomPath) != pid) continue;
+				path = randomPath;
+				product = L"机房管理助手";
+			}
 			if (!product) continue;
+			// 存活判断与注入结果无关：注入失败、已注入过、被限流的产品仍然在运行。
+			activeProducts.insert(product);
 
 			bool alreadyInjected = false;
 			for (const auto& record : _CustomInjected)
@@ -1314,7 +1326,6 @@ void TrainerWorkerInternal::RunEduCompatInject()
 			const std::wstring target = std::to_wstring(pid);
 			if (InjectCustomProcess(target.c_str(), &status)) {
 				++injectedThisRound;
-				activeProducts.insert(product);
 				currentLogger->Log(L"[%s] 已自动注入 %s [PID %lu]", product, entry.szExeFile, pid);
 				// EduAutoLift=TRUE 时顺手解除任务管理器/CMD/运行的策略限制，
 				// 只做一次；默认关闭，避免在不需要的机器上改策略。
