@@ -1,10 +1,27 @@
 ﻿#include "HooksCommon.h"
 #include "GuardProcess.h"
+#include <intrin.h>
 
 // ===== GuardProcess ============================================================
 // 从 DzjsTrainerHooks.cpp 机械迁出，函数体逐字节保持原样。
 
+// 把地址翻成模块名。排查「宿主自己没了」时，光有一个返回地址没用 ——
+// 得知道那一跳是从宿主自己、还是从某个系统 DLL 出来的。
+void VLogAddressModule(const wchar_t* tag, PVOID address)
+{
+	WCHAR path[MAX_PATH] = L"-";
+	HMODULE mod = NULL;
+	if (address && GetModuleHandleExW(
+		GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+		reinterpret_cast<LPCWSTR>(address), &mod) && mod)
+	{
+		GetModuleFileNameW(mod, path, _countof(path));
+	}
+	VDebugLog(L"%s address=%p module=%s", tag, address, path);
+}
+
 BOOL WINAPI hkDeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, LPVOID lpInBuffer, DWORD nInBufferSize, LPVOID lpOutBuffer, DWORD nOutBufferSize, LPDWORD lpBytesReturned,  LPOVERLAPPED lpOverlapped) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkDeviceIoControl");
 	// 只记录：没打开「拦截极域驱动访问」时一律放行。
 	if (!blockDriverAccess) {
@@ -36,6 +53,7 @@ BOOL WINAPI hkDeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, LPVOID lpIn
 }
 
 HANDLE WINAPI hkCreateFileA(LPCSTR lpFileName,  DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile ) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCreateFileA");
 	if (!blockDriverAccess) {
 		VRecordHook(L"CreateFileA", L"name=%S", lpFileName ? lpFileName : "");
@@ -61,6 +79,7 @@ HANDLE WINAPI hkCreateFileA(LPCSTR lpFileName,  DWORD dwDesiredAccess, DWORD dwS
 }
 
 HANDLE WINAPI hkCreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess,  DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCreateFileW");
 	if (!blockDriverAccess) {
 		VRecordHook(L"CreateFileW", L"name=%s", lpFileName ? lpFileName : L"");
@@ -85,8 +104,40 @@ HANDLE WINAPI hkCreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess,  DWORD dw
 	return faCreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 }
 
+// ---- 关机拦截 ---------------------------------------------------------------
+// 为什么要在发起方进程里挡：极域教师端发关机走的是 ExitWindowsEx(带
+// EWX_FORCE) 或 InitiateSystemShutdownEx(bForceAppsClosed=TRUE)。这两条路都会
+// 先广播 WM_QUERYENDSESSION 问一圈应用，但**不理会否决**，直接强制结束进程。
+// 主程序那边返回 FALSE 只是让日志里多一行 Blocked，机器照样关 —— 这就是
+// 2026-11-21 那次「拦截没成功」的全部原因。想真拦住，只能在调用的源头返回失败。
+//
+// EWX_LOGOFF 的值是 0，不能用位测试判断「是不是注销」：先看有没有
+// 关机/重启/断电位，都没有才是注销。
+constexpr LONG kStatusAccessDenied = static_cast<LONG>(0xC0000022u);
+
+static bool ShutdownLikeFlags(UINT flags)
+{
+	return (flags & (EWX_SHUTDOWN | EWX_REBOOT | EWX_POWEROFF | EWX_HYBRID_SHUTDOWN)) != 0;
+}
+
+// POWER_ACTION：2=Sleep 3=Hibernate 4=Shutdown 5=ShutdownReset 6=ShutdownOff。
+// 只挡 4..6 —— 休眠和睡眠不是「关机」，挡了反而是毛病。
+static bool ShutdownLikePowerAction(ULONG action)
+{
+	return action >= 4 && action <= 6;
+}
+
 BOOL WINAPI hkExitWindowsEx(UINT uFlags, DWORD dwReason) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkExitWindowsEx");
+	// blockShutdown 与 ProhibitKillProcess 是两件事，见 HooksCommon.h 的说明。
+	if (loaded && blockShutdown) {
+		const bool shutdownLike = ShutdownLikeFlags(uFlags);
+		VDebugLog(L"BLOCK ExitWindowsEx flags=0x%X reason=0x%lX logoff=%d", uFlags, dwReason, shutdownLike ? 0 : 1);
+		VNotifyShutdownBlocked(shutdownLike ? L"ExitWindowsEx" : L"ExitWindowsEx(注销)");
+		SetLastError(ERROR_ACCESS_DENIED);
+		return FALSE;
+	}
 	// 只记录：没打开「阻止远程结束进程 / 关机」时直接放行，也不弹确认框。
 	if (!ProhibitKillProcess) {
 		VRecordHook(L"ExitWindowsEx", L"flags=0x%X", uFlags);
@@ -96,15 +147,103 @@ BOOL WINAPI hkExitWindowsEx(UINT uFlags, DWORD dwReason) {
 	if((uFlags & EWX_POWEROFF) == EWX_POWEROFF) op = L"关闭您的计算机";
 	else if ((uFlags & EWX_REBOOT) == EWX_REBOOT) op = L"重启您的计算机";
 	else if ((uFlags & EWX_LOGOFF) == EWX_LOGOFF) op = L"注销您的计算机";
-	wchar_t str[37];
-	swprintf_s(str, L"极域电子教室试图%s，是否允许极域继续操作？", op);
-	if (MessageBox(NULL, str, L"JiYu Killer 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDYES) 
+	wchar_t str[64];
+	swprintf_s(str, L"教室软件试图%s，是否允许它继续操作？", op);
+	if (MessageBox(NULL, str, L"Dzjs Trainer - 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDYES) 
 		return faExitWindowsEx(uFlags, dwReason);
 	SetLastError(ERROR_ACCESS_DENIED);
 	return FALSE;
 }
 
+BOOL WINAPI hkInitiateSystemShutdownExW(LPWSTR lpMachineName, LPWSTR lpMessage, DWORD dwTimeout, BOOL bForceAppsClosed, BOOL bRebootAfterShutdown, DWORD dwReason) {
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkInitiateSystemShutdownExW");
+	if (loaded && blockShutdown) {
+		VDebugLog(L"BLOCK InitiateSystemShutdownExW machine=%s force=%d reboot=%d",
+			lpMachineName && lpMachineName[0] ? lpMachineName : L"(local)", bForceAppsClosed, bRebootAfterShutdown);
+		VNotifyShutdownBlocked(bRebootAfterShutdown ? L"InitiateSystemShutdownExW(重启)"
+			: L"InitiateSystemShutdownExW");
+		SetLastError(ERROR_ACCESS_DENIED);
+		return FALSE;
+	}
+	return faInitiateSystemShutdownExW(lpMachineName, lpMessage, dwTimeout, bForceAppsClosed, bRebootAfterShutdown, dwReason);
+}
+
+BOOL WINAPI hkInitiateSystemShutdownExA(LPSTR lpMachineName, LPSTR lpMessage, DWORD dwTimeout, BOOL bForceAppsClosed, BOOL bRebootAfterShutdown, DWORD dwReason) {
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkInitiateSystemShutdownExA");
+	if (loaded && blockShutdown) {
+		VDebugLog(L"BLOCK InitiateSystemShutdownExA machine=%S force=%d reboot=%d",
+			lpMachineName && lpMachineName[0] ? lpMachineName : "(local)", bForceAppsClosed, bRebootAfterShutdown);
+		VNotifyShutdownBlocked(bRebootAfterShutdown ? L"InitiateSystemShutdownExA(重启)"
+			: L"InitiateSystemShutdownExA");
+		SetLastError(ERROR_ACCESS_DENIED);
+		return FALSE;
+	}
+	return faInitiateSystemShutdownExA(lpMachineName, lpMessage, dwTimeout, bForceAppsClosed, bRebootAfterShutdown, dwReason);
+}
+
+BOOL WINAPI hkInitiateSystemShutdownW(LPWSTR lpMachineName, LPWSTR lpMessage, DWORD dwTimeout, BOOL bForceAppsClosed, BOOL bRebootAfterShutdown) {
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkInitiateSystemShutdownW");
+	if (loaded && blockShutdown) {
+		VDebugLog(L"BLOCK InitiateSystemShutdownW machine=%s force=%d",
+			lpMachineName && lpMachineName[0] ? lpMachineName : L"(local)", bForceAppsClosed);
+		VNotifyShutdownBlocked(L"InitiateSystemShutdownW");
+		SetLastError(ERROR_ACCESS_DENIED);
+		return FALSE;
+	}
+	return faInitiateSystemShutdownW(lpMachineName, lpMessage, dwTimeout, bForceAppsClosed, bRebootAfterShutdown);
+}
+
+BOOL WINAPI hkInitiateSystemShutdownA(LPSTR lpMachineName, LPSTR lpMessage, DWORD dwTimeout, BOOL bForceAppsClosed, BOOL bRebootAfterShutdown) {
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkInitiateSystemShutdownA");
+	if (loaded && blockShutdown) {
+		VDebugLog(L"BLOCK InitiateSystemShutdownA machine=%S force=%d",
+			lpMachineName && lpMachineName[0] ? lpMachineName : "(local)", bForceAppsClosed);
+		VNotifyShutdownBlocked(L"InitiateSystemShutdownA");
+		SetLastError(ERROR_ACCESS_DENIED);
+		return FALSE;
+	}
+	return faInitiateSystemShutdownA(lpMachineName, lpMessage, dwTimeout, bForceAppsClosed, bRebootAfterShutdown);
+}
+
+LONG NTAPI hkNtShutdownSystem(ULONG action) {
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkNtShutdownSystem");
+	if (loaded && blockShutdown) {
+		VDebugLog(L"BLOCK NtShutdownSystem action=%lu", action);
+		VNotifyShutdownBlocked(L"NtShutdownSystem");
+		return kStatusAccessDenied;
+	}
+	return faNtShutdownSystem ? faNtShutdownSystem(action) : kStatusAccessDenied;
+}
+
+LONG NTAPI hkNtSetSystemPowerState(ULONG action, ULONG minState, ULONG flags) {
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkNtSetSystemPowerState");
+	if (loaded && blockShutdown && ShutdownLikePowerAction(action)) {
+		VDebugLog(L"BLOCK NtSetSystemPowerState action=%lu", action);
+		VNotifyShutdownBlocked(L"NtSetSystemPowerState");
+		return kStatusAccessDenied;
+	}
+	return faNtSetSystemPowerState ? faNtSetSystemPowerState(action, minState, flags) : kStatusAccessDenied;
+}
+
+LONG NTAPI hkNtInitiatePowerAction(ULONG action, ULONG minState, ULONG flags, BOOLEAN asynchronous) {
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkNtInitiatePowerAction");
+	if (loaded && blockShutdown && ShutdownLikePowerAction(action)) {
+		VDebugLog(L"BLOCK NtInitiatePowerAction action=%lu", action);
+		VNotifyShutdownBlocked(L"NtInitiatePowerAction");
+		return kStatusAccessDenied;
+	}
+	return faNtInitiatePowerAction ? faNtInitiatePowerAction(action, minState, flags, asynchronous) : kStatusAccessDenied;
+}
+
 HINSTANCE WINAPI hkShellExecuteW(HWND hwnd, LPCWSTR lpOperation, LPCWSTR lpFile, LPCWSTR lpParameters, LPCWSTR lpDirectory, INT nShowCmd) {
+	HookEngine::DetourScope detourScope;
 
 	/*if (StrEqual(lpOperation, L"open") || StrEqual(lpOperation, L"runas")) {
 		if (VGetExtension(wstring(lpFile)) == L".exe") {
@@ -116,6 +255,7 @@ HINSTANCE WINAPI hkShellExecuteW(HWND hwnd, LPCWSTR lpOperation, LPCWSTR lpFile,
 }
 
 BOOL WINAPI hkShellExecuteExW(SHELLEXECUTEINFOW *pExecInfo) {
+	HookEngine::DetourScope detourScope;
 
 	/*if (StrEqual(pExecInfo->lpFile, L"open") || StrEqual(pExecInfo->lpFile, L"runas")) {
 		if (bandAllRunOp || VGetExtension(wstring(pExecInfo->lpFile)) == L".exe") {
@@ -189,6 +329,7 @@ BOOL VInjectHookIntoProcess(HANDLE process)
 
 BOOL WINAPI hkCreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCWSTR lpCurrentDirectory, LPSTARTUPINFOW lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCreateProcessW");
 	const bool isCaptureHelper =
 		(lpApplicationName && StrStrIW(lpApplicationName, L"DispcapHelper.exe")) ||
@@ -215,6 +356,17 @@ BOOL WINAPI hkCreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LP
 	}
 
 	bool canContinue = true;
+	// 关机拦截优先于「不干预远程行为」：allowAllRunOp 为真只是不拦远程启动的程序，
+	// 不等于允许极域用 shutdown.exe 把机器关掉。返回 TRUE 是「假装创建成功」，
+	// 免得极域自己再弹一个启动失败。
+	if (loaded && blockShutdown &&
+		((lpApplicationName && StrStrIW(lpApplicationName, L"shutdown.exe")) ||
+		 (lpCommandLine && StrStrIW(lpCommandLine, L"shutdown.exe")))) {
+		VDebugLog(L"BLOCK CreateProcessW cmd=%s",
+			lpCommandLine ? lpCommandLine : (lpApplicationName ? lpApplicationName : L""));
+		VNotifyShutdownBlocked(L"shutdown.exe");
+		return TRUE;
+	}
 	if (allowAllRunOp) {
 		VRecordHook(L"CreateProcessW", L"app=%s",
 			lpApplicationName ? lpApplicationName : (lpCommandLine ? lpCommandLine : L""));
@@ -229,7 +381,7 @@ BOOL WINAPI hkCreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LP
 
 	LPCWSTR lowStr = StringHlp::StrLoW(exePath);
 	if (StringHlp::StrContainsW(lowStr, L"shutdown.exe", NULL)) {
-		if (MessageBox(NULL, L"极域电子教室试图关机或重启，是否允许极域继续操作？", L"JiYu Killer 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
+		if (MessageBox(NULL, L"教室软件试图关机或重启，是否允许它继续操作？", L"Dzjs Trainer - 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
 	} 
 	else if (StringHlp::StrContainsW(lowStr, L"dzjstrainer.exe", NULL)
 		|| StringHlp::StrContainsW(lowStr, L"explorer", NULL)
@@ -247,6 +399,7 @@ BOOL WINAPI hkCreateProcessW(LPCWSTR lpApplicationName, LPWSTR lpCommandLine, LP
 
 BOOL WINAPI hkCreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSECURITY_ATTRIBUTES lpProcessAttributes, LPSECURITY_ATTRIBUTES lpThreadAttributes, BOOL bInheritHandles, DWORD dwCreationFlags, LPVOID lpEnvironment, LPCSTR lpCurrentDirectory, LPSTARTUPINFOA lpStartupInfo, LPPROCESS_INFORMATION lpProcessInformation)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCreateProcessA");
 	const bool isCaptureHelper =
 		(lpApplicationName && StrStrIA(lpApplicationName, "DispcapHelper.exe")) ||
@@ -270,6 +423,15 @@ BOOL WINAPI hkCreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSE
 	}
 
 	bool canContinue = true;
+	// 同上：shutdown.exe 先于 allowAllRunOp 处理。
+	if (loaded && blockShutdown &&
+		((lpApplicationName && StrStrIA(lpApplicationName, "shutdown.exe")) ||
+		 (lpCommandLine && StrStrIA(lpCommandLine, "shutdown.exe")))) {
+		VDebugLog(L"BLOCK CreateProcessA cmd=%S",
+			lpCommandLine ? lpCommandLine : (lpApplicationName ? lpApplicationName : ""));
+		VNotifyShutdownBlocked(L"shutdown.exe");
+		return TRUE;
+	}
 	if (allowAllRunOp) {
 		VRecordHook(L"CreateProcessA", L"app=%S",
 			lpApplicationName ? lpApplicationName : (lpCommandLine ? lpCommandLine : ""));
@@ -289,7 +451,7 @@ BOOL WINAPI hkCreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSE
 	LPCWSTR lowStrW = StringHlp::AnsiToUnicode(lowStr);
 
 	if (StringHlp::StrContainsA(lowStr, "shutdown.exe", NULL)) {
-		if (MessageBox(NULL, L"极域电子教室试图关机或重启，是否允许极域继续操作？", L"JiYu Killer 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
+		if (MessageBox(NULL, L"教室软件试图关机或重启，是否允许它继续操作？", L"Dzjs Trainer - 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
 	}
 	else if (StringHlp::StrContainsA(lowStr, "dzjstrainer.exe", NULL)
 		|| StringHlp::StrContainsA(lowStr, "explorer", NULL)
@@ -310,8 +472,14 @@ BOOL WINAPI hkCreateProcessA(LPCSTR lpApplicationName, LPSTR lpCommandLine, LPSE
 }
 
 UINT WINAPI hkWinExec(LPCSTR lpCmdLine, UINT uCmdShow) {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkWinExec");
 	bool canContinue = true;
+	if (loaded && blockShutdown && lpCmdLine && StrStrIA(lpCmdLine, "shutdown.exe")) {
+		VDebugLog(L"BLOCK WinExec cmd=%S", lpCmdLine);
+		VNotifyShutdownBlocked(L"shutdown.exe");
+		return 32;   // 假装成功，别让极域再弹一个失败提示
+	}
 	if (allowAllRunOp) {
 		VRecordHook(L"WinExec", L"cmd=%S", lpCmdLine ? lpCmdLine : "");
 		return faWinExec(lpCmdLine, uCmdShow);
@@ -320,7 +488,7 @@ UINT WINAPI hkWinExec(LPCSTR lpCmdLine, UINT uCmdShow) {
 	LPCWSTR uniStr = StringHlp::AnsiToUnicode(lpCmdLine);
 	LPCWSTR lowStr = StringHlp::StrLoW(uniStr);
 	if (StringHlp::StrContainsW(lowStr, L"shutdown.exe", NULL)) {
-		if (MessageBox(NULL, L"极域电子教室试图关机或重启，是否允许极域继续操作？", L"JiYu Killer 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
+		if (MessageBox(NULL, L"教室软件试图关机或重启，是否允许它继续操作？", L"Dzjs Trainer - 防护警告", MB_ICONEXCLAMATION | MB_YESNO) == IDNO) canContinue = false;
 	}
 	else if (StringHlp::StrContainsW(lowStr, L"dzjstrainer.exe", NULL)
 		|| StringHlp::StrContainsW(lowStr, L"explorer", NULL)
@@ -338,7 +506,14 @@ UINT WINAPI hkWinExec(LPCSTR lpCmdLine, UINT uCmdShow) {
 
 BOOL WINAPI hkTerminateProcess(HANDLE hProcess, UINT uExitCode)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkTerminateProcess");
+	// 结束自己的进程和「别人结束我」是两件事。前者一定要留痕：宿主闪退时日志
+	// 往往只剩一条心跳，看日志的人分不清是崩了、被杀了，还是它自己走的。
+	if (hProcess == GetCurrentProcess()) {
+		VLogAddressModule(L"TerminateProcess self", _ReturnAddress());
+		VDebugLog(L"TerminateProcess self exitCode=%u", uExitCode);
+	}
 	if (loaded && ProhibitKillProcess  && hProcess != GetCurrentProcess()) {
 		VRecordHook(L"TerminateProcess", L"handle=%p exitCode=%u", hProcess, uExitCode);
 		SetLastError(ERROR_ACCESS_DENIED);
@@ -347,8 +522,20 @@ BOOL WINAPI hkTerminateProcess(HANDLE hProcess, UINT uExitCode)
 	return faTerminateProcess(hProcess, uExitCode);
 }
 
+// ExitProcess 只记不拦。宿主决定退出时拦下来只会变成半死不活的进程，
+// 但「谁按的退出、退出码多少」是排查闪退唯一能拿到的东西。
+VOID WINAPI hkExitProcess(UINT uExitCode)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkExitProcess");
+	VLogAddressModule(L"ExitProcess called", _ReturnAddress());
+	VDebugLog(L"ExitProcess code=%u pid=%lu", uExitCode, GetCurrentProcessId());
+	faExitProcess(uExitCode);
+}
+
 HRESULT WINAPI hkFilterConnectCommunicationPort(LPCWSTR lpPortName, DWORD dwOptions, LPCVOID lpContext, WORD wSizeOfContext, LPSECURITY_ATTRIBUTES lpSecurityAttributes, HANDLE * hPort)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkFilterConnectCommunicationPort");
 	// 只记录：没打开「拦截极域驱动访问」时放行。
 	if (!blockDriverAccess) {
@@ -367,6 +554,7 @@ HRESULT WINAPI hkFilterConnectCommunicationPort(LPCWSTR lpPortName, DWORD dwOpti
 
 BOOL WINAPI hkPostMessageW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 {
+	HookEngine::DetourScope detourScope;
 	if (loaded && hWnd == mainWindow && VIsInIllegalWindowMessage(Msg) && ProhibitCloseWindow)
 		return 0;
 	if (loaded && VIsInIllegalWindowMessage(Msg)  && ProhibitCloseWindow) {
@@ -380,6 +568,7 @@ BOOL WINAPI hkPostMessageW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 
 LRESULT WINAPI hkSendMessageW(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 {
+	HookEngine::DetourScope detourScope;
 	if (loaded && hWnd == mainWindow) return 0;
 	if (loaded && VIsInIllegalWindowMessage(Msg) && ProhibitCloseWindow) {
 		DWORD pid;

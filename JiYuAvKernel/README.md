@@ -1,6 +1,6 @@
 # JiYu AV Kernel
 
-这是一个独立的 x64 WDM 防病毒内核原型，不依赖 `DzjsTrainerDriver`。
+JiYu AV Kernel 是独立的 x64 WDM 防病毒内核原型，无需 `DzjsTrainerDriver`。
 
 ## 已实现
 
@@ -21,8 +21,7 @@
 tools\Build-JiYuAv.ps1
 ```
 
-脚本会构建驱动、控制端并运行共享匹配核心的测试，输出位于 `JiYuAvRelease`。驱动交付前仍需使用目标机器认可的内核代码签名证书签名，
-并为目录重新生成、签名 catalog。
+脚本构建驱动和控制端，运行共享匹配核心的测试，并将产物写入 `JiYuAvRelease`。交付前，请用目标机器信任的内核代码签名证书为驱动签名，再为输出目录重新生成并签名 catalog。
 
 ## 使用
 

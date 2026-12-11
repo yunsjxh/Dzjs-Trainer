@@ -47,6 +47,25 @@ UPEXPORT_CFUNC(VOID) JUpdater_DiagnoseSspi();
 // 被迫引入 JUpdater_ProbeManifest 子进程、进而闪黑窗口的原因）。
 UPEXPORT_CFUNC(BOOL) JUpdater_FetchManifest(JUpdaterManifestInfo* info);
 
+// 拉取赞助者名单。bodyUtf8 收服务器原样的 UTF-8 文本（每行
+// "lollipop=名字" / "milktea=名字|想说的话"，# 开头为注释），必须自己给足
+// 缓冲；超出部分截断并保证以 NUL 结尾。
+//
+// 这是唯一一个**双向签名**的读取接口：上行用内置私钥签 X-Dzjs-Sponsor-Sig，
+// 下行验 X-Dzjs-Ticket。原因写在 UpdaterManifest::FetchSponsors 的注释里 ——
+// 名单会显示在程序界面上，被改就等于能在别人的软件里署名。
+//
+// 同步阻塞，调用方要放到后台线程。失败时 errorText 里是原因。
+UPEXPORT_CFUNC(BOOL) JUpdater_FetchSponsors(char* bodyUtf8, size_t bodyChars,
+	wchar_t* errorText, size_t errorChars);
+
+// 拉取官网更新日志（站点根 version.txt）。公开静态文件，不签名、不验票据。
+// bodyUtf8 收的是 UTF-8 原文，按版本分块（首行 vX.Y.Z、次行日期、然后条目），
+// 解析交给界面层 —— 库里不需要知道"新增与修复"是什么格式。
+// 同步阻塞，调用方要放到后台线程。失败时 errorText 里是原因。
+UPEXPORT_CFUNC(BOOL) JUpdater_FetchChangelog(char* bodyUtf8, size_t bodyChars,
+	wchar_t* errorText, size_t errorChars);
+
 // 旧路径：释放内嵌更新器、让它以 `--manifest <临时文件>` 代取清单。
 // WinHTTP 版本可用后它只作为兜底（代理/防火墙下 WinHTTP 不通时）。
 // 该模式下更新器已改成不建控制台，不会再闪黑窗口。
@@ -69,3 +88,12 @@ UPEXPORT_CFUNC(BOOL) JUpdater_LaunchApply(LPCWSTR packagePath, LPCWSTR sha256Hex
 // 回来（total 在 wParam、done 在 lParam），界面靠它画真实进度条。
 UPEXPORT_CFUNC(BOOL) JUpdater_LaunchDownload(LPCWSTR url, LPCWSTR destPath, LPCWSTR sha256Hex,
 	DWORD timeoutMs, HWND notifyWindow);
+
+// 提交一条用户反馈：bundlePath 是打包好的 zip，metaJson 是 UTF-8 JSON 文本
+// （由调用方拼好：描述、复现步骤、版本、构建时间、系统信息）。
+//
+// 上传由独立更新器进程完成，理由和下载一样 —— 主程序进程里 WinHTTP 的 TLS
+// 起不来。这里同步等待结果，调用方要放到后台线程去调，否则界面会卡住。
+// 失败时把原因写进 errorText（例如"服务器返回 HTTP 413：文件太大"）。
+UPEXPORT_CFUNC(BOOL) JUpdater_SubmitFeedback(LPCWSTR bundlePath, LPCWSTR metaJson,
+	LPWSTR errorText, size_t errorChars, DWORD timeoutMs);

@@ -7,13 +7,12 @@ body:
       value: |
         感谢反馈！为了更快定位问题，请尽量提供：
 
-        - **日志**：主程序目录下的 `DzjsTrainer.log`
-        - **相关信息**：出问题的页面、涉及的进程名、极域版本
+        - **日志**：程序目录下的 `logs\DzjsTrainer-YYYY-MM-DD.log`，或从「运行日志」页导出的文件
+        - **相关信息**：程序版本、Windows 版本、出问题的页面、目标电子教室及其版本
 
-        > 日志在程序目录下：`DzjsTrainer.log`。装在 Program Files 里写不进去时，
-        > 会改写到 `%LOCALAPPDATA%\DzjsTrainer\DzjsTrainer.log`。
-        > 也可以打开程序左侧「日志」页点「导出日志」，会生成 `DzjsTrainer-log-日期-时间.txt`。
-        > 文件直接拖到下面的输入框就能上传。
+        > 日志一天一个文件。程序目录不可写时，会改写到 `%LOCALAPPDATA%\DzjsTrainer\logs\`。
+        > 也可以打开左侧「运行日志」页导出日志，再把文件拖到下面的附件区域。
+        > 上传前请遮去用户名、设备标识、网络地址等敏感信息。安全漏洞请私下联系维护者。
 
   - type: dropdown
     id: issue_type
@@ -64,8 +63,8 @@ body:
     id: env_info
     attributes:
       label: 环境信息（可选）
-      description: 操作系统、程序版本（「关于」页可见）、是否以管理员运行
-      placeholder: 例如：Windows 11 26100 / v1.0.5.2 / 管理员
+      description: 操作系统、程序版本（「关于」页可见）、发布版还是自编译、管理员权限情况
+      placeholder: 例如：Windows 11 26100 / v1.0.8 发布版 / 管理员
     validations:
       required: false
 
@@ -74,8 +73,8 @@ body:
     attributes:
       label: 日志与附件（建议）
       description: |
-        请上传程序目录下的 `DzjsTrainer.log`，或「导出日志」生成的 txt。
-        也可粘贴关键报错片段，截图、录像一并放这里。
+        请上传 `logs\DzjsTrainer-YYYY-MM-DD.log`，或「运行日志」页导出的文件。
+        也可粘贴关键报错片段，截图、录像一并放这里。请注明问题发生的时间，并遮去敏感信息。
       placeholder: |
         - 已附日志：是/否
         - 关键几行：

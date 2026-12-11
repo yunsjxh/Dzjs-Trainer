@@ -9,6 +9,72 @@ HHOOK hKeyboardHook;
 HOOKPROC lpMouseHookfn = NULL;
 HOOKPROC lpKeyboardHookfn = NULL;
 
+// ----- 宿主自己装的鼠标/键盘钩子 ---------------------------------------------
+// allowControl 打开时这些钩子原样放行 —— 那是「让老师能控制这台机器」的语义，
+// 广播全屏时没问题。可窗口化之后它们还挂着，回调照旧吃掉鼠标键盘：用户点桌面、
+// 点任务栏都没有反应，看起来就是「什么都拿不到焦点」，而屏幕上一点异样都看不出来
+// —— 钩子没有窗口，截图和 WindowFromPoint 都查不到。所以窗口化一生效就把它们
+// 摘掉，并记下句柄备查。
+struct VInputHookSlot {
+	HHOOK hook;
+	int   id;
+};
+static VInputHookSlot g_inputHooks[8] = {};
+static SRWLOCK g_inputHookLock = SRWLOCK_INIT;
+
+static bool VIsInputBlockHook(int id)
+{
+	return id == WH_MOUSE || id == WH_MOUSE_LL || id == WH_KEYBOARD || id == WH_KEYBOARD_LL;
+}
+
+static void VRememberInputHook(HHOOK h, int id)
+{
+	if (!h || !VIsInputBlockHook(id)) return;
+	AcquireSRWLockExclusive(&g_inputHookLock);
+	int slot = -1;
+	for (int i = 0; i < _countof(g_inputHooks); ++i) {
+		if (g_inputHooks[i].hook == h) { slot = -2; break; }
+		if (!g_inputHooks[i].hook && slot < 0) slot = i;
+	}
+	if (slot >= 0) {
+		g_inputHooks[slot].hook = h;
+		g_inputHooks[slot].id = id;
+	}
+	ReleaseSRWLockExclusive(&g_inputHookLock);
+}
+
+static void VForgetInputHook(HHOOK h)
+{
+	if (!h) return;
+	AcquireSRWLockExclusive(&g_inputHookLock);
+	for (int i = 0; i < _countof(g_inputHooks); ++i)
+		if (g_inputHooks[i].hook == h) { g_inputHooks[i].hook = NULL; g_inputHooks[i].id = 0; }
+	ReleaseSRWLockExclusive(&g_inputHookLock);
+}
+
+void VReleaseBlockingInputHooks()
+{
+	if (!loaded) return;
+	HHOOK list[_countof(g_inputHooks)] = {};
+	int n = 0;
+	AcquireSRWLockExclusive(&g_inputHookLock);
+	for (int i = 0; i < _countof(g_inputHooks); ++i) {
+		if (g_inputHooks[i].hook) {
+			list[n++] = g_inputHooks[i].hook;
+			g_inputHooks[i].hook = NULL;
+			g_inputHooks[i].id = 0;
+		}
+	}
+	ReleaseSRWLockExclusive(&g_inputHookLock);
+	for (int i = 0; i < n; ++i)
+		if (faUnhookWindowsHookEx) faUnhookWindowsHookEx(list[i]);
+	// 光标裁剪和 BlockInput 是全局状态，跟窗口无关，解一次就够；宿主之后再调
+	// 会被下面那三个钩子挡掉（窗口化生效时它们不再照办）。
+	if (faClipCursor) faClipCursor(NULL);
+	if (faBlockInput) faBlockInput(FALSE);
+	if (n) VDebugLog(L"input hooks released n=%d", n);
+}
+
 LRESULT WINAPI LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
 	LRESULT result = faCallNextHookEx(hMouseHook, nCode, wParam, lParam);
@@ -27,6 +93,7 @@ LRESULT WINAPI LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
 
 VOID WINAPI hkmouse_event(DWORD dwFlags, DWORD dx, DWORD dy, DWORD dwData,  ULONG_PTR dwExtraInfo)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkmouse_event");
 	// 只记录：allowControl 为真（默认）时不干预，只在日志里留一条。
 	if (!allowControl) {
@@ -38,6 +105,7 @@ VOID WINAPI hkmouse_event(DWORD dwFlags, DWORD dx, DWORD dy, DWORD dwData,  ULON
 
 UINT WINAPI hkSendInput(UINT cInputs, LPINPUT pInputs, int cbSize)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkSendInput");
 	if (!allowControl && loaded) {
 		VRecordHook(L"SendInput", L"count=%u", cInputs);
@@ -61,8 +129,19 @@ static HHOOK SetWindowsHookExImpl(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWO
 	// 只记录：允许教师控制（默认）时不接管极域的输入钩子，原样放行。
 	if (allowControl) {
 		VRecordHook(name, L"idHook=%d module=%p thread=%lu", idHook, hmod, dwThreadId);
-		return wide ? faSetWindowsHookExW(idHook, lpfn, hmod, dwThreadId)
-		            : faSetWindowsHookExA(idHook, lpfn, hmod, dwThreadId);
+		// 窗口化已经生效：这几个钩子挂上去就是替宿主把键鼠全吃掉，用户的桌面和
+		// 任务栏永远拿不到焦点。不装，给个假句柄让它继续跑 —— 返回 FALSE 有些
+		// 产品会当成致命错误，直接弹错误框或者停掉广播。
+		if (VIsWindowedActive() && VIsInputBlockHook(idHook)) {
+			if (logIndex <= 20)
+				VDebugLog(L"%s rejected reason=windowed-input-lock idHook=%d", name, idHook);
+			return (HHOOK)1;
+		}
+		HHOOK h = wide ? faSetWindowsHookExW(idHook, lpfn, hmod, dwThreadId)
+		               : faSetWindowsHookExA(idHook, lpfn, hmod, dwThreadId);
+		// 通常是先装钩子、后建广播窗口：这里只登记，窗口化那一刻再摘。
+		VRememberInputHook(h, idHook);
+		return h;
 	}
 	if (loaded)
 	{
@@ -71,7 +150,7 @@ static HHOOK SetWindowsHookExImpl(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWO
 			SetLastError(ERROR_ACCESS_DENIED);
 			return FALSE;
 		}
-		if (idHook == WH_MOUSE_LL || idHook == WH_MOUSE || idHook == WH_KEYBOARD_LL) {
+		if (idHook == WH_MOUSE_LL || idHook == WH_MOUSE || idHook == WH_KEYBOARD_LL || idHook == WH_KEYBOARD) {
 			if (hmod == hLibTDMaster) {
 				switch (idHook)
 				{
@@ -95,7 +174,7 @@ static HHOOK SetWindowsHookExImpl(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWO
 					return (HHOOK)INVALID_HHOOK_KEYBOARD;
 				}
 			}
-			if (logIndex <= 20) VDebugLog(L"%s rejected reason=input-hook-module-mismatch", name);
+			if (logIndex <= 20) VDebugLog(L"%s rejected reason=input-hook-blocked", name);
 			return FALSE;
 		}
 	}
@@ -105,16 +184,19 @@ static HHOOK SetWindowsHookExImpl(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWO
 
 HHOOK WINAPI hkSetWindowsHookExA(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWORD dwThreadId)
 {
+	HookEngine::DetourScope detourScope;
 	return SetWindowsHookExImpl(idHook, lpfn, hmod, dwThreadId, false);
 }
 
 HHOOK WINAPI hkSetWindowsHookExW(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWORD dwThreadId)
 {
+	HookEngine::DetourScope detourScope;
 	return SetWindowsHookExImpl(idHook, lpfn, hmod, dwThreadId, true);
 }
 
 LRESULT WINAPI hkCallNextHookEx(HHOOK hhk, int nCode, WPARAM wParam, LPARAM lParam) 
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCallNextHookEx");
 	if (hhk == (HHOOK)INVALID_HHOOK_MOUSE) return 0;
 	if (hhk == (HHOOK)INVALID_HHOOK_KEYBOARD) return 0;
@@ -123,6 +205,7 @@ LRESULT WINAPI hkCallNextHookEx(HHOOK hhk, int nCode, WPARAM wParam, LPARAM lPar
 
 BOOL WINAPI hkUnhookWindowsHookEx(HHOOK hhk)
 {
+	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkUnhookWindowsHookEx");
 	if (hhk == (HHOOK)INVALID_HHOOK_MOUSE) {
 		BOOL rs = faUnhookWindowsHookEx(hMouseHook);
@@ -132,9 +215,313 @@ BOOL WINAPI hkUnhookWindowsHookEx(HHOOK hhk)
 	}
 	if (hhk == (HHOOK)INVALID_HHOOK_KEYBOARD) {
 		BOOL rs = faUnhookWindowsHookEx(hKeyboardHook);
-		hMouseHook = hKeyboardHook;
+		hKeyboardHook = NULL;
 		VOutPutStatus(L"[K] hKeyboardHook Unkooked !");
 		return rs;
 	}
+	VForgetInputHook(hhk);
 	return faUnhookWindowsHookEx(hhk);
+}
+
+// ===== 光标与输入封锁 ========================================================
+// 光拦 SetWindowsHookEx 不够。极域锁键鼠还有四条路不经过钩子表：
+//   ShowCursor(FALSE)  把光标藏掉 —— 用户看到的「鼠标不见了」就是这条
+//   ClipCursor         把指针钉在一小块矩形里
+//   SetCursorPos       反复把指针拽回原点
+//   BlockInput(TRUE)   直接堵住输入
+// SetCursor(NULL) 是最后一招：形状清空，指针根本画不出来。
+//
+// 分两刀：光标可见性（ShowCursor / SetCursor）只看 keepCursorVisible，
+// 默认开 —— 允许教师控制不等于让指针消失；输入封锁（ClipCursor /
+// SetCursorPos / BlockInput）跟着 allowControl 走，那个开关的语义就是「让不让
+// 极域锁键鼠」。
+
+// 显示计数器是按线程存的（调用方线程），所以只能在调用线程里动它。
+// 拦的时候顺手拉回非负：注入常常发生在广播开始之后，计数器可能早就被压成
+// 负数，那之后它不再调用，光标就一直看不见 —— 光「挡掉这一次」救不回来。
+// 上限给大一点：宿主进全屏前挨个窗口 ShowCursor(FALSE) 是常见写法，压到
+// -20 以下不稀奇，32 次拉不回来。
+static void VBalanceShowCursor(fnShowCursor p)
+{
+	if (!p) return;
+	for (int i = 0; i < 256; ++i)
+		if (p(TRUE) >= 0) break;
+}
+
+// IDC_ARROW 是系统共享资源，句柄进程内固定，取一次留着就行。伽卡他卡在
+// 消息循环里每帧都 SetCursor(NULL)，一次 LoadCursor 看着不贵，乘上每秒几十次
+// 就够看了 —— 何况这调用点本来就在热路径上。
+static HCURSOR VArrowCursor()
+{
+	static HCURSOR s_arrow = NULL;
+	HCURSOR a = s_arrow;
+	if (!a) {
+		a = LoadCursorW(NULL, IDC_ARROW);
+		s_arrow = a;
+	}
+	return a;
+}
+
+// 「挡下来」的日志按调用点采样。前 24 条全记，之后每 256 条记一条，带上累计次数。
+// 全局计数不够用：SetCursor 这类每帧一次的调用会很快吃满 VRecordBlock 的 500 条额度，
+// 之后整份日志都按 1/100 采样，反而把别的记录点一起稀释了。
+static LONG VCursorBlockTick()
+{
+	static volatile LONG total = 0;
+	const LONG n = InterlockedIncrement(&total);
+	if (n <= 24 || (n % 256) == 0) return n;
+	return 0;
+}
+
+// 藏光标还有一条路：SetCursor(NULL) 把形状清掉。清掉之后宿主往往不再调
+// SetCursor —— 它只在自己那套 WM_SETCURSOR 里补，而那时轮次已经过去了。
+// 所以「挡掉」还不够，得在同一个线程里把箭头塞回去。
+static void VRestoreArrowCursor()
+{
+	if (!faSetCursor) return;
+	HCURSOR arrow = VArrowCursor();
+	if (arrow) faSetCursor(arrow);
+}
+
+int WINAPI hkShowCursor(BOOL bShow)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkShowCursor");
+	if (!keepCursorVisible || !loaded) return faShowCursor(bShow);
+	if (!bShow) {
+		VBalanceShowCursor(faShowCursor);
+		VRecordBlock(L"ShowCursor", L"hide blocked");
+		// 返回 -1 而不是 0：`while (ShowCursor(FALSE) >= 0);` 是隐藏光标的
+		// 常见写法，返回 0 会让宿主卡死在这个循环里。
+		return -1;
+	}
+	return faShowCursor(TRUE);
+}
+
+BOOL WINAPI hkClipCursor(const RECT* lpRect)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkClipCursor");
+	if (!loaded) return faClipCursor(lpRect);
+	// 窗口化之后不再照办：宿主还按全屏那套把指针钉在窗口里，用户连任务栏都要
+	// 先把鼠标抢出来。窗口化没生效时保持原样（老师控制照常）。
+	if (allowControl && !VIsWindowedActive()) return faClipCursor(lpRect);
+	if (!lpRect) return faClipCursor(NULL);
+	// 之前被限过就顺手解开，别让旧矩形一直留着。
+	faClipCursor(NULL);
+	VRecordBlock(L"ClipCursor", L"clip blocked");
+	return TRUE;
+}
+
+BOOL WINAPI hkSetCursorPos(int X, int Y)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkSetCursorPos");
+	if (!loaded) return faSetCursorPos(X, Y);
+	if (allowControl && !VIsWindowedActive()) return faSetCursorPos(X, Y);
+	// 物理移动鼠标不经过这里，拦掉只影响「程序替用户挪指针」。
+	VRecordBlock(L"SetCursorPos", L"x=%d y=%d blocked", X, Y);
+	return TRUE;
+}
+
+BOOL WINAPI hkBlockInput(BOOL fBlockIt)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkBlockInput");
+	if (!loaded) return faBlockInput(fBlockIt);
+	if (allowControl && !VIsWindowedActive()) return faBlockInput(fBlockIt);
+	if (fBlockIt) {
+		faBlockInput(FALSE);
+		VRecordBlock(L"BlockInput", L"block blocked");
+	}
+	return TRUE;
+}
+
+HCURSOR WINAPI hkSetCursor(HCURSOR hCursor)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkSetCursor");
+	if (!keepCursorVisible || !loaded) return faSetCursor(hCursor);
+	if (!hCursor) {
+		const LONG seen = VCursorBlockTick();
+		if (seen) VRecordBlock(L"SetCursor", L"null blocked #%ld", seen);
+		// 只挡不补等于什么都没做：指针在注入前可能已经是 NULL 了，这次挡掉
+		// 之后屏幕上照旧没有光标。顺手换回箭头，返回值仍然按「原光标」给。
+		HCURSOR previous = hCursor;
+		if (faSetCursor) {
+			HCURSOR arrow = VArrowCursor();
+			if (arrow) previous = faSetCursor(arrow);
+		}
+		return previous;
+	}
+	return faSetCursor(hCursor);
+}
+
+// ===== 底层同名导出 ==========================================================
+// user32 的五个入口在 Win10 上都是 `jmp win32u!NtUser*`。直接拿 win32u 的地址
+// （或者 Win7 上 user32 的未文档化 NtUser* 导出）调用就绕过了上面那层，
+// 所以同一套判据在底层再走一遍。两边都装时是嵌套调用，各用各的原始指针，
+// 不会互相递归。
+int WINAPI hkNtUserShowCursor(BOOL bShow)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkNtUserShowCursor");
+	if (!keepCursorVisible || !loaded) return faNtUserShowCursor(bShow);
+	if (!bShow) {
+		VBalanceShowCursor(faNtUserShowCursor);
+		VRecordBlock(L"NtUserShowCursor", L"hide blocked");
+		return -1;
+	}
+	return faNtUserShowCursor(TRUE);
+}
+
+BOOL WINAPI hkNtUserClipCursor(const RECT* lpRect)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkNtUserClipCursor");
+	if (!loaded) return faNtUserClipCursor(lpRect);
+	if (allowControl && !VIsWindowedActive()) return faNtUserClipCursor(lpRect);
+	if (!lpRect) return faNtUserClipCursor(NULL);
+	faNtUserClipCursor(NULL);
+	VRecordBlock(L"NtUserClipCursor", L"clip blocked");
+	return TRUE;
+}
+
+BOOL WINAPI hkNtUserSetCursorPos(int X, int Y)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkNtUserSetCursorPos");
+	if (!loaded) return faNtUserSetCursorPos(X, Y);
+	if (allowControl && !VIsWindowedActive()) return faNtUserSetCursorPos(X, Y);
+	VRecordBlock(L"NtUserSetCursorPos", L"x=%d y=%d blocked", X, Y);
+	return TRUE;
+}
+
+BOOL WINAPI hkNtUserBlockInput(BOOL fBlockIt)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkNtUserBlockInput");
+	if (!loaded) return faNtUserBlockInput(fBlockIt);
+	if (allowControl && !VIsWindowedActive()) return faNtUserBlockInput(fBlockIt);
+	if (fBlockIt) {
+		faNtUserBlockInput(FALSE);
+		VRecordBlock(L"NtUserBlockInput", L"block blocked");
+	}
+	return TRUE;
+}
+
+HCURSOR WINAPI hkNtUserSetCursor(HCURSOR hCursor)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkNtUserSetCursor");
+	if (!keepCursorVisible || !loaded) return faNtUserSetCursor(hCursor);
+	if (!hCursor) {
+		VRecordBlock(L"NtUserSetCursor", L"null blocked");
+		HCURSOR previous = hCursor;
+		if (faNtUserSetCursor) {
+			HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
+			if (arrow) previous = faNtUserSetCursor(arrow);
+		}
+		return previous;
+	}
+	return faNtUserSetCursor(hCursor);
+}
+
+void VRestoreInputState()
+{
+	// 只在这批钩子真的装过之后动：没装说明这些调用本来也没被拦，不用管。
+	if (!loaded) return;
+	if (faClipCursor) faClipCursor(NULL);
+	if (faBlockInput) faBlockInput(FALSE);
+	if (faShowCursor) {
+		// 显示计数器按线程存，可能早被压成负数；加到非负为止。
+		for (int i = 0; i < 32 && faShowCursor(TRUE) < 0; ++i) {}
+	}
+}
+
+// ===== 光标兜底巡查 ==========================================================
+// 计数器在别人的线程里，我们的定时器线程拉不动它。QueueUserAPC 的例程会在
+// 目标线程进入可警报等待（UI 线程的 GetMessage 就是）时执行，等于借它的手复位。
+static VOID CALLBACK VShowCursorApc(ULONG_PTR)
+{
+	VBalanceShowCursor(faShowCursor);
+	// 计数器拉回来只是「允许显示」，形状要是 NULL 照样画不出来。
+	VRestoreArrowCursor();
+}
+
+// 有的产品不调 ShowCursor，也不调 SetCursor(NULL)，而是换成一个全透明的光标
+// （CreateCursor 出来的空掩码）。这时计数器正常、CURSOR_SHOWING 也是 1，
+// 只能去看掩码是不是全 0。掩码是单色位图，高度是光标的两倍（AND + XOR）。
+static bool VCursorIsBlank(HCURSOR hcur)
+{
+	if (!hcur) return true;
+	ICONINFO ii = {};
+	if (!GetIconInfo(hcur, &ii)) return false;
+	bool blank = false;
+	if (ii.hbmMask) {
+		BITMAP bm = {};
+		if (GetObjectW(ii.hbmMask, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
+			const int stride = ((bm.bmWidth + 31) / 32) * 4;
+			const int total = stride * bm.bmHeight;
+			if (total > 0 && total <= 8192) {
+				BYTE buf[8192];
+				if (GetBitmapBits(ii.hbmMask, total, buf) == total) {
+					blank = true;
+					for (int i = 0; i < total; ++i)
+						if (buf[i]) { blank = false; break; }
+				}
+			}
+		}
+	}
+	if (ii.hbmMask) DeleteObject(ii.hbmMask);
+	if (ii.hbmColor) DeleteObject(ii.hbmColor);
+	return blank;
+}
+
+void VEnsureCursorVisible()
+{
+	if (!keepCursorVisible || !loaded || !faShowCursor) return;
+
+	CURSORINFO ci = { sizeof(ci) };
+	if (!GetCursorInfo(&ci)) return;
+	const bool blank = (ci.flags & CURSOR_SHOWING) && VCursorIsBlank(ci.hCursor);
+	if ((ci.flags & CURSOR_SHOWING) && !blank) return;
+
+	// 定时器 1.2 秒一趟，别把 APC 队列灌满。
+	static volatile LONG lastTick = 0;
+	const DWORD now = GetTickCount();
+	const LONG last = lastTick;
+	if (last != 0 && now - static_cast<DWORD>(last) < 3000) return;
+	lastTick = static_cast<LONG>(now);
+
+	// 该复位的是**指针底下那个窗口**的线程：光标显不显示由它说了算。
+	// 前台窗口经常是训练器自己，拿它复位等于对着空气使劲。只管本进程的窗口，
+	// 指针压在别人家窗口上时不用管 —— 那边的计数器本来就没被动过。
+	const DWORD selfPid = GetCurrentProcessId();
+	DWORD tid = 0;
+	HWND under = WindowFromPoint(ci.ptScreenPos);
+	if (under) {
+		DWORD pid = 0;
+		const DWORD t = GetWindowThreadProcessId(under, &pid);
+		if (pid == selfPid) tid = t;
+	}
+	if (!tid) {
+		HWND fg = GetForegroundWindow();
+		if (fg) {
+			DWORD pid = 0;
+			const DWORD t = GetWindowThreadProcessId(fg, &pid);
+			if (pid == selfPid) tid = t;
+		}
+	}
+	if (!tid) return;
+
+	HANDLE hThread = OpenThread(THREAD_SET_CONTEXT, FALSE, tid);
+	if (!hThread) {
+		VRecordBlock(L"cursor", L"hidden tid=%lu open failed error=%lu", tid, GetLastError());
+		return;
+	}
+	QueueUserAPC(reinterpret_cast<PAPCFUNC>(VShowCursorApc), hThread, 0);
+	CloseHandle(hThread);
+	VRecordBlock(L"cursor", L"hidden flags=%X hcur=%p blank=%d apc tid=%lu",
+		ci.flags, ci.hCursor, blank ? 1 : 0, tid);
 }

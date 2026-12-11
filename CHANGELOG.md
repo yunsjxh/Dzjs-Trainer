@@ -1,273 +1,299 @@
-# Changelog
+# 更新记录
 
-All notable changes to Dzjs Trainer are documented in this file.
+这里记录 Dzjs Trainer 各版本的主要变化，按发布时间倒序排列。历史条目描述当时的行为，当前用法和默认设置请看 [README](README.md)，构建方法见[开发者说明](DEVELOPMENT.md)。
+
+## [1.0.8] - 2026-12-06
+
+### 新增
+
+- 增加「系统修复」页：先检查限制状态，再逐项修复，也可以一键修复。
+- 支持检查任务管理器、注册表编辑器、命令提示符、运行、控制面板、文件夹选项、驱动器显示、桌面右键菜单、桌面图标、文件扩展名、隐藏文件、显示设置、关机与注销、Win 键、任务栏右键菜单、添加或删除程序及 USB 写保护。
+- 恢复隐藏文件显示时，同时处理 `Hidden`、`ShowSuperHidden` 和 `NoHidden`，避免只删除策略后仍看不到文件。
+- 修复文件夹选项时，同时清理 `NoSetFolders`、`NoFileMenu` 和 `NoFolderOptions`，处理菜单仍被隐藏的情况。
+- 清理 taskmgr、regedit、cmd、msconfig、control 的 IFEO `Debugger` 劫持，处理点击后没有任何反应的问题。
+- 修复列表支持滚轮；Tab 只在当前可见的项目之间移动。
+
+## [1.0.7.7] - 2026-12-05
+
+### 新增
+
+- 增加独立交流群页面，提供 QQ 群号、入群按钮和从网站获取的更新记录；网站与 README 同步补充相关入口。
+
+### 调整
+
+- 电子教室菜单在打开时读取进程状态，减少显示过期状态的情况。
+- 菜单直接写明「结束此产品」「结束全部」「启动此产品」，方便确认操作。
+- 结束电子教室后保持停止状态，不再立即自动接管回来。
+- 结束全部电子教室时，总等待时间改为 600 毫秒，避免逐个宿主等待最多 1.5 秒造成界面卡住。
+
+### 修复
+
+- 修复弹出菜单阴影超出分层窗口位图后被裁切，导致圆角出现黑色硬边的问题。
+- 侧栏品牌区域使用应用图标，不再显示字母 J。
+- 修复宿主右键菜单使用旧尺寸、旧置顶状态和旧关闭逻辑的问题。
+
+## [1.0.7.6] - 2026-12-05
+
+### 修复
+
+- 旧兼容模块仍被电子教室加载时，无法覆盖原 DLL。现在改用安装目录内的随机文件名释放内嵌模块。
+- 远程清理和卸载按实际释放路径查找模块，不再写死模块名。
+- 卸载程序时清理改名后的残留模块。
+
+## [1.0.7.5] - 2026-12-05
+
+此版本以修复为主，界面不变，可直接覆盖安装 1.0.7.1。
+
+### 新增
+
+- 启动约 2.5 秒后检查一次更新。窗口最小化或缩在托盘时延后检查，失败时不弹提示。
+- 增加通用 DXGI 桌面复制钩子，用于自行封装抓屏接口的产品。默认关闭，由 `DxgiRewrite` 控制。
+
+### 调整
+
+- 更新检查请求携带客户端版本，便于服务端区分版本。
+
+### 修复
+
+- 桌面静止时，替换视频曾降到约 2 fps。播放替换视频期间改为按 30 fps 驱动抓屏时钟，减少宿主等待新帧造成的停顿。
+- 64 位注入超时不再误报成功。
+- 64 位卸载超时后不再继续释放模块，而是报告失败。
+- 32 位卸载先检查远程清理结果，再决定是否释放模块。
+- 等待仍在执行的钩子调用退出后，再释放 trampoline，避免过早释放。
+- 修复初始化、卸载和后台线程之间的竞争。
+
+## [1.0.7.1] - 2026-12-05
+
+### 新增
+
+- 侧栏增加赞助者页面：从服务端获取名单，请求和响应均带签名，每行可打开支持页面。
+- 关于页增加致谢卡片，列出上游 JiYu Trainer、原作者及四个相关项目，并提供主页链接。
+
+### 调整
+
+- 更新检查失败一次后仍可继续重试。连续失败三次时交给助手进程处理十分钟，成功后清除失败记录。
+- 更新探测从三个端点减少到两个，并尝试直连，将最坏等待时间从约 36 秒缩短到数秒。
+
+### 修复
+
+- 赞助者名单区分加载中、加载失败和名单为空，避免请求失败时误报无人赞助。
+
+## [1.0.7] - 2026-11-29
+
+### 新增
+
+- 广播以可调整大小的窗口显示并记住尺寸，自绘标题栏提供最小化、全屏和关闭按钮。
+- 对自行绘制或复制画面的宿主，缩放完整画面以适应窗口。
+- 广播右键菜单提供全屏、置顶、百分比尺寸、关闭和帮助。
+- 关闭广播前提醒：关闭后无法由本程序重新打开该广播窗口。
+
+### 调整
+
+- 保留用户选择的全屏和置顶状态，避免宿主重新设置窗口时撤销用户选择。
+- 窗口化广播时释放电子教室施加的键鼠锁定。
+- 移除旧的极域专用菜单，原工具栏按钮继续可用并共享状态。
+
+### 修复
+
+- 拖动边框时保留正在调整的矩形，避免宿主每 40 毫秒重发旧尺寸导致窗口弹回。
+- 修复松开鼠标后窗口意外全屏，以及切换全屏后立即退回窗口的问题。
+- 调整关闭请求，解决宿主忽略原关闭方式的问题。
+- 读取本进程窗口标题时避免向宿主发送窗口消息，修复由此触发的窗口过程崩溃。
+- 宿主内发生崩溃时写入报告，便于追查原因。
+
+## [1.0.6] - 2026-11-21
+
+### 新增
+
+- 关于页增加意见反馈：填写问题、复现步骤和可选联系方式，提交时打包当天日志及系统信息，并对请求签名。签名机制的边界见[开发者说明](DEVELOPMENT.md#意见反馈)。
+- 同时管理多个电子教室，分别跟踪极域、红蜘蛛和伽卡他卡，概览卡片列出已接管的产品。
+- 结束电子教室时可选择单个产品或全部产品，同时处理上游服务和安装目录下的相关进程。
+- 点击概览页的防护状态，可查看总体状态、宿主、已接管教室、驱动、自我保护、拦截项数、版本和构建时间。
+- 在电子教室进程和主程序中拦截部分关机、重启和注销请求，可通过 `BlockShutdown=FALSE` 关闭。具体覆盖范围见开发文档。
+
+### 调整
+
+- 日志改为保存在 `logs/` 下，一天一个文件。
+
+### 修复
+
+- 修复电子教室仍在运行却显示未运行，以及状态文字重叠的问题。
+- 电子教室菜单改由程序自行绘制。
+- 关于页从 PE 头读取链接时间，增量构建也能显示构建的具体分钟。
 
 ## [1.0.5.3] - 2026-11-21
 
-### Added
+### 新增
 
-- The main window is per-monitor DPI aware and the secondary dialogs scale with the monitor they
-  open on, so at 125% and 150% nothing comes up smaller than the rest of the desktop.
+- 主窗口支持按显示器调整 DPI，附属对话框按所在屏幕缩放，改善 125% 和 150% 缩放下的显示。
 
-### Fixed
+### 修复
 
-- Esc and Enter work in the process picker, the sample picker and the log save picker; Tab moves
-  focus in the AV text prompt.
-- The tray icon repair runs at all: it shared a timer id with the rerun check and the rerun branch
-  always won.
-- Selecting a student in the teacher pane switches the live view right away instead of waiting for
-  the next list refresh.
-- Typing in the teacher chat box no longer dispatches every keystroke as a button command and
-  fills the result pane.
-- Double-clicking a folder in the media picker enters it; double-clicking "up" no longer goes up
-  two levels.
-- Embedding the teacher GUI no longer terminates the process when the window search times out; it
-  falls back to the standalone window.
-- A fresh clone builds without a hardcoded Boost include path or the missing injector project.
+- 进程选择器、样本选择器和日志保存窗口支持 Esc、Enter；AV 文本输入框支持 Tab 切换焦点。
+- 修复托盘图标恢复与重启检查共用定时器编号，导致恢复逻辑不执行的问题。
+- 在教师端面板选择学生后立即切换实时画面。
+- 教师端聊天框输入不再逐键触发按钮命令并刷满结果区域。
+- 媒体选择器双击文件夹进入目录，双击「上一级」不再连续跳两层。
+- 教师端图形窗口嵌入超时后改为独立运行，不再结束该进程。
+- 调整 Boost 路径配置及注入器引用，解决新检出源码的相关构建问题。当前依赖准备方式以开发文档为准。
 
 ## [1.0.5.2] - 2026-11-15
 
-### Added
+### 新增
 
-- The about page and the startup log show the run environment: Windows version with its patch
-  number, native architecture, elevation, UI access and session type.
+- 关于页和启动日志显示 Windows 版本及补丁号、系统架构、提权状态、UIAccess 和会话类型。
 
-### Changed
+### 调整
 
-- Screen captures and desktop sharing see through the trainer window instead of getting a black
-  rectangle. `[JTSettings] CaptureExclusion` in the ini picks the behaviour: 1 see-through
-  (default), 2 black block, 0 visible as usual. Systems older than Windows 10 2004 fall back to
-  visible, because there the see-through flag renders as a black block.
+- 默认使抓屏和桌面共享跳过本程序窗口，避免显示黑色矩形。`[JTSettings] CaptureExclusion` 支持：1 跳过窗口（默认）、2 显示黑块、0 正常可见。早于 Windows 10 2004 的系统回退为可见，避免旧系统将跳过标志解释成黑块。
 
-### Fixed
+### 修复
 
-- The sidebar hover no longer flashes brighter before settling darker in the light theme; both
-  ends of the hover gradient now sit on the same side of the sidebar colour.
+- 修复浅色主题下侧栏悬停先变亮再变暗的闪烁。
 
 ## [1.0.5.1] - 2026-11-15
 
-### Fixed
+### 修复
 
-- The first "check for updates" click no longer looks dead: the apex host is tried first, each
-  request allows 6 seconds instead of 8, and the bundled updater is reused instead of rewritten,
-  so no full antivirus scan runs on every click.
-- The toast at the bottom of the window follows the theme. It was drawing the light palette in
-  dark mode, which is why it always came out near-white.
+- 优先尝试主域名，单次请求超时从 8 秒缩短为 6 秒，并复用已释放的更新器，减少首次点击检查更新时长时间没有反应的情况。
+- 底部提示跟随主题，修复深色模式下仍使用近白底色的问题。
 
-### Added
+### 新增
 
-- The about page and the update-probe log line show the build date, read from the PE header
-  timestamp so incremental builds do not report a stale day.
+- 关于页和更新探测日志从 PE 时间戳读取构建日期，避免增量构建显示旧日期。
 
 ## [1.0.5] - 2026-11-15
 
-### Added
+### 新增
 
-- The protection page shows a driver-status chip next to "卸载主驱动": whether this process holds
-  the device handle, whether the service exists and is running, and its name. The sample is cached
-  for 1.5 seconds and invalidated on load/unload.
-- The exit dialog's verification code is valid for 30 seconds. When it expires a new six-digit code
-  is drawn, whatever has been typed is cleared, and a `27 秒后刷新` countdown sits at the right end
-  of the code row. Only the countdown rectangle repaints each second.
-- Four hooks close coverage gaps: `PrintWindow`, `GetDIBits` and `StretchBlt` in the display domain,
-  and `SetWindowsHookExW` in the input domain. They reuse `AllowMonitor` and `AllowControl`.
-- Image replacement runs on the generic GDI hooks instead of only inside JiYu's own encoder, so
-  `StretchBlt`, `PrintWindow` and `GetDIBits` all return the chosen image. `GetDIBits` paints
-  24- and 32-bpp buffers and keeps the solid fill for 8/16-bpp.
+- 防护页在「卸载主驱动」旁显示设备句柄、服务是否存在及运行状态、服务名。结果缓存 1.5 秒，加载或卸载后刷新。
+- 当时的退出确认码有效期为 30 秒，到期刷新六位数字并清空输入；每秒只重绘倒计时区域。
+- 增加 `PrintWindow`、`GetDIBits`、`StretchBlt` 和 `SetWindowsHookExW` 钩子，复用 `AllowMonitor`、`AllowControl` 开关。
+- 将图片替换扩展到通用 GDI 抓屏路径；`GetDIBits` 起初支持 24/32 位像素缓冲，随后补齐下面记录的 16 位格式。
 
-### Changed
+### 调整
 
-- Both keys behind driver unload authorization were rotated: the ECDSA P-256 pair that signs the
-  token and the AES-256 key that wraps it. Old tokens are rejected by the new driver.
-- Image replacement is no longer confined to JiYu's own processes. Inject any program and its screen
-  captures come back as the chosen image. `BitBlt` still requires a `SRCCOPY` from a desktop DC into
-  a memory DC, so a host's own drawing is untouched. `[CustomInject] Mode=minimal` still skips the
-  display domain, and replacement does not work in that mode.
-- The blurred desktop behind the exit dialog was rendering as a flat dark green field; all three
-  tinted layers are now neutral dark grey, and the blur is tightened to 320×180 at radius 3.
-- The exit dialog's full-screen surface no longer carries `WS_EX_DLGMODALFRAME` or `WS_BORDER`,
-  which drew a 1px system frame around the dimmed wallpaper.
-- The exit dialog's code field sits inside a self-drawn 1px rounded outline instead of the native
-  3D sunken border, and its fill matches the panel.
-- The exit dialog's inner gaps are a uniform 16px; the error line stays tight against the hint.
-- The exit dialog's two buttons are registered for hover tracking, and the dialog draws with
-  antialiased geometry and text.
-- The exit dialog's panel geometry is a single block of constants shared by `PaintExitConfirm` and
-  `WM_CREATE`.
-- The wallpaper blur is separable, one horizontal pass then a vertical one, cutting the sample count
-  from 2.62M to 1.04M.
-- The update flow lives entirely in the standalone `DzjsTrainerUpdater.exe`; the About page extracts
-  the embedded updater and starts it.
-- The updater checks the published version, downloads the package, verifies its SHA-256, and waits
-  for the main program to close before replacing it.
-- The updater runs from the install directory instead of `%TEMP%` and requests elevation itself, so
-  a declined prompt is reported instead of being treated as success.
-- Certificate validation is enabled on the update channel.
-- Every hook is record-only by default: a detour with its switch off writes one `RECORD` line and
-  calls the original. Two switches are new, "拦截远程窗口操作" (`BlockWindowOps`) and
-  "拦截极域驱动访问" (`BlockDriverAccess`). Existing installations are migrated once with
-  `EnforceMode=record`.
-- The window theme follows the Windows app theme, title bar included, and repaints on
-  `WM_SETTINGCHANGE`. Clicking the theme button switches to a manual choice for the rest of the
-  session.
+- 轮换卸载令牌的 ECDSA P-256 密钥和 AES-256 包装密钥，新驱动拒绝旧令牌。
+- 图片替换扩展到手动注入的宿主。`BitBlt` 限定为桌面 DC 到内存 DC 的 `SRCCOPY`，避免影响普通绘图；`[CustomInject] Mode=minimal` 跳过显示域，因此不提供画面替换。
+- 退出确认的模糊桌面由偏绿改为中性深灰，模糊图缩为 320×180、半径为 3。
+- 移除退出确认全屏窗口的 `WS_EX_DLGMODALFRAME` 和 `WS_BORDER`，消除系统细边框。
+- 确认码输入框改用自绘圆角边框和面板底色；面板间距统一为 16px，错误信息贴近提示文字。
+- 两个按钮增加悬停状态，几何图形和文字使用抗锯齿；绘制和创建控件共用布局常量。
+- 壁纸模糊拆成横向和纵向两遍，采样量从约 262 万降到 104 万。
+- 更新流程移入独立 `DzjsTrainerUpdater.exe`：检查版本、下载、校验 SHA-256，等待主程序退出后替换。
+- 更新器从安装目录启动并自行请求提权，用户拒绝时明确报告失败。
+- 更新通道启用证书验证。
+- 钩子在对应开关关闭时只记录 `RECORD` 并调用原函数。新增 `BlockWindowOps`、`BlockDriverAccess`，旧配置通过 `EnforceMode=record` 做一次迁移。
+- 窗口和标题栏跟随 Windows 应用主题，在 `WM_SETTINGCHANGE` 时刷新；手动切换主题在本次会话内生效。
 
-### Fixed
+### 修复
 
-- The driver signature policy rejected the program's own embedded driver. The pin still carried the
-  old test certificate (`JiYuTrainerDriver-Yunsjxh`) while the release driver was signed with
-  `DzjsTrainerDriver By:Yunsjxh`. The pin now holds the current subject and thumbprint, and the
-  decision checks the trust status before consulting it.
-- `Build-DzjsTrainerRelease.ps1` derived the pin with `Subject -replace '^CN='`, which wrote the
-  whole distinguished name into the pin. It now uses `GetNameInfo(SimpleName)`, the same call the
-  runtime makes.
-- `GuardTerminator` waited the full 60 seconds for a guard process that was not installed, then
-  logged an error every cycle. It returns immediately when nothing is found, and a guard that ends
-  without being respawned is a warning.
-- Unloading custom injection at exit opened processes that had already terminated and reported
-  `20002` / `0xC000000B` for each. Gone targets are now skipped.
-- The process picker's search field could not be typed into under a Chinese input method and showed
-  no caret. It is now a real `EDIT` child window with a cue banner, so focus, caret, selection, the
-  clipboard, the context menu and IME composition all come from the control. `EN_CHANGE` feeds the
-  filter, and a subclass forwards the keys the list owns plus the wheel. `Tab` now moves the focus
-  ring instead of being swallowed.
-- `CreateDCW(L"DISPLAY")` was a hole in the capture filter: `WindowFromDC` returns no window for a
-  device DC, so the path was waved through as a memory DC. The filter now distinguishes window DCs
-  from display DCs and requires a memory-DC destination for the latter; the `GetDIBits` branch
-  additionally requires a screen-sized bitmap.
-- 16-bpp `GetDIBits` targets were filled solid black instead of getting the replacement image. It
-  now packs 555 for `BI_RGB` and 565 for `BI_BITFIELDS`, and still falls back to the solid fill for
-  other masks.
-- Owner-drawn buttons showed a pale halo around their rounded corners, because `WM_CTLCOLORBTN` fell
-  through to the default `COLOR_BTNFACE`. `DrawNativeButton` now fills the whole button rectangle
-  with the surface colour, and both window procedures answer `WM_CTLCOLORBTN`.
-- The exit dialog flashed a black frame on each countdown tick. The whole surface is now rendered
-  into an `ExitBackBuffer` and handed to the window in a single `BitBlt`, clipped to `ps.rcPaint`.
-- The download URL from the manifest is decoded as UTF-8 and its host converted to punycode;
-  decoding it with the ANSI code page corrupted the host.
-- `CompareVersions` treats a missing component as zero, so `1.0.5` and `1.0.5.0` no longer compare
-  as different.
-- The updater's version comparison reads the installed program's file version rather than its own
-  build-time constant.
+- 更新驱动签名 pin，修复旧测试证书信息拒绝正式内嵌驱动的问题；判定时先检查信任状态，再检查 pin。
+- 发布脚本使用 `GetNameInfo(SimpleName)` 提取证书名称，与运行时保持一致，避免把完整 DN 当作 CN。
+- `GuardTerminator` 未找到守护进程时立即返回；守护结束且未重新出现时记录警告，避免每轮等待 60 秒并反复报错。
+- 退出时跳过已经结束的注入目标，避免 `20002` / `0xC000000B` 错误。
+- 进程搜索框改用原生 `EDIT`，修复中文输入法、光标、选区、剪贴板和右键菜单；`EN_CHANGE` 驱动筛选，子类过程转发列表按键与滚轮，Tab 可移动焦点。
+- 区分窗口 DC 和显示 DC，修复 `CreateDCW(L"DISPLAY")` 被误当成普通内存 DC 放行的问题；显示 DC 的目标必须是内存 DC，`GetDIBits` 还需屏幕大小的位图。
+- 16 位 `GetDIBits` 支持 `BI_RGB` 的 555 和 `BI_BITFIELDS` 的 565；其他掩码继续使用纯色兜底。
+- 自绘按钮先填满底色，并处理 `WM_CTLCOLORBTN`，消除圆角周围的浅色光晕。
+- 退出确认使用离屏缓冲和单次 `BitBlt`，修复倒计时刷新时的黑色闪屏。
+- 下载地址按 UTF-8 解码，主机名转成 punycode，避免 ANSI 解码损坏域名。
+- 版本比较把缺失段视为 0，`1.0.5` 与 `1.0.5.0` 不再被视为不同版本。
+- 更新器读取已安装主程序的文件版本，而不是自己的编译期版本常量。
 
-### Removed
+### 移除
 
-- The in-app download window, its progress reporting, and the payload/parent-pid helper path.
-- The `AutoUpdate` setting and the startup update timer. The new flow requires the user to close the
-  main program, so an unattended check cannot work.
-- The "使用帮助" page is gone from the sidebar; its slot is taken by "进程注入", which moves up from
-  the last position. The tray menu's "帮助" item shows the same short help message the
-  broadcast-window menu already used.
+- 移除主程序内的下载窗口、进度显示和 payload/parent-pid 助手路径。
+- 移除当时的 `AutoUpdate` 配置与启动检查定时器，因为新流程需要用户关闭主程序。
+- 侧栏移除「使用帮助」，由「进程注入」接替其位置；托盘帮助改为显示与广播菜单相同的简短说明。
 
 ## [1.0.4.3] - 2026-11-14
 
-### Added
+### 新增
 
-- Custom process injection: the new "进程注入" page injects the hooks DLL into a user-specified PID
-  or process name, for both 32-bit and 64-bit targets.
-- The injection page picks targets from a built-in process list showing icon, PID, image path,
-  bitness and whether the process is already injected, with type-to-filter and keyboard navigation.
-- The list is multi-select: click toggles a row, Shift+click selects a range, Ctrl+A selects
-  everything the filter shows. The action button shows the count and reports failures by name.
-- System-critical processes can be injected like any other target and are only tagged "系统"; the
-  trainer's own process stays non-selectable.
-- CLI switches `-inject <PID|name>` and `-uninject <PID|name>` run one injection or unload at
-  startup.
-- Injected processes are tracked, hidden from the generic host's status window, and unloaded on exit
-  through `VUnloadAll()` before `FreeLibrary`.
-- `[CustomInject] Mode=minimal` in `DzjsTrainer.ini` skips JiYu-specific display/driver/remote-run
-  hooks for custom hosts; default `full` installs the same 34-item hook table as StudentMain.
+- 增加「进程注入」页，按 PID 或进程名向 32 位、64 位目标加载兼容模块。
+- 内置列表显示图标、PID、映像路径、位数和注入状态，支持输入筛选及键盘操作。
+- 支持单击切换选择、Shift 连选、Ctrl+A 全选筛选结果；操作按钮显示数量，并按名称报告失败。
+- 系统关键进程可选择并标注「系统」，本程序自身不可选择。
+- 命令行增加 `-inject <PID|name>` 和 `-uninject <PID|name>`，启动时执行一次注入或卸载。
+- 跟踪注入目标，并从通用宿主状态窗口隐藏相关状态；退出时先调用 `VUnloadAll()`，再 `FreeLibrary`。
+- `[CustomInject] Mode=minimal` 跳过极域专用的显示、驱动和远程运行钩子；当时默认 `full` 使用与 StudentMain 相同的 34 项表。
 
-### Fixed
+### 修复
 
-- Process icons that carry their own near-white plate no longer show as a white square on the
-  selection row; every row draws its icon on a shared light rounded tile.
+- 进程图标统一放在浅色圆角底板上，避免自带近白底色的图标在选中行显示成白方块。
 
 ## [1.0.4.2] - 2026-11-14
 
-### Fixed
+### 修复
 
-- The update check no longer offers the same version forever on a build whose fourth version
-  component is non-zero. `ReadOwnFileVersion` formatted the version as three components, so a
-  `1.0.4.1` executable reported itself as `1.0.4`. It now returns all four, and the UI trims a
-  trailing `.0` for display.
+- 文件版本读取保留四段，修复 `1.0.4.1` 被报告为 `1.0.4`、反复提示同一版本更新的问题；界面仅在显示时去掉末尾 `.0`。
 
 ## [1.0.4.1] - 2026-11-14
 
-### Fixed
+### 修复
 
-- In-process update checks no longer fail with `SEC_E_SECPKG_NOT_FOUND`. Schannel and Negotiate
-  credentials are acquired in `wWinMain`, before the security package cache is first needed.
-- The `请求发送失败 err=183` line no longer reports a stale Win32 error; it reuses the status captured
-  at the failing call.
+- 在 `wWinMain` 提前获取 Schannel 和 Negotiate 凭据，处理进程内更新检查的 `SEC_E_SECPKG_NOT_FOUND` 错误。
+- 请求失败日志使用失败时保存的错误码，不再误报遗留的 `err=183`。
 
-### Changed
+### 调整
 
-- The early-warmup result is carried in process globals and logged together with the pre-probe
-  retest, because the log file is not open yet when `wWinMain` runs.
+- 提前初始化的结果暂存于进程全局状态，待日志打开后与探测前复测结果一起写入。
 
 ## [1.0.4] - 2026-11-14
 
-### Security
+### 安全调整
 
-- The update channel no longer trusts the manifest on its own word. The server signs a short-lived
-  ticket over the manifest body, and the client verifies the signature, the nonce echo, the issue
-  window and the SHA-256 of the body. A ticket older than the last accepted one is rejected.
-- Only the public key ships in the client. The previous scheme used a shared HMAC secret, which put
-  signing authority into every copy of the program.
-- Both paths that write a downloaded package to disk refuse to run without a SHA-256 to check
-  against, and refuse to apply it if the ticket check failed.
-- The plain-text `checkupdate`, `getupdateinfo`, `getnewver` and `getupdate` endpoints are gone.
+- 更新清单增加短期签名票据，客户端校验签名、nonce 回传、签发时间窗及正文 SHA-256，并拒绝早于上次已接受票据的结果。
+- 客户端只携带验签公钥，替换此前把共享 HMAC 密钥放在客户端的方案。
+- 两条下载落盘路径都要求 SHA-256；票据验证失败时不应用更新。
+- 移除明文 `checkupdate`、`getupdateinfo`、`getnewver` 和 `getupdate` 端点。
 
-### Changed
+### 调整
 
-- The public key is injected at build time from `UpdaterTicketKey.h`, generated by
-  `tools/make-ticket-key.py`. A clone carries an example key and refuses tickets signed by the real
-  server.
-- The executables are packed with UPX.
+- 使用 `tools/make-ticket-key.py` 生成构建期公钥头文件 `UpdaterTicketKey.h`；源码检出默认使用示例公钥，无法验证正式服务器票据。
+- 可执行文件使用 UPX 压缩。
 
-### Fixed
+### 修复
 
-- The updater reports why a manifest fetch failed instead of the generic "could not get update
-  information".
+- 更新清单获取失败时显示具体原因，替代笼统的「无法获取更新信息」。
 
 ## [1.0.2] - 2026-09-06
 
-### Added
+### 新增
 
-- Added a dedicated homepage/header action for super topmost.
-- Added runtime UIAccess relaunch and token verification.
+- 首页和标题区域增加超级置顶入口。
+- 增加运行时 UIAccess 重启及令牌验证。
 
-### Changed
+### 调整
 
-- The super-topmost header button now displays `超级置顶：已开启` or `超级置顶：未开启` from the effective UIAccess and topmost window state.
-- Updated the application version to `1.0.2` and Windows file/product version to `1.0.2.0`.
+- 根据实际 UIAccess 和窗口置顶状态，显示「超级置顶：已开启」或「超级置顶：未开启」。
+- 应用版本更新为 `1.0.2`，Windows 文件与产品版本为 `1.0.2.0`。
 
-### Release Package
+### 发布包
 
-- `DzjsTrainer-v1.0.2-win32.zip` contains the Win32 main executable only.
-- The package includes the embedded signed primary driver.
-- A SHA-256 checksum file is published alongside the archive.
+- `DzjsTrainer-v1.0.2-win32.zip` 仅包含 Win32 主程序，内部嵌入已签名主驱动。
+- 随压缩包提供 SHA-256 校验文件。
 
 ## [1.0.1] - 2026-09-05
 
-### Fixed
+### 修复
 
-- Corrected the confirmation private-desktop cleanup sequence. The application now returns to the previous desktop before closing the confirmation desktop, and retains that desktop when restoration does not succeed.
-- Removed an unnecessary foreground-window transition across desktops and guarded edit-control subclass cleanup against an already-destroyed window.
-- Added timeout and exception handling around background repository cleanup so an unresponsive cleanup operation cannot block the application indefinitely.
-- Changed a transient driver heartbeat communication failure from a process-termination path to a logged degraded state; driver-backed operations can retry on their next use.
-- Hardened application-boundary exception handling and crash-report path construction.
+- 修正退出确认私有桌面的清理顺序：先切回原桌面，再关闭确认桌面；切回失败时保留确认桌面。
+- 移除不必要的跨桌面前台切换；清理输入框子类时检查窗口是否已经销毁。
+- 后台仓库清理增加超时和异常处理，避免程序无限等待。
+- 驱动心跳短暂通信失败时记录降级状态，不再直接结束程序；后续驱动操作仍可重试。
+- 加强应用边界异常处理和崩溃报告路径构造。
 
-### Changed
+### 调整
 
-- Updated the application version to `1.0.1` and Windows file/product version to `1.0.1.0`.
+- 应用版本更新为 `1.0.1`，Windows 文件与产品版本为 `1.0.1.0`。
 
-### Release Package
+### 发布包
 
-- `DzjsTrainer-v1.0.1-win32.zip` contains the Win32 main executable only.
-- The existing signed embedded primary driver is unchanged from the previous release.
-- A SHA-256 checksum file is published alongside the archive.
+- `DzjsTrainer-v1.0.1-win32.zip` 仅包含 Win32 主程序，内嵌的已签名主驱动与前版相同。
+- 随压缩包提供 SHA-256 校验文件。
 
 ## [1.0.0] - 2026-08-30
 
-- Initial public release of Dzjs Trainer.
+- Dzjs Trainer 首次公开发布。

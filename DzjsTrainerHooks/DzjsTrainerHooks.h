@@ -10,8 +10,13 @@ enum VirusMode {
 	VirusModeReplaceStub
 };
 
-EXTERN_C void __declspec(dllexport) VUnloadAll();
+// VUnloadAll 的返回值会被 CreateRemoteThread 当作线程退出码读走，
+// 调方据此决定能不能接着 FreeLibrary。详见 cpp 里的 kUnloadOk。
+EXTERN_C int __declspec(dllexport) VUnloadAll();
 EXTERN_C void __declspec(dllexport) VLoad();
+// 由 DllMain 调用：把「正在初始化」这个状态提前落下来（见 cpp 里的 g_loadState）。
+void VMarkLoadStarted();
+void VMarkLoadFinished();
 void VRunMain();
 
 void VLoadRealVirus();
@@ -21,7 +26,8 @@ void VInitSettings();
 
 void VCreateMsgCenter();
 DWORD WINAPI VMsgCenterRunThread(LPVOID lpThreadParameter);
-void VCloseMsgCenter();
+// 返回 false 表示消息/初始化线程没在超时内退出，此时 DLL 不能卸载。
+bool VCloseMsgCenter();
 
 void VHandleMsg(LPWSTR buff);
 void VOutPutStatus(const wchar_t * str, ...);
@@ -45,7 +51,8 @@ bool VIsOpInWhiteList(const wchar_t * cmd);
 BOOL VShowOutOfControlDlg();
 
 void VInstallHooks(VirusMode mode);
-void VUnInstallHooks();
+// 返回 false 表示钩子没能全部停用/排空（或仍有人在跑），trampoline 必须留着。
+bool VUnInstallHooks();
 void VEnsureJPEGHook();
 bool VLoadReplacementImage(LPCWSTR path);
 void VUnloadReplacementImage();
@@ -147,13 +154,51 @@ typedef LONG (WINAPI  *fnSetWindowLongW)(
 	__in HWND hWnd,
 	__in int nIndex,
 	__in LONG dwNewLong);
+// 64 位进程改样式走的是 SetWindowLongPtrW，SetWindowLongW 只是 32 位的名字。
+// 不钩这一条，宿主的样式恢复在 x64 宿主上就完全拦不住。
+typedef LONG_PTR(WINAPI *fnSetWindowLongPtrW)(
+	__in HWND hWnd,
+	__in int nIndex,
+	__in LONG_PTR dwNewLong);
 typedef HRESULT(__cdecl *fnTDAjustCreateInstance)(CLSID *rclsid, LPUNKNOWN pUnkOuter, DWORD dwClsContext, IID *riid, LPVOID *ppv);
 typedef BOOL (WINAPI *fnShowWindow)(
 	_In_ HWND hWnd,
 	_In_ int nCmdShow);
+// 跨进程 ShowWindow 要等对方窗口线程处理，会阻塞调用方。所以「藏别人的桌面」这件事
+// 更常走 ShowWindowAsync —— 它投递完就返回。这条以前没钩，桌面的 SW_HIDE 从这里
+// 溜过去，日志里一点痕迹都不留。
+typedef BOOL (WINAPI *fnShowWindowAsync)(
+	_In_ HWND hWnd,
+	_In_ int nCmdShow);
+// 光标与输入封锁。极域锁键鼠不只靠 SetWindowsHookEx：ShowCursor(FALSE) 把光标
+// 藏掉、ClipCursor 把指针钉在一小块里、SetCursorPos 反复把指针拽回去、
+// BlockInput(TRUE) 直接堵住输入。这四条不拦，钩子拦得再干净光标也会消失。
+typedef int (WINAPI *fnShowCursor)(BOOL bShow);
+typedef BOOL (WINAPI *fnClipCursor)(const RECT* lpRect);
+typedef BOOL (WINAPI *fnSetCursorPos)(int X, int Y);
+typedef BOOL (WINAPI *fnBlockInput)(BOOL fBlockIt);
+typedef HCURSOR (WINAPI *fnSetCursor)(HCURSOR hCursor);
+// Win10 起 user32 的这几个入口都转发到 win32u.dll 的 NtUser* 同名导出。
+// 直接拿 win32u（或 Win7 上 user32 的未文档化导出）地址调用的程序会绕过上面那层，
+// 所以底层再钩一遍；找不到就跳过，不影响上层。
+typedef int (WINAPI *fnNtUserShowCursor)(BOOL bShow);
+typedef BOOL (WINAPI *fnNtUserClipCursor)(const RECT* lpRect);
+typedef BOOL (WINAPI *fnNtUserSetCursorPos)(int X, int Y);
+typedef BOOL (WINAPI *fnNtUserBlockInput)(BOOL fBlockIt);
+typedef HCURSOR (WINAPI *fnNtUserSetCursor)(HCURSOR hCursor);
 typedef BOOL (WINAPI *fnExitWindowsEx)(
 	__in UINT uFlags,
 	__in DWORD dwReason);
+// 关机的另外几条路。ExitWindowsEx 只是外壳：advapi32 的 InitiateSystemShutdown*
+// 和不经 advapi32 的 ntdll 原生调用都能绕过去，所以三个 DLL 一起看。
+// NTSTATUS 用 LONG 顶替，避免为了几个函数把 ntdef 的头文件拖进来。
+typedef BOOL (WINAPI *fnInitiateSystemShutdownExW)(LPWSTR, LPWSTR, DWORD, BOOL, BOOL, DWORD);
+typedef BOOL (WINAPI *fnInitiateSystemShutdownExA)(LPSTR, LPSTR, DWORD, BOOL, BOOL, DWORD);
+typedef BOOL (WINAPI *fnInitiateSystemShutdownW)(LPWSTR, LPWSTR, DWORD, BOOL, BOOL);
+typedef BOOL (WINAPI *fnInitiateSystemShutdownA)(LPSTR, LPSTR, DWORD, BOOL, BOOL);
+typedef LONG (NTAPI *fnNtShutdownSystem)(ULONG);
+typedef LONG (NTAPI *fnNtSetSystemPowerState)(ULONG, ULONG, ULONG);
+typedef LONG (NTAPI *fnNtInitiatePowerAction)(ULONG, ULONG, ULONG, BOOLEAN);
 typedef HINSTANCE (WINAPI* fnShellExecuteW)(__in_opt HWND hwnd, __in_opt LPCWSTR lpOperation, __in LPCWSTR lpFile, __in_opt LPCWSTR lpParameters,
 	__in_opt LPCWSTR lpDirectory, __in INT nShowCmd);
 typedef BOOL (WINAPI* fnShellExecuteExW)(__inout SHELLEXECUTEINFOW *pExecInfo);
@@ -196,11 +241,20 @@ typedef BOOL (WINAPI *fnUnhookWindowsHookEx)(HHOOK hhk);
 typedef BOOL (WINAPI *fnPostMessageW)(__in_opt HWND hWnd, __in UINT Msg, __in WPARAM wParam, __in LPARAM lParam);
 typedef LRESULT (WINAPI *fnSendMessageW)(__in HWND hWnd, __in UINT Msg, __in WPARAM wParam, __in LPARAM lParam);
 typedef BOOL (WINAPI *fnTerminateProcess)(__in HANDLE hProcess,	__in UINT uExitCode);
+typedef VOID (WINAPI *fnExitProcess)(__in UINT uExitCode);
 typedef HRESULT (WINAPI *fnFilterConnectCommunicationPort)(LPCWSTR lpPortName, DWORD dwOptions, LPCVOID lpContext, WORD wSizeOfContext, LPSECURITY_ATTRIBUTES lpSecurityAttributes, HANDLE *hPort);
 typedef BOOL (WINAPI *fnBitBlt)(HDC hdc, int x, int y, int cx, int cy, HDC hdcSrc, int x1, int y1, DWORD rop);
 typedef BOOL (WINAPI *fnPrintWindow)(HWND hwnd, HDC hdcBlt, UINT nFlags);
 typedef int  (WINAPI *fnGetDIBits)(HDC hdc, HBITMAP hbm, UINT start, UINT cLines, LPVOID lpvBits, LPBITMAPINFO lpbmi, UINT usage);
 typedef BOOL (WINAPI *fnStretchBlt)(HDC hdcDest, int xDest, int yDest, int wDest, int hDest, HDC hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, DWORD rop);
+// 不走内存 DC、直接把像素糊到窗口上的两条。有的电子教室（联想传奇）收到一帧
+// 解码成 DIB 之后就这么画，BitBlt 钩子一次都看不见。
+typedef int  (WINAPI *fnSetDIBitsToDevice)(HDC hdc, int xDest, int yDest, DWORD w, DWORD h,
+	DWORD xSrc, DWORD ySrc, UINT startScan, UINT cLines, const void *bits,
+	const BITMAPINFO *bmi, UINT usage);
+typedef int  (WINAPI *fnStretchDIBits)(HDC hdc, int xDest, int yDest, int destW, int destH,
+	int xSrc, int ySrc, int srcW, int srcH, const void *bits,
+	const BITMAPINFO *bmi, UINT usage, DWORD rop);
 typedef HHOOK (WINAPI *fnSetWindowsHookExW)(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWORD dwThreadId);
 
 
@@ -278,6 +332,10 @@ LONG WINAPI hkSetWindowLongW(
 	__in HWND hWnd,
 	__in int nIndex,
 	__in LONG dwNewLong);
+LONG_PTR WINAPI hkSetWindowLongPtrW(
+	__in HWND hWnd,
+	__in int nIndex,
+	__in LONG_PTR dwNewLong);
 BOOL WINAPI hkShowWindow(
 	_In_ HWND hWnd,
 	_In_ int nCmdShow);
@@ -324,6 +382,7 @@ BOOL WINAPI hkUnhookWindowsHookEx(HHOOK hhk);
 BOOL WINAPI hkPostMessageW(	__in_opt HWND hWnd,	__in UINT Msg,	__in WPARAM wParam,	__in LPARAM lParam);
 LRESULT WINAPI hkSendMessageW(	__in HWND hWnd,	__in UINT Msg,	__in WPARAM wParam,	__in LPARAM lParam);
 BOOL WINAPI hkTerminateProcess(__in HANDLE hProcess,	__in UINT uExitCode);
+VOID WINAPI hkExitProcess(__in UINT uExitCode);
 HRESULT WINAPI hkFilterConnectCommunicationPort(LPCWSTR lpPortName,	DWORD dwOptions,	LPCVOID lpContext,	WORD wSizeOfContext,	LPSECURITY_ATTRIBUTES lpSecurityAttributes,	HANDLE *hPort);
 BOOL WINAPI Hook_BitBlt(HDC hdc, int x, int y, int cx, int cy, HDC hdcSrc, int x1, int y1, DWORD rop);
 

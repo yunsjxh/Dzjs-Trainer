@@ -15,7 +15,6 @@
 #include "RepositoryCleanup.h"
 #include "RegHlp.h"
 #include "TxtUtils.h"
-#include "ActiveDefenseDemo.h"
 #include "AvIntegrated.h"
 #include "../WindowCaptureProtection.h"
 
@@ -392,6 +391,132 @@ bool JTAppInternal::PrepareAndStartProtectionEarly()
 	return true;
 }
 
+namespace
+{
+	// 覆盖失败时给内嵌模块换的名字。固定名被占用，能换的只有名字本身，
+	// 于是名字必须看起来随机 —— 换成一个同样是固定值的新名字，下一个版本
+	// 照样会撞在同一个占用上。
+	//
+	// 形状固定为「12 位小写十六进制 + 原扩展名」。注入前的残留检查、启动时
+	// 的旧文件清理都按这个形状认人（TrainerWorker.cpp 的 IsStagedHookName 与
+	// 这里是一份约定，改格式要两边一起改）。
+	std::wstring MakeStagedModuleName(LPCWSTR canonicalPath)
+	{
+		LARGE_INTEGER counter = {};
+		QueryPerformanceCounter(&counter);
+		unsigned long long state = static_cast<unsigned long long>(counter.QuadPart);
+		state ^= static_cast<unsigned long long>(GetTickCount64()) << 21;
+		state ^= static_cast<unsigned long long>(GetCurrentProcessId()) << 43;
+		state ^= static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&counter));
+
+		wchar_t stem[13] = {};
+		for (int index = 11; index >= 0; --index)
+		{
+			state ^= state >> 12;
+			state ^= state << 25;
+			state ^= state >> 27;
+			stem[index] = L"0123456789abcdef"[(state * 0x2545F4914F6CDD1DULL) >> 60];
+		}
+
+		const wchar_t* extension = canonicalPath ? wcsrchr(canonicalPath, L'.') : nullptr;
+		const wchar_t* slash = canonicalPath ? wcsrchr(canonicalPath, L'\\') : nullptr;
+		if (!extension || (slash && extension < slash)) extension = L".dll";
+		return std::wstring(stem, 12) + extension;
+	}
+
+	bool IsStagedModuleName(LPCWSTR fileName, LPCWSTR extension)
+	{
+		if (!fileName) return false;
+		const wchar_t* dot = wcsrchr(fileName, L'.');
+		if (!dot || _wcsicmp(dot, extension) != 0) return false;
+		if (dot - fileName != 12) return false;
+		for (const wchar_t* cursor = fileName; cursor < dot; ++cursor)
+		{
+			const wchar_t c = *cursor;
+			if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return false;
+		}
+		return true;
+	}
+
+	// 换名落下的模块都留在安装目录里，每次启动清一遍。仍被宿主进程映射的
+	// 那个删不掉 —— 它就是占用者，等那个进程退出后的下一次启动自然清掉。
+	void CleanupStagedModules(const std::wstring& directory)
+	{
+		const wchar_t* const extensions[] = { L".dll", L".exe" };
+		for (const wchar_t* extension : extensions)
+		{
+			WIN32_FIND_DATAW findData = {};
+			const std::wstring pattern = directory + L"\\*" + extension;
+			HANDLE find = FindFirstFileW(pattern.c_str(), &findData);
+			if (find == INVALID_HANDLE_VALUE) continue;
+			do
+			{
+				if (findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+				if (!IsStagedModuleName(findData.cFileName, extension)) continue;
+				DeleteFileW((directory + L"\\" + findData.cFileName).c_str());
+			} while (FindNextFileW(find, &findData));
+			FindClose(find);
+		}
+	}
+}
+
+// 内嵌模块必须有磁盘路径才能远程 LoadLibrary。常规位置被占用时不能直接放弃
+// 启动：已注入的宿主进程把这个 DLL 映射成映像节，覆盖它一律返回
+// ERROR_ACCESS_DENIED —— 不是权限问题，是映像节不允许删除。
+//
+// 退路是同一目录里换一个随机文件名。占用的是那个名字，换个名字就能写进去。
+// 目录必须保持安装目录：hooks 用「自己所在的目录」找 DzjsTrainer.ini，挪进
+// 子目录会读不到配置。
+std::wstring JTAppInternal::StageEmbeddedModule(int resourceId, const std::wstring& canonicalPath,
+	LPCWSTR label, bool* wrote)
+{
+	if (wrote) *wrote = false;
+	if (ResourceMatchesFile(hInstance, MAKEINTRESOURCE(resourceId), L"BIN", canonicalPath.c_str()))
+		return canonicalPath;
+
+	const std::wstring stagedPath = canonicalPath + L".new";
+	DeleteFileW(stagedPath.c_str());
+	if (InstallResFile(hInstance, MAKEINTRESOURCE(resourceId), L"BIN", stagedPath.c_str()) != EXTRACT_RES::ExtractSuccess) {
+		appLogger->LogError2(L"Unable to write embedded %s: %s (%d)", label, PRINT_LAST_ERROR_STR);
+		DeleteFileW(stagedPath.c_str());
+		return std::wstring();
+	}
+
+	DWORD replaceError = 0;
+	for (int attempt = 0; attempt < 6; ++attempt) {
+		if (MoveFileExW(stagedPath.c_str(), canonicalPath.c_str(),
+			MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+			if (wrote) *wrote = true;
+			return canonicalPath;
+		}
+		replaceError = GetLastError();
+		// 上一实例可能正在退出，留几百毫秒；只有占用类错误值得重试。
+		if (replaceError != ERROR_ACCESS_DENIED && replaceError != ERROR_SHARING_VIOLATION) break;
+		Sleep(200);
+	}
+
+	// 常规位置被占用：多半是被注入的宿主进程把旧 DLL 映射成了映像节，
+	// 覆盖一律 ERROR_ACCESS_DENIED。名字正是占用本身，换个随机名字落回同一
+	// 目录就能写进去。名字撞车（FileExists）时重新生成一个，再试几次。
+	const size_t slash = canonicalPath.find_last_of(L'\\');
+	if (slash != std::wstring::npos) {
+		const std::wstring parent = canonicalPath.substr(0, slash);
+		for (int attempt = 0; attempt < 4; ++attempt) {
+			const std::wstring fallbackPath = parent + L"\\" + MakeStagedModuleName(canonicalPath.c_str());
+			if (!MoveFileExW(stagedPath.c_str(), fallbackPath.c_str(), MOVEFILE_WRITE_THROUGH))
+				continue;
+			appLogger->LogWarn(L"内嵌 %s 无法覆盖被占用的 %s（%d），改以随机文件名放到 %s",
+				label, canonicalPath.c_str(), replaceError, fallbackPath.c_str());
+			if (wrote) *wrote = true;
+			return fallbackPath;
+		}
+	}
+
+	appLogger->LogError2(L"Unable to install embedded %s: %s (%d)", label, PRINT_LAST_ERROR_STR);
+	DeleteFileW(stagedPath.c_str());
+	return std::wstring();
+}
+
 int JTAppInternal::CheckAndInstall()
 {
 	//是可移动设备中比如U盘
@@ -446,37 +571,32 @@ int JTAppInternal::CheckAndInstall()
 	// load protection modules before replacing the main executable: doing so can
 	// crash while the downloaded updater is repeatedly launched.
 	if (!appIsInstaller) {
+	// 上一个版本换名落下的 hooks 先清掉，别和这次要释放的混在一处。
+	CleanupStagedModules(fullDir);
 	// The hook image is embedded in this executable. Keep only the current
 	// embedded version on disk because LoadLibrary-based remote injection needs a path.
-	if (!ResourceMatchesFile(hInstance, MAKEINTRESOURCE(IDR_DLL_HOOKS), L"BIN", fullHookerPath.c_str())) {
-		std::wstring stagedHookPath = fullHookerPath + L".new";
-		DeleteFile(stagedHookPath.c_str());
-		if (InstallResFile(hInstance, MAKEINTRESOURCE(IDR_DLL_HOOKS), L"BIN", stagedHookPath.c_str()) != EXTRACT_RES::ExtractSuccess ||
-			!MoveFileEx(stagedHookPath.c_str(), fullHookerPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-			appLogger->LogError2(L"Unable to install embedded DzjsTrainerHooks.dll: %s (%d)", PRINT_LAST_ERROR_STR);
-			DeleteFile(stagedHookPath.c_str());
-			return -1;
-		}
-		appLogger->LogInfo(L"已释放内嵌 DzjsTrainerHooks.dll");
-	}
+	bool hookWrote = false;
+	const std::wstring installedHookPath = StageEmbeddedModule(
+		IDR_DLL_HOOKS, fullHookerPath, L"DzjsTrainerHooks.dll", &hookWrote);
+	if (installedHookPath.empty())
+		return -1;
+	fullHookerPath = installedHookPath;
+	if (hookWrote)
+		appLogger->LogInfo(L"已释放内嵌 DzjsTrainerHooks.dll：%s", fullHookerPath.c_str());
 
 	// 「进程注入」：64 位目标进程需要 x64 版 hooks DLL 和 64 位注入助手。
 	// 32 位主程序无法对 64 位进程 CreateRemoteThread，助手在 64 位侧完成注入。
-	auto stageCustomInjectResource = [this](int resourceId, LPCWSTR path, LPCWSTR label) -> bool {
-		if (ResourceMatchesFile(hInstance, MAKEINTRESOURCE(resourceId), L"BIN", path)) return true;
-		std::wstring staged = std::wstring(path) + L".new";
-		DeleteFile(staged.c_str());
-		if (InstallResFile(hInstance, MAKEINTRESOURCE(resourceId), L"BIN", staged.c_str()) != EXTRACT_RES::ExtractSuccess ||
-			!MoveFileEx(staged.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-			appLogger->LogError2(L"Unable to install embedded %s: %s (%d)", label, PRINT_LAST_ERROR_STR);
-			DeleteFile(staged.c_str());
-			return false;
-		}
-		appLogger->LogInfo(L"已释放内嵌 %s", label);
+	auto stageCustomInjectResource = [this](int resourceId, std::wstring& path, LPCWSTR label) -> bool {
+		bool wrote = false;
+		const std::wstring installed = StageEmbeddedModule(resourceId, path, label, &wrote);
+		if (installed.empty()) return false;
+		path = installed;
+		if (wrote)
+			appLogger->LogInfo(L"已释放内嵌 %s：%s", label, path.c_str());
 		return true;
 	};
-	if (!stageCustomInjectResource(IDR_DLL_HOOKS64, fullHooker64Path.c_str(), L"DzjsTrainerHooks64.dll") ||
-		!stageCustomInjectResource(IDR_INJECTOR64_EXE, fullInjector64Path.c_str(), L"DzjsTrainerInjector64.exe"))
+	if (!stageCustomInjectResource(IDR_DLL_HOOKS64, fullHooker64Path, L"DzjsTrainerHooks64.dll") ||
+		!stageCustomInjectResource(IDR_INJECTOR64_EXE, fullInjector64Path, L"DzjsTrainerInjector64.exe"))
 		return -1;
 
 	// Reuse an installed driver after validating its protocol. Extract only when
@@ -597,13 +717,49 @@ void JTAppInternal::UnInstall()
 		std::wstring legacyAvDriverPath = fullDir + L"\\JiYuAvKernel.sys";
 		if (Path::Exists(legacyAvDriverPath)) DeleteFileW(legacyAvDriverPath.c_str());
 	}
-	if (Path::Exists(fullLogPath)) DeleteFile(fullLogPath.c_str());
+	// 日志目录里一天一个文件，卸载时整目录清掉（只删本程序写的 .log）。
+	if (!fullLogDir.empty()) {
+		WIN32_FIND_DATAW findData = {};
+		HANDLE find = FindFirstFileW((fullLogDir + L"\\*.log").c_str(), &findData);
+		if (find != INVALID_HANDLE_VALUE) {
+			do {
+				if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+					DeleteFileW((fullLogDir + L"\\" + findData.cFileName).c_str());
+			} while (FindNextFileW(find, &findData));
+			FindClose(find);
+		}
+		RemoveDirectoryW(fullLogDir.c_str());
+	}
+	// 旧版单文件日志
+	const std::wstring legacyLogPath = fullDir + L"\\DzjsTrainer.log";
+	if (Path::Exists(legacyLogPath)) DeleteFile(legacyLogPath.c_str());
 	if (Path::Exists(fullIniPath)) DeleteFile(fullIniPath.c_str());
 
 	//写入删除本体exe的bat
+	// 上次运行换名落下的 dll/exe 也一并清掉；仍在宿主进程里的那个删不掉，
+	// 留给系统重启后的清理，不影响卸载本身。
+	CleanupStagedModules(fullDir);
+
+	// hooks 有可能落在指纹子目录里（老版本在覆盖失败时的做法），这种情况
+	// 连子目录一起删。当前版本换的是文件名，路径仍在安装目录里。
+	std::wstring hookParent = fullHookerPath;
+	const size_t hookSlash = hookParent.find_last_of(L'\\');
+	if (hookSlash != std::wstring::npos) hookParent.resize(hookSlash);
+	const bool hookInSubDir = _wcsicmp(hookParent.c_str(), fullDir.c_str()) != 0;
+
 	std::wstring uninstallBatPath = fullDir + L"\\uninstall-final.bat";
-	std::wstring uninstallBatContent = FormatString(L"@echo off\n@ping 127.0.0.1 -n 6 > nul\ndel /F /Q %s\
-\ndel /F /Q %s\ndel /F /Q %s\ndel %%%%0", fullPath.c_str(), fullHookerPath.c_str());
+	std::wstring cleanupDirLine;
+	if (hookInSubDir) cleanupDirLine = FormatString(L"rd /S /Q \"%s\"\n", hookParent.c_str());
+	std::wstring uninstallBatContent = FormatString(
+		L"@echo off\n@ping 127.0.0.1 -n 6 > nul\n"
+		L"del /F /Q \"%s\"\n"
+		L"del /F /Q \"%s\"\n"
+		L"del /F /Q \"%s\"\n"
+		L"del /F /Q \"%s\"\n"
+		L"%s"
+		L"del %%%%0",
+		fullPath.c_str(), fullHookerPath.c_str(), fullHooker64Path.c_str(), fullInjector64Path.c_str(),
+		cleanupDirLine.c_str());
 
 	if(TxtUtils::WriteStringToTxt(uninstallBatPath, uninstallBatContent))
 		SysHlp::RunApplicationPriviledge(uninstallBatPath.c_str(), NULL);
@@ -804,7 +960,9 @@ int JTAppInternal::RunInternal()
 
 	//指定日志为文件模式
 	appLogger->SetLogOutPut(LogOutPutFile);
-	appLogger->SetLogOutPutFile(fullLogPath.c_str());
+	// 交给 logger 的是模板（不含日期），它拆出目录与主干后按当天日期拼文件名。
+	// 直接给 fullLogPath 会拼成 DzjsTrainer-2026-11-21-2026-11-21.log。
+	appLogger->SetLogOutPutFile((fullLogDir + L"\\DzjsTrainer.log").c_str());
 
 	// Fast protection path: do not parse arguments, read settings, check a
 	// previous instance, install resources, create workers, or create UI before
@@ -850,8 +1008,6 @@ int JTAppInternal::RunInternal()
 			appCustomInjectTarget.c_str(), appCustomInjectUnload, customOk, customStatus.c_str());
 	}
 	appJyUdpAttack = new JyUdpAttack();
-	if (!ActiveDefenseDemoStart())
-		appLogger->LogWarn(L"[DEFENSE-DEMO] audit monitor failed to start");
 	guardTerminatorStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	if (guardTerminatorStopEvent) {
 		guardTerminatorThread = CreateThread(NULL, 0, [](LPVOID parameter) -> DWORD {
@@ -1052,9 +1208,6 @@ void JTAppInternal::ExitClear()
 		CloseHandle(guardTerminatorStopEvent);
 		guardTerminatorStopEvent = nullptr;
 	}
-	if (appLogger) appLogger->LogInfo(L"ExitClear: stopping active defense monitor");
-	ActiveDefenseDemoStop();
-	if (appLogger) appLogger->LogInfo(L"ExitClear: active defense monitor stopped");
 	if (XDriverLoaded()) {
 		if (appLogger) appLogger->LogInfo(L"ExitClear: closing primary driver handle and child workers");
 		XCloseDriverHandle();
@@ -1083,6 +1236,8 @@ void JTAppInternal::ExitClear()
 	if (appLogger) appLogger->LogInfo(L"ExitClear: completed");
 }
 
+namespace { std::wstring BuildDailyLogPath(const std::wstring& directory); }
+
 LPCWSTR JTAppInternal::GetPartFullPath(int partId)
 {
 	if (partId == PART_MAIN)
@@ -1099,8 +1254,11 @@ LPCWSTR JTAppInternal::GetPartFullPath(int partId)
 		return fullDriverPath.c_str();
 	if (partId == PART_AV_DRIVER)
 		return fullAvDriverPath.c_str();
-	if (partId == PART_LOG)
+	if (partId == PART_LOG) {
+		// 日期可能已经翻过去了，报给调用方之前重算一次。
+		fullLogPath = BuildDailyLogPath(fullLogDir);
 		return fullLogPath.c_str();
+	}
 	return NULL;
 }
 LPVOID JTAppInternal::RunOperation(AppOperation op)
@@ -1193,6 +1351,21 @@ void JTAppInternal::MergePathString()
 	fullHooker64Path = fullDir + L"\\DzjsTrainerHooks64.dll";
 	fullInjector64Path = fullDir + L"\\DzjsTrainerInjector64.exe";
 }
+namespace
+{
+	// 运行日志一天一个文件。目录和主干由 InitPath 定下，日期现取 —— 程序可能
+	// 跨天运行，GetPartFullPath(PART_LOG) 也得拿到当天的那个文件。
+	std::wstring BuildDailyLogPath(const std::wstring& directory)
+	{
+		SYSTEMTIME now{};
+		GetLocalTime(&now);
+		WCHAR name[64] = {};
+		swprintf_s(name, L"DzjsTrainer-%04d-%02d-%02d.log",
+			now.wYear, now.wMonth, now.wDay);
+		return directory + L"\\" + name;
+	}
+}
+
 void JTAppInternal::InitPath()
 {
 	WCHAR buffer[MAX_PATH];
@@ -1205,8 +1378,11 @@ void JTAppInternal::InitPath()
 	GetModuleFileName(hInstance, buffer, MAX_PATH);
 	PathRenameExtension(buffer, L".ini");
 	fullIniPath = buffer;
-	PathRenameExtension(buffer, L".log");
-	fullLogPath = buffer;
+
+	// 日志统一收在 exe 目录的 logs 下，一天一个文件。旧版那一个
+	// DzjsTrainer.log 不再写，卸载时才清。
+	fullLogDir = fullDir + L"\\logs";
+	fullLogPath = BuildDailyLogPath(fullLogDir);
 
 	appIsInstaller = Path::GetFileName(fullPath) == L"DzjsTrainerUpdater.exe";
 	appNeedInstallIniTemple = !Path::Exists(fullIniPath);
@@ -1317,7 +1493,7 @@ INT_PTR CALLBACK JTAppInternal::AVTipWndProc(HWND hDlg, UINT message, WPARAM wPa
 
 		SendMessage(hDlg, WM_SETICON, ICON_SMALL, (LPARAM)LoadIcon(hInstance, MAKEINTRESOURCE(IDI_APP_MAIN)));
 		SendMessage(hDlg, WM_SETICON, ICON_BIG, (LPARAM)LoadIcon(hInstance, MAKEINTRESOURCE(IDI_APP_MAIN)));
-		SetDlgItemText(hDlg, IDC_MESSAGE, FormatString(L"我们检测到您的计算机上安装了 %s 杀毒软件，因为 Dzjs Trainer 会对极域进行操作，可能会被杀毒软件误识别为病毒。\n因此我们建议您 关闭杀毒软件 或 添加本软件至白名单。", ((JTAppInternal*)lParam)->existsAntiVirus.c_str()).c_str());
+		SetDlgItemText(hDlg, IDC_MESSAGE, FormatString(L"我们检测到您的计算机上安装了 %s 杀毒软件，因为 Dzjs Trainer 会对教室软件进行操作，可能会被杀毒软件误识别为病毒。\n因此我们建议您 关闭杀毒软件 或 添加本软件至白名单。", ((JTAppInternal*)lParam)->existsAntiVirus.c_str()).c_str());
 		lResult = TRUE;
 		break;
 	}

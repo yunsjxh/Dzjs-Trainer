@@ -82,6 +82,50 @@ const HookSpec kFullSet[] = {
 	HOOK_ITEM(44, Display, "StretchBlt",                faStretchBlt,                hkStretchBlt,                hk44),
 	// 原来只钩了 A 版，实际调用方绝大多数走 W 版。
 	HOOK_ITEM(45, Input,   "SetWindowsHookExW",         faSetWindowsHookExW,         hkSetWindowsHookExW,         hk45),
+	// ---- hk46..hk52：关机拦截 ----------------------------------------------
+	// hk19 的 ExitWindowsEx 是老的「拦截结束进程」开关（ProhibitKillProcess，
+	// 默认关，只记录）。教师端真发关机时带 EWX_FORCE，主程序那边
+	// WM_QUERYENDSESSION 的否决会被忽略 —— 所以必须在发起方进程里挡。
+	// 这一组由 blockShutdown 控制，默认开，与 ProhibitKillProcess 无关。
+	// advapi32 的四个必有；ntdll 的三个按导出情况装（见 GetProcAddress 段）。
+	HOOK_ITEM(46, Process, "InitiateSystemShutdownExW", faInitiateSystemShutdownExW, hkInitiateSystemShutdownExW, hk46),
+	HOOK_ITEM(47, Process, "InitiateSystemShutdownExA", faInitiateSystemShutdownExA, hkInitiateSystemShutdownExA, hk47),
+	HOOK_ITEM(48, Process, "InitiateSystemShutdownW",   faInitiateSystemShutdownW,   hkInitiateSystemShutdownW,   hk48),
+	HOOK_ITEM(49, Process, "InitiateSystemShutdownA",   faInitiateSystemShutdownA,   hkInitiateSystemShutdownA,   hk49),
+	HOOK_IF_ORIGINAL(50, Process, "NtShutdownSystem",       faNtShutdownSystem,     hkNtShutdownSystem,     hk50),
+	HOOK_IF_ORIGINAL(51, Process, "NtSetSystemPowerState",  faNtSetSystemPowerState, hkNtSetSystemPowerState, hk51),
+	HOOK_IF_ORIGINAL(52, Process, "NtInitiatePowerAction",  faNtInitiatePowerAction, hkNtInitiatePowerAction, hk52),
+	// ---- hk53..hk57：光标与输入封锁 ------------------------------------------
+	// 把极域的键鼠钩子拒掉之后，光标还是可能消失：ShowCursor(FALSE)、
+	// ClipCursor 钉住指针、SetCursorPos 反复拽回、BlockInput 堵输入、SetCursor(NULL)
+	// 藏形状，这五条都不经过 SetWindowsHookEx。allowControl 关（默认）时一律不生效，
+	// 卸载时由 VRestoreInputState 复位。
+	HOOK_ITEM(53, Input,   "ShowCursor",                faShowCursor,                hkShowCursor,                hk53),
+	HOOK_ITEM(54, Input,   "ClipCursor",                faClipCursor,                hkClipCursor,                hk54),
+	HOOK_ITEM(55, Input,   "SetCursorPos",              faSetCursorPos,              hkSetCursorPos,              hk55),
+	HOOK_ITEM(56, Input,   "BlockInput",                faBlockInput,                hkBlockInput,                hk56),
+	HOOK_ITEM(57, Input,   "SetCursor",                 faSetCursor,                 hkSetCursor,                 hk57),
+	// ---- hk58..hk62：同一套判据的底层入口（win32u，Win7 退到 user32） ----------
+	// user32 那五个在 Win10 上只是转发壳，直接调 NtUser* 的照样能藏光标。
+	// 任一导出缺失时对应项跳过，HooksLimit 序号仍然按表消耗，行为一致。
+	HOOK_IF_ORIGINAL(58, Input, "NtUserShowCursor",     faNtUserShowCursor,     hkNtUserShowCursor,     hk58),
+	HOOK_IF_ORIGINAL(59, Input, "NtUserClipCursor",     faNtUserClipCursor,     hkNtUserClipCursor,     hk59),
+	HOOK_IF_ORIGINAL(60, Input, "NtUserSetCursorPos",   faNtUserSetCursorPos,   hkNtUserSetCursorPos,   hk60),
+	HOOK_IF_ORIGINAL(61, Input, "NtUserBlockInput",     faNtUserBlockInput,     hkNtUserBlockInput,     hk61),
+	HOOK_IF_ORIGINAL(62, Input, "NtUserSetCursor",      faNtUserSetCursor,      hkNtUserSetCursor,      hk62),
+	// ---- hk63：退出留痕 ------------------------------------------------------
+	// 伽卡他卡（Smonitor.exe）注入后两分钟静默消失，日志里一条记录都没有、
+	// 也没有卸载调用。加这一条不是为了拦，是为了下次能写出「谁让它退的、退出码多少」。
+	HOOK_ITEM(63, Process, "ExitProcess",               faExitProcess,               hkExitProcess,               hk63),
+	// ---- hk64：跨进程藏桌面 --------------------------------------------------
+	// 同步的 ShowWindow 要等对方窗口线程，跨进程隐藏别人的桌面更常走这一条。
+	// 「小窗后面一片黑」就是桌面被藏了，这条以前完全没设防。
+	HOOK_IF_ORIGINAL(64, Window, "ShowWindowAsync",     faShowWindowAsync,           hkShowWindowAsync,           hk64),
+	// ---- hk65：64 位宿主的样式入口 --------------------------------------------
+	// SetWindowLongPtrW 在 x64 上是独立导出，SetWindowLongW 拦不到它。宿主恢复
+	// 自己那套样式（WS_POPUP / WS_EX_TOOLWINDOW，没有 WS_THICKFRAME）走的正是这条，
+	// 结果就是边框忽有忽无、拖不动。32 位没有这个导出，InstallIfOriginal 自动跳过。
+	HOOK_IF_ORIGINAL(65, Window, "SetWindowLongPtrW",   faSetWindowLongPtrW,         hkSetWindowLongPtrW,         hk65),
 };
 
 const size_t kFullSetCount = sizeof(kFullSet) / sizeof(kFullSet[0]);
@@ -101,6 +145,9 @@ bool CustomHostSkip(const HookSpec& s)
 	switch (s.seq) {
 	case 5:  case 6:  case 7:   // DeviceIoControl / CreateFileA/W（极域驱动通信）
 	case 19:                    // ExitWindowsEx（阻止远程关机）
+	case 46: case 47: case 48: case 49: case 50: case 51: case 52:
+	                            // 关机拦截（InitiateSystemShutdown* / Nt*）——
+	                            // 用户明确注入的第三方进程不该被挡关机
 	case 22: case 24: case 30:  // CreateProcessW / WinExec / CreateProcessA 白名单
 	case 39: case 40:           // TerminateProcess / FilterConnectCommunicationPort
 		return true;
@@ -115,6 +162,9 @@ void InstallFullSet()
 	{
 		const HookSpec& s = kFullSet[i];
 		if (g_customHookMinimal && CustomHostSkip(s)) continue;
+		// 排查开关：整域跳过。伽卡他卡这类「注入后自己崩」的宿主先停显示域，
+		// 不动其它域，一轮就能判断是不是抓屏替换把它弄死的。
+		if (g_skipDisplayHooks && s.domain == HookDomain::Display) continue;
 		switch (s.kind)
 		{
 		case HookSpecKind::Action:
