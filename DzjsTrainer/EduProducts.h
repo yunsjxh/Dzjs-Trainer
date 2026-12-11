@@ -27,12 +27,19 @@ struct EduProduct {
 	const wchar_t* name;
 	const EduProcessRule* rules;
 	int ruleCount;
+	// 产品自带的服务名；结束进程前先停服务，否则会被 SCM 重新拉起。
+	// 没有可靠资料的产品留空，不做猜测。
+	const wchar_t* const* services;
+	int serviceCount;
 };
 
 // 伽卡他卡：学生端 Smonitor.exe（服务 Smsvc），装在 ...\gakataka\Student\ 下。
 static const EduProcessRule kGakatakaRules[] = {
 	{ L"Smonitor.exe", L"gakataka" },
+	{ L"Student.exe",  L"gakataka" },
 };
+// 服务名来自安装目录里的服务注册（Smsvc）。
+static const wchar_t* const kGakatakaServices[] = { L"Smsvc" };
 
 // 红蜘蛛：学生端 REDAgent.exe，安装目录 ...\3000soft\Red Spider\。
 static const EduProcessRule kRedSpiderRules[] = {
@@ -49,21 +56,59 @@ static const EduProcessRule kParasagaRules[] = {
 	{ L"Student.exe", L"parasaga" },
 };
 
+// Veyon（开源课堂管理）：服务进程 veyon-server.exe，会话侧 veyon-worker.exe，
+// 安装目录默认 C:\Program Files\Veyon。规则来自其公开文档与安装布局，尚未实机验证。
+static const EduProcessRule kVeyonRules[] = {
+	{ L"veyon-server.exe", L"veyon" },
+	{ L"veyon-worker.exe", L"veyon" },
+};
+
+// 机房管理助手（学生机房管理助手）：主进程 jfglzs.exe，辅助/随机名变体
+// prozs.exe、zmserv.exe。名字本身足够独特，不再要求路径特征。
+// 进程名来源：MythwareToolkit 文档（BengbuGuards/MythwareToolkit）。
+static const EduProcessRule kJiFangRules[] = {
+	{ L"jfglzs.exe",  L"" },
+	{ L"jfglzsp.exe", L"" },
+	{ L"jfglzsn.exe", L"" },
+	{ L"prozs.exe",   L"" },
+	{ L"przs.exe",    L"" },
+	{ L"zmserv.exe",  L"" },
+};
+
 static const EduProduct kEduProducts[] = {
-	{ L"伽卡他卡", kGakatakaRules,  _countof(kGakatakaRules) },
-	{ L"红蜘蛛",   kRedSpiderRules, _countof(kRedSpiderRules) },
-	{ L"联想传奇", kParasagaRules,  _countof(kParasagaRules) },
+	{ L"伽卡他卡", kGakatakaRules,  _countof(kGakatakaRules),  kGakatakaServices, _countof(kGakatakaServices) },
+	// 红蜘蛛、联想传奇、Veyon：服务名没有可靠来源，留空（只结束进程，不停服务）。
+	{ L"红蜘蛛",   kRedSpiderRules, _countof(kRedSpiderRules), nullptr, 0 },
+	{ L"联想传奇", kParasagaRules,  _countof(kParasagaRules),  nullptr, 0 },
+	{ L"Veyon",    kVeyonRules,    _countof(kVeyonRules),    nullptr, 0 },
+	{ L"机房管理助手", kJiFangRules, _countof(kJiFangRules), nullptr, 0 },
 };
 
 static const int kEduProductCount = _countof(kEduProducts);
 
 inline bool EduPathContainsNoCase(const wchar_t* haystack, const wchar_t* needle)
 {
-	if (!haystack || !needle || !*needle) return false;
+	// 空路径特征表示"只按进程名匹配"，用于 jfglzs.exe 这类独特名字。
+	if (!needle || !*needle) return true;
+	if (!haystack) return false;
 	const size_t needleLen = wcslen(needle);
 	for (const wchar_t* cursor = haystack; *cursor; ++cursor)
 	{
 		if (_wcsnicmp(cursor, needle, needleLen) == 0) return true;
+	}
+	return false;
+}
+
+// 只按进程名判断"是否有可能是登记过的产品"，用于在 QueryFullProcessImageName
+// 之前做预筛。3 秒一轮的看门狗如果对上百个进程逐个 OpenProcess，开销没必要。
+inline bool EduExeNameCandidate(const wchar_t* exeName)
+{
+	if (!exeName) return false;
+	for (int i = 0; i < kEduProductCount; ++i) {
+		const EduProduct& product = kEduProducts[i];
+		for (int r = 0; r < product.ruleCount; ++r) {
+			if (_wcsicmp(exeName, product.rules[r].exe) == 0) return true;
+		}
 	}
 	return false;
 }

@@ -715,6 +715,8 @@ constexpr UINT TIMER_RERUN = 21;
 constexpr UINT TIMER_AUTO_SHUT = 22;
 // 更新替换完成后停一下再退出，让「更新完成」这一帧留得住。
 constexpr UINT TIMER_UPDATE_RESTART = 24;
+// 角放手势：右上角同时按下左右键，切换广播窗口模式。思路来自 MythwareKiller。
+constexpr UINT TIMER_GESTURE = 26;
 constexpr int CMD_POWER_SHUTDOWN = 41001;
 constexpr int CMD_POWER_RESTART = 41002;
 constexpr int CMD_POWER_EXIT = 41003;
@@ -9587,6 +9589,9 @@ void MainWindow::OnFirstShow()
 	WM_TASKBARCREATED = RegisterWindowMessageW(L"TaskbarCreated");
 	CreateTrayIcon();
 	SetTimer(_hWnd, TIMER_TRAY_REPAIR, 2000, nullptr);
+	// 手势默认开启，可用 [JTSettings] MouseGesture=FALSE 关掉。
+	if (settings->GetSettingBool(L"MouseGesture", true))
+		SetTimer(_hWnd, TIMER_GESTURE, 80, nullptr);
 	hMenuTray = LoadMenuW(JTAppGetInstanceDirect(), MAKEINTRESOURCEW(IDR_MAINMENU));
 	if (hMenuTray) {
 		HMENU trayPopup = GetSubMenu(hMenuTray, 0);
@@ -9699,8 +9704,39 @@ void MainWindow::EnsureAnimationTimer()
 	animationTimerRunning = SetTimer(_hWnd, TIMER_ANIMATION, 16, nullptr) != 0;
 }
 
+void MainWindow::CheckMouseGesture()
+{
+	// 只有左右键同时按住、且指针在右上角才认；抬手即复位，避免连发。
+	const bool leftDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+	const bool rightDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+	if (!leftDown || !rightDown) {
+		gestureLatched = false;
+		return;
+	}
+	POINT point{};
+	GetCursorPos(&point);
+	RECT work{};
+	if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) return;
+	const int margin = 120;
+	const bool inCorner = point.x >= work.right - margin && point.y <= work.top + margin;
+	if (!inCorner) {
+		gestureLatched = false;
+		return;
+	}
+	if (gestureLatched) return;
+	gestureLatched = true;
+	if (currentWorker) {
+		if (currentLogger) currentLogger->LogInfo(L"mouse gesture: toggle broadcast window mode");
+		currentWorker->SwitchFakeFull();
+	}
+}
+
 void MainWindow::OnWmTimer(WPARAM timer)
 {
+	if (timer == TIMER_GESTURE) {
+		CheckMouseGesture();
+		return;
+	}
 	if (timer == TIMER_SERVICE_POLL) {
 		PollEmbeddedTeacherGui();
 		PollTeacherService();
