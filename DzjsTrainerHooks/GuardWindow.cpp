@@ -3406,6 +3406,54 @@ static bool VEduIsShellSurface(HWND hWnd)
 	return false;
 }
 
+// ===== 极域专项：整屏请求在请求阶段就改写 ====================================
+//
+// 早期版本对极域是**单独一条路**：hkSetWindowPos 一进来就判
+// `x == 0 && y == 0 && cx == screenWidth && cy == screenHeight`，命中就把尺寸改写
+// 掉（认不出来的窗口干脆整条吞掉），宿主窗口从头到尾没到过整屏。后来通用化，这条
+// 被并进 VEduShouldWindow 那一串判据里：要「看得见」、要「标题像广播」。极域恰好是
+// 先把窗口藏着按整屏摆好、最后才 show，标题也常常是摆完才写 —— 判据一条都不成立，
+// 整屏请求原样执行，它那套「铺满屏幕就锁键鼠」就跑完了；等我们在 show 之前把窗口
+// 缩到 70%，画面是小窗，键盘已经锁死。这就是「全屏被窗口化时键盘还能锁住」。
+//
+// 所以把老路单独加回来，判据只认「谁在请求」「请求的是什么」：
+//   * 本进程的顶层窗口；桌面、任务栏、训练器自己建的窗口不算；
+//   * 请求是 (0,0,整屏) —— 极域的全屏就是这个写法，别的窗口极少这么摆；
+//   * 黑屏窗口（BlackScreen Window）除外，那块本来就该铺满整屏；
+//   * 记录里是「全屏」的除外（用户点过右键菜单里的「全屏」）；
+//   * 开着询问模式时不算，那一档要让框有位置。
+// 命中之后走的是和通用路径同一套改写（VEduForceWindowed），区别只在判据不再看
+// 可见性和标题 —— 早期版本靠「吞掉请求」换来的效果，现在靠「请求阶段改小」拿到，
+// 画面不会像吞请求那样整块黑掉。
+static bool VEduJiYuFullScreenRequest(HWND hWnd, int x, int y, int cx, int cy, bool sizeChanges)
+{
+	if (!loaded || !forceWindowed || !hWnd) return false;
+	if (askFullScreen) return false;
+	if (!sizeChanges || cx <= 0 || cy <= 0) return false;
+	if (VEduFullScreenAllowed(hWnd)) return false;
+	if (!VEduIsOwnWindow(hWnd) || VEduIsTrainerWindow(hWnd) || VEduIsShellSurface(hWnd)) return false;
+	if (GetWindowLongW(hWnd, GWL_STYLE) & WS_CHILD) return false;
+	if (VIsWindowHp(hWnd)) return false;
+	// 极域写的就是 (0,0)。留 2 像素给 DPI 取整，别的坐标一律不当全屏请求。
+	if (x > 2 || y > 2) return false;
+	if (!VEduCoversMonitor(hWnd, cx, cy)) return false;
+
+	// 认人两条：主程序登记过的极域窗口，或者标题已经是广播/演示/共享。
+	// 两条都不中、但窗口还藏着的，也按极域算 —— 「先摆尺寸、再露脸」正是它那一步，
+	// 这个时刻标题往往还没写上去。早期版本在这里是直接吞掉，我们只改小。
+	const bool known = VIsInIllegalWindows(hWnd) || VIsWindowGb(hWnd);
+	const bool hidden = !IsWindowVisible(hWnd);
+	if (!known && !hidden) return false;
+	static volatile LONG s_n = 0;
+	if (InterlockedIncrement(&s_n) <= 12) {
+		WCHAR cls[48] = {};
+		VEduClassNameOf(hWnd, cls, _countof(cls));
+		VRecordBlock(L"SetWindowPos", L"jiyu-fullscreen %s hwnd=%p %dx%d known=%d hidden=%d",
+			cls[0] ? cls : L"-", hWnd, cx, cy, known ? 1 : 0, hidden ? 1 : 0);
+	}
+	return true;
+}
+
 // 被上面那条规则挡下来的全屏窗口记一笔，下次排查能直接看到是谁。
 static void VEduNoteForeignFullScreen(HWND hWnd, int cx, int cy)
 {
@@ -3877,6 +3925,10 @@ static bool VEduForceWindowed(HWND hWnd, int& x, int& y, int& cx, int& cy)
 	// 钩子那条路窗口化时也要解：宿主先装鼠标钩子、再发全屏请求是常见顺序，
 	// 走到这儿的时候钩子已经挂上了。
 	VReleaseBlockingInputHooks();
+	// 键盘锁的另一半压在 TDKeybd 驱动里，钩子和 BlockInput 都够不着，只能借极域
+	// 自己的解锁导出清一次。这里是所有「改小」路径的汇合点，放一处就全管上了；
+	// 内部 2 秒节流，宿主线程不会被它拖住。
+	VEnsureKeyboardUnlocked();
 	return true;
 }
 
@@ -3977,6 +4029,8 @@ static bool VEduShrinkFullScreenWindow(HWND hWnd, bool allowAsk)
 	// 学生机」，现在窗口已经是小窗了还锁着，用户点桌面、点任务栏一律没反应，
 	// 屏幕上却找不出任何挡着的东西。摘掉，并解开光标裁剪和输入封锁。
 	VReleaseBlockingInputHooks();
+	// 键盘那一半压在 TDKeybd 里，钩子够不着，得借极域自己的解锁导出（内部节流）。
+	VEnsureKeyboardUnlocked();
 	return true;
 }
 
@@ -4517,7 +4571,8 @@ BOOL WINAPI hkSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx
 		// 屏幕上就剩一片黑。改成工作区里的窗口再放行，宿主会跟着重排画面。
 		// askFullScreen 打开时先问一句，答「是」就走原样放行的老路。
 		if (!fakeAllowed && !pinnedBefore && windowedMode && (uFlags & SWP_NOSIZE) == 0
-			&& VEduShouldWindow(hWnd, cx, cy, (uFlags & SWP_SHOWWINDOW) != 0)) {
+			&& (VEduShouldWindow(hWnd, cx, cy, (uFlags & SWP_SHOWWINDOW) != 0)
+				|| VEduJiYuFullScreenRequest(hWnd, x, y, cx, cy, true))) {
 			VEduForceWindowed(hWnd, x, y, cx, cy);
 			// 位置一起重设：请求里可能带 SWP_NOMOVE，那样窗口会卡在旧角落。
 			// 窗口化之后默认普通置顶；要摘置顶时（用户关掉开关，或正在弹框）
@@ -4591,7 +4646,8 @@ HDWP WINAPI hkDeferWindowPos(HDWP hWinPosInfo, HWND hWnd, HWND hWndInsertAfter, 
 		RECT pinProbe = {};
 		const bool pinnedBefore = VEduPinnedRect(hWnd, pinProbe);
 		if (!fakeAllowed && !pinnedBefore && windowedMode && (uFlags & SWP_NOSIZE) == 0
-			&& VEduShouldWindow(hWnd, cx, cy, (uFlags & SWP_SHOWWINDOW) != 0)) {
+			&& (VEduShouldWindow(hWnd, cx, cy, (uFlags & SWP_SHOWWINDOW) != 0)
+				|| VEduJiYuFullScreenRequest(hWnd, x, y, cx, cy, true))) {
 			VEduForceWindowed(hWnd, x, y, cx, cy);
 			const bool dropTop = VEduWindowedDropTopmost(hWnd, true);
 			return faDeferWindowPos(hWinPosInfo, hWnd, dropTop ? HWND_NOTOPMOST : HWND_TOPMOST,
@@ -4654,7 +4710,8 @@ BOOL WINAPI hkMoveWindow(HWND hWnd, int x, int y, int cx, int cy, BOOL bRepaint)
 		const bool fakeAllowed = fakeFull;
 		RECT pinProbe = {};
 		const bool pinnedBefore = VEduPinnedRect(hWnd, pinProbe);
-		if (!fakeAllowed && !pinnedBefore && windowedMode && VEduShouldWindow(hWnd, cx, cy)) {
+		if (!fakeAllowed && !pinnedBefore && windowedMode
+			&& (VEduShouldWindow(hWnd, cx, cy) || VEduJiYuFullScreenRequest(hWnd, x, y, cx, cy, true))) {
 			VEduForceWindowed(hWnd, x, y, cx, cy);
 			const BOOL moved = raMoveWindow(hWnd, x, y, cx, cy, bRepaint);
 			// MoveWindow 不带 z 序，窗口化之后自己补一次普通置顶。
