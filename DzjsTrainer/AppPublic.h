@@ -141,3 +141,8 @@ extern "C" LPCWSTR JTAppGetCurrentDirDirect();
 extern "C" LPCWSTR JTAppGetSourceInstallerPathDirect();
 extern "C" LPCWSTR JTAppGetDriverServiceNameDirect();
 extern "C" LPCWSTR JTAppGetAvServiceNameDirect();
+
+// 教师端反控界面（JiYuTeacherGui.exe）内嵌在 exe 的 BIN 资源里，第一次用到时
+// 释放到 <exe目录>\TeacherEndpoint\。磁盘上已经有一份就原样返回，不覆盖。
+// 返回值在进程生命周期内有效，失败返回 nullptr。
+extern "C" LPCWSTR JTAppEnsureTeacherGuiDirect();

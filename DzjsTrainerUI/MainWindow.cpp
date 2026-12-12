@@ -11755,7 +11755,11 @@ void MainWindow::LaunchEmbeddedTeacherGui()
 		}
 	}
 	if (executable.empty()) {
-		MessageBoxW(_hWnd, L"\u672a\u627e\u5230 TeacherEndpoint\\JiYuTeacherGui.exe\uff0c\u8bf7\u5148\u6784\u5efa\u5e76\u653e\u5165\u4e3b\u7a0b\u5e8f\u76ee\u5f55\u3002", L"\u7f51\u7edc\u5de5\u5177", MB_OK | MB_ICONERROR);
+		// 发行包里只有一个 exe，教师端是内嵌资源：第一次点进来时落到同目录的
+		// TeacherEndpoint 下。磁盘上已经有一份就直接用那份。
+		const wchar_t* embedded = JTAppEnsureTeacherGuiDirect();
+		if (embedded && *embedded) executable = embedded;
+		MessageBoxW(_hWnd, L"教师端程序没有释放出来。\n\n主程序里带着它，但既写不进程序目录，也没能落到用户目录。请确认程序目录可写，或换个位置放主程序再试。", L"网络工具", MB_OK | MB_ICONERROR);
 		return;
 	}
 	std::wstring commandLine = L"\"" + executable + L"\"";

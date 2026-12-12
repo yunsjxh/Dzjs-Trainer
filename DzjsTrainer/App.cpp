@@ -110,6 +110,111 @@ extern "C" LPCWSTR JTAppGetSourceInstallerPathDirect()
 	return app ? app->JTAppInternal::GetSourceInstallerPath() : nullptr;
 }
 
+// 反控用的教师端界面（JiYuTeacherGui.exe）是独立进程，主程序只负责拉起来再
+// 嵌窗口。它和驱动、hooks 一样作为 BIN 资源带着走：发行包里只有一个 exe，
+// 磁盘上不会自己长出这个文件。
+//
+// 落盘到 <exe目录>\TeacherEndpoint\，也就是开发机上手工放的那个位置。已经有
+// 一份就不覆盖 —— 用户自己编的新版优先。
+namespace {
+// 定义在下面那个匿名 namespace 里（同一个编译单元就是同一个 namespace），
+// 这里先声明一下，免得把整块代码挪到文件后半段。
+bool ResourceMatchesFile(HINSTANCE module, LPWSTR resourceId, LPCWSTR resourceType, LPCWSTR filePath);
+
+std::wstring g_teacherGuiPath;
+
+bool IsRegularFile(const std::wstring& path)
+{
+	const DWORD attributes = GetFileAttributesW(path.c_str());
+	return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool ExtractTeacherGui(const std::wstring& target)
+{
+	HINSTANCE module = GetModuleHandleW(nullptr);
+	if (ResourceMatchesFile(module, MAKEINTRESOURCEW(IDR_TEACHER_GUI), L"BIN", target.c_str()))
+		return true;
+
+	JTAppInternal* app = static_cast<JTAppInternal*>(currentApp);
+	if (!app) return false;
+
+	DeleteFileW(target.c_str());
+	if (app->InstallResFile(module, MAKEINTRESOURCEW(IDR_TEACHER_GUI), L"BIN", target.c_str())
+		== EXTRACT_RES::ExtractSuccess)
+		return true;
+
+	// 运行中的教师端会把文件占住，删不掉也写不进新的。手上这份还能跑就先
+	// 用着，下次启动再换。
+	const DWORD error = GetLastError();
+	if (IsRegularFile(target)) {
+		if (currentLogger) currentLogger->LogWarn(L"教师端内嵌资源更新失败 (%lu)，沿用磁盘上的旧版本", error);
+		return true;
+	}
+	if (currentLogger) currentLogger->LogError2(L"释放教师端失败：%s (%lu)", target.c_str(), error);
+	return false;
+}
+
+// 目录不存在就建，中间层也补上（%LOCALAPPDATA%\DzjsTrainer\TeacherEndpoint）。
+bool EnsureDirectory(const std::wstring& path)
+{
+	if (CreateDirectoryW(path.c_str(), nullptr)) return true;
+	if (GetLastError() == ERROR_ALREADY_EXISTS) return true;
+	const size_t slash = path.find_last_of(L"\\");
+	if (slash != std::wstring::npos) {
+		const std::wstring parent = path.substr(0, slash);
+		if (!parent.empty() && EnsureDirectory(parent)) return CreateDirectoryW(path.c_str(), nullptr) != 0;
+	}
+	return false;
+}
+}
+
+extern "C" LPCWSTR JTAppEnsureTeacherGuiDirect()
+{
+	if (!g_teacherGuiPath.empty()) return g_teacherGuiPath.c_str();
+
+	wchar_t modulePath[MAX_PATH] = {};
+	if (!GetModuleFileNameW(nullptr, modulePath, _countof(modulePath))) return nullptr;
+	std::wstring directory = modulePath;
+	const size_t slash = directory.find_last_of(L"\\/");
+	directory = slash == std::wstring::npos ? std::wstring(L".") : directory.substr(0, slash);
+
+	// 旧约定：有人直接把它摆在主程序旁边，别让那种布局失效。
+	const std::wstring beside = directory + L"\\JiYuTeacherGui.exe";
+	if (IsRegularFile(beside)) {
+		g_teacherGuiPath = beside;
+		return g_teacherGuiPath.c_str();
+	}
+
+	const std::wstring targetDir = directory + L"\\TeacherEndpoint";
+	const std::wstring target = targetDir + L"\\JiYuTeacherGui.exe";
+	if (IsRegularFile(target)) {
+		g_teacherGuiPath = target;
+		return g_teacherGuiPath.c_str();
+	}
+	if (EnsureDirectory(targetDir) && ExtractTeacherGui(target)) {
+		g_teacherGuiPath = target;
+		return g_teacherGuiPath.c_str();
+	}
+
+	// 安装目录写不进去（只读介质、策略锁住的目录）时退到用户目录。
+	wchar_t localAppData[MAX_PATH] = {};
+	const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, _countof(localAppData));
+	if (length > 0 && length < _countof(localAppData)) {
+		const std::wstring fallbackDir = std::wstring(localAppData) + L"\\DzjsTrainer\\TeacherEndpoint";
+		const std::wstring fallback = fallbackDir + L"\\JiYuTeacherGui.exe";
+		if (IsRegularFile(fallback)) {
+			g_teacherGuiPath = fallback;
+			return g_teacherGuiPath.c_str();
+		}
+		if (EnsureDirectory(fallbackDir) && ExtractTeacherGui(fallback)) {
+			g_teacherGuiPath = fallback;
+			return g_teacherGuiPath.c_str();
+		}
+	}
+
+	return nullptr;
+}
+
 extern "C" LPVOID JTAppRunOperationDirect(AppOperation op)
 {
 	auto app = static_cast<JTAppInternal*>(currentApp);

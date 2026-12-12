@@ -11,6 +11,7 @@
 #define IDR_UPDATER_EXE                 134
 #define IDR_DLL_HOOKS64                 136
 #define IDR_INJECTOR64_EXE              137
+#define IDR_TEACHER_GUI                 138
 
 #define IDI_APP_MAIN                         135
 #define IDI_WARN                        147
@@ -24,7 +25,7 @@
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
 #define _APS_NO_MFC                     1
-#define _APS_NEXT_RESOURCE_VALUE        137
+#define _APS_NEXT_RESOURCE_VALUE        139
 #define _APS_NEXT_COMMAND_VALUE         32771
 #define _APS_NEXT_CONTROL_VALUE         1001
 #define _APS_NEXT_SYMED_VALUE           110

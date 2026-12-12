@@ -1,4 +1,4 @@
-# 开发者说明
+﻿# 开发者说明
 
 [README](README.md) 介绍下载、使用和常见问题。本文供想编译、修改代码或发布自己版本的人阅读。
 
@@ -139,6 +139,10 @@ cl.exe /nologo /W3 /O2 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DWIN32 /Fe:x64\Rel
 | `x64\Release\DzjsTrainerHooks.dll` | x64 Hooks 工程 |
 | `x64\Release\DzjsTrainerInjector64.exe` | 上面的独立编译命令 |
 | `JiYuAvRelease\JiYuAvKernel.sys` | `JiYuAv.sln` |
+| `Release\TeacherEndpoint\JiYuTeacherGui.exe` | 外部教师端工程（见下） |
+
+`JiYuTeacherGui.exe` 是「网络工具」页里反控用的教师端界面，单独的 Ksword/FLTK 工程，源码不在本仓库。它和其它 BIN 资源一样被编进主程序（`IDR_TEACHER_GUI`），第一次点进去时释放到 `<exe目录>\TeacherEndpoint\`；磁盘上已经有一份就不再覆盖，换新版直接替换那个文件即可。这个文件缺失时 rc 会直接报找不到，和缺驱动、缺 hooks 一个性质。
+
 
 再回到开发者 PowerShell，构建主解决方案：
 
