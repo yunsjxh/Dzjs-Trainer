@@ -688,8 +688,6 @@ html.deck, .deck body { height: 100%; overflow: hidden; overscroll-behavior: non
 .deck:not(.motion-paused) .risk-report li:nth-child(4) { animation-delay: 1.66s; }
 .deck:not(.motion-paused) .risk-report li:nth-child(5) { animation-delay: 1.8s; }
 .deck:not(.motion-paused) .risk-report li:nth-child(6) { animation-delay: 1.94s; }
-.deck:not(.motion-paused) .risk-report li:nth-child(7) { animation-delay: 2.08s; }
-.deck:not(.motion-paused) .risk-report li:nth-child(8) { animation-delay: 2.22s; }
 @media (max-width:1400px) { .deck #evidence h2 { font-size: 39px; } }
 @media (max-width:1130px) { .deck #evidence h2 { font-size: 32px; } }
 @media (max-width:900px) {
