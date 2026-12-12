@@ -4377,12 +4377,12 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 	}
 	case WM_BLOCKED_INJECTED_INPUT: {
 		InterlockedExchange(&inputGuardNoticePending, 0);
-		// The guard only ever covers this program's own windows, so there is no
-		// per-target caption to pick any more.
-		MessageBoxW(hwnd,
-			wParam ? L"\u5df2\u62e6\u622a\u9488\u5bf9\u672c\u7a0b\u5e8f\u7a97\u53e3\u7684 API \u6a21\u62df\u9f20\u6807\u8f93\u5165\u3002" : L"\u5df2\u62e6\u622a\u9488\u5bf9\u672c\u7a0b\u5e8f\u7a97\u53e3\u7684 API \u6a21\u62df\u952e\u76d8\u8f93\u5165\u3002",
-			L"Dzjs Trainer \u8f93\u5165\u4fdd\u62a4",
-			MB_OK | MB_ICONWARNING | MB_TOPMOST);
+		// 以前这里是 MessageBox：模态、必须点掉，脚本反复注入时能叠出一屏对话框，
+		// 挡住的还正好是本程序窗口，越拦越没法操作。改成底部那条提示，
+		// 看一眼就知道被拦了，不打断手上的事。
+		self->ShowFastTip(wParam
+			? L"已拦截针对本程序窗口的模拟鼠标点击"
+			: L"已拦截针对本程序窗口的模拟键盘输入");
 		return 0;
 	}
 	case WM_MY_GET_SM_TICP_PORT_FINISH:
