@@ -95,20 +95,20 @@
 
     <section id="evidence" class="section wrap">
       <div class="section-intro">
-        <p class="eyebrow"><span></span>适配目标 <i>/</i> 软件行为争议</p>
+        <p class="eyebrow"><span></span>v13.4 静态分析 <i>/</i> 六项恶意行为</p>
         <h2 aria-label="适配全系学生机房管理助手，它就是恶意软件。">适配全系<br><span class="risk-name">学生机房管理助手</span><span class="risk-stamp" aria-hidden="true">病毒!!!</span></h2>
-        <p>不用猜。反编译出来的代码里，普通教学管理软件一辈子用不到的东西一应俱全：看门狗服务、21 条 IFEO 劫持、杀软黑名单、按日期算出来的随机进程名。这些不做管理，只做一件事——让你卸不掉它。按恶意软件的通用判据逐条对，一条都没落下。</p>
-        <a class="text-link" href="#support">查看已验证的适配范围 ↗</a>
+        <p>反编译出来的代码里，普通教学管理软件一辈子用不到的东西一应俱全：看门狗关机、21 条 IFEO 劫持、杀软黑名单、按日期算出来的随机进程名。这些不做管理，只做一件事——让你卸不掉它。按恶意软件的通用判据，六条一条不落。</p>
+        <a class="text-link" href="#support">查看适配进度 ↗</a>
       </div>
       <div class="risk-report">
-        <h3>仓库里记了哪些行为？</h3>
+        <h3>高风险行为分析</h3>
         <ol>
-          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L61" target="_blank" rel="noreferrer"><strong>关掉它，整台机器跟着关机</strong><p>zmserv 服务只干一件事：盯住主控进程。主控一消失就提权调关机，不给你保存的机会，写了一半的作业和没提交的文档跟着一起没。这不是教学管理，是胁迫。</p></a></li>
-          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L107" target="_blank" rel="noreferrer"><strong>21 条 IFEO，系统工具全被替换</strong><p>taskkill、ntsd、regedit 被映射到它自己的程序，扫雷纸牌麻将也没放过。sethc 和 Magnify 是锁屏界面按五下 Shift、Win 和加号弹出的辅助功能，这两个位置历来被拿来在登录界面拉起命令行。它不需要你的密码，就有一条进去的路。</p></a></li>
-          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L75" target="_blank" rel="noreferrer"><strong>先把杀软掐死</strong><p>360、火绒、QQ 电脑管家的进程名写在黑名单里，一启动就被结束。看守先被解决，后面做什么都没人拦。恶意软件的第一步，它放在最前面。</p></a></li>
-          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L74" target="_blank" rel="noreferrer"><strong>进程一落地就杀，连文件一起删</strong><p>注册 WMI 进程创建回调，任何进程一启动就比对四张黑名单，命中当场结束，再把它对应的文件删掉。删的不是它自己的东西，是你机器上的 exe —— 杀软安装包、急救工具、绿色软件，落在名单上就活不过一秒。</p></a></li>
-          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L63" target="_blank" rel="noreferrer"><strong>换名迁居，留三条自启后路</strong><p>przs 把自己复制进 Program Files (x86) 下的随机目录，加隐藏和系统属性，启动副本后原文件自杀 —— 任务管理器默认看不见它。自启留了三条：一个服务、两支 Run 键、一个按日期算出来的随机名进程。删掉一份，另外几份还在。</p></a></li>
-          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L70" target="_blank" rel="noreferrer"><strong>U 盘、CMD、注册表、防火墙一起关</strong><p>usbstor 的 Start 改成 4，U 盘直接不认，改回 3 会被它重新改回 4。同一份名单里防火墙被关掉，CMD 和注册表编辑器被禁用。你能查它、能删它的三个入口，一天之内全堵死。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L61" target="_blank" rel="noreferrer"><strong>强制关机 <small lang="en">· Forced Shutdown</small></strong><p>主控进程一退出，整台机器立刻强制关机，正在写的作业、没保存的文档跟着一起丢。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L107" target="_blank" rel="noreferrer"><strong>启动劫持 <small lang="en">· IFEO Hijacking</small></strong><p>点开的注册表编辑器、任务管理器、taskkill，跑起来的都是它指定的程序。21 条 IFEO 里还包括 sethc 和 Magnify——锁屏界面按五下 Shift 就能拉起命令行的位置。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L75" target="_blank" rel="noreferrer"><strong>防御削弱 <small lang="en">· Impair Defenses</small></strong><p>火绒、360、QQ 电脑管家一启动就被结束，实时防护当场中断，后面做什么都没人拦。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L74" target="_blank" rel="noreferrer"><strong>文件删除 <small lang="en">· File Deletion</small></strong><p>黑名单里的进程一启动就被结束，对应的 exe 一并删掉——删的不是它自己的东西，是你机器上的文件。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L63" target="_blank" rel="noreferrer"><strong>持久化 <small lang="en">· Persistence</small></strong><p>副本藏在 Program Files (x86) 的随机目录，带隐藏和系统属性，任务管理器里看不见；服务、两支 Run 键、按日期算的随机名进程，删掉一份还有备份。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L70" target="_blank" rel="noreferrer"><strong>系统策略修改 <small lang="en">· Policy Modification</small></strong><p>U 盘直接被停用，改回设置会被它重新改掉；防火墙关闭，CMD 和注册表编辑器一并禁用。</p></a></li>
         </ol>
       </div>
     </section>
