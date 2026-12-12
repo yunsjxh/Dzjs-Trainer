@@ -20,12 +20,36 @@ void VLogAddressModule(const wchar_t* tag, PVOID address)
 	VDebugLog(L"%s address=%p module=%s", tag, address, path);
 }
 
+// 设备句柄认不出是谁。极域锁键盘有一条完全不经过用户态钩子的路：学生端对
+// `\\.\TDKeybd`（键盘过滤驱动）发 IOCTL，驱动在内核里把键吞掉。那种锁
+// SetWindowsHookEx / BlockInput 一概管不着，只能从设备访问上做文章，所以
+// 日志里得看得出这条 IOCTL 打给了哪个设备。解析只在开头几条上做：热路径上
+// 每次 DeviceIoControl 都去查一遍不划算。
+static void VDeviceNameOf(HANDLE hDevice, WCHAR* out, int cch)
+{
+	lstrcpynW(out, L"-", cch);
+	if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return;
+	if (hDevice == hDeviceTDKeybd) { lstrcpynW(out, L"\\Device\\TDKeybd", cch); return; }
+	if (hDevice == hDeviceTDProcHook) { lstrcpynW(out, L"\\Device\\TDProcHook", cch); return; }
+	if (hDevice == hDeviceTDNetFilter) { lstrcpynW(out, L"\\Device\\TDNetFilter", cch); return; }
+	// GetFinalPathNameByHandle 自己可能发 IOCTL。重入进来再解析就会一直套下去。
+	static volatile LONG busy = 0;
+	if (InterlockedCompareExchange(&busy, 1, 0) != 0) return;
+	WCHAR name[MAX_PATH] = {};
+	const DWORD n = GetFinalPathNameByHandleW(hDevice, name, _countof(name), VOLUME_NAME_NT);
+	if (n > 0 && n < _countof(name)) lstrcpynW(out, name, cch);
+	InterlockedExchange(&busy, 0);
+}
+
 BOOL WINAPI hkDeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, LPVOID lpInBuffer, DWORD nInBufferSize, LPVOID lpOutBuffer, DWORD nOutBufferSize, LPDWORD lpBytesReturned,  LPOVERLAPPED lpOverlapped) {
 	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkDeviceIoControl");
 	// 只记录：没打开「拦截极域驱动访问」时一律放行。
 	if (!blockDriverAccess) {
-		VRecordHook(L"DeviceIoControl", L"device=%p code=0x%lX", hDevice, dwIoControlCode);
+		WCHAR devName[64] = L"-";
+		static volatile LONG devLogCount = 0;
+		if (InterlockedIncrement(&devLogCount) <= 24) VDeviceNameOf(hDevice, devName, _countof(devName));
+		VRecordHook(L"DeviceIoControl", L"device=%p name=%s code=0x%lX", hDevice, devName, dwIoControlCode);
 		return raDeviceIoControl(hDevice, dwIoControlCode, lpInBuffer, nInBufferSize, lpOutBuffer, nOutBufferSize, lpBytesReturned, lpOverlapped);
 	}
 	if (hDeviceTDKeybd) {

@@ -129,13 +129,25 @@ static HHOOK SetWindowsHookExImpl(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWO
 	// 只记录：允许教师控制（默认）时不接管极域的输入钩子，原样放行。
 	if (allowControl) {
 		VRecordHook(name, L"idHook=%d module=%p thread=%lu", idHook, hmod, dwThreadId);
-		// 窗口化已经生效：这几个钩子挂上去就是替宿主把键鼠全吃掉，用户的桌面和
-		// 任务栏永远拿不到焦点。不装，给个假句柄让它继续跑 —— 返回 FALSE 有些
-		// 产品会当成致命错误，直接弹错误框或者停掉广播。
-		if (VIsWindowedActive() && VIsInputBlockHook(idHook)) {
-			if (logIndex <= 20)
-				VDebugLog(L"%s rejected reason=windowed-input-lock idHook=%d", name, idHook);
-			return (HHOOK)1;
+		if (loaded && VIsInputBlockHook(idHook)) {
+			// 键盘单独一路，跟「允许教师控制」无关。极域锁键盘不必有广播窗口 ——
+			// 教师端可以单独下一条锁定命令，那种时候 VIsWindowedActive() 是假的，
+			// 下面那条判据一条都不成立，键盘就被吃干净了。何况锁键盘也不属于
+			// 「控制」：它让整台机器没法用，跟远程操作是两回事。
+			if (blockKeyboardLock && (idHook == WH_KEYBOARD || idHook == WH_KEYBOARD_LL)) {
+				VRecordBlock(L"SetWindowsHookEx", L"keyboard lock blocked idHook=%d", idHook);
+				VDebugLog(L"%s rejected reason=keyboard-lock idHook=%d allowControl=%d windowed=%d",
+					name, idHook, allowControl ? 1 : 0, VIsWindowedActive() ? 1 : 0);
+				return (HHOOK)1;
+			}
+			// 窗口化已经生效：这几个钩子挂上去就是替宿主把键鼠全吃掉，用户的桌面和
+			// 任务栏永远拿不到焦点。不装，给个假句柄让它继续跑 —— 返回 FALSE 有些
+			// 产品会当成致命错误，直接弹错误框或者停掉广播。
+			if (VIsWindowedActive()) {
+				if (logIndex <= 20)
+					VDebugLog(L"%s rejected reason=windowed-input-lock idHook=%d", name, idHook);
+				return (HHOOK)1;
+			}
 		}
 		HHOOK h = wide ? faSetWindowsHookExW(idHook, lpfn, hmod, dwThreadId)
 		               : faSetWindowsHookExA(idHook, lpfn, hmod, dwThreadId);
@@ -231,10 +243,11 @@ BOOL WINAPI hkUnhookWindowsHookEx(HHOOK hhk)
 //   BlockInput(TRUE)   直接堵住输入
 // SetCursor(NULL) 是最后一招：形状清空，指针根本画不出来。
 //
-// 分两刀：光标可见性（ShowCursor / SetCursor）只看 keepCursorVisible，
-// 默认开 —— 允许教师控制不等于让指针消失；输入封锁（ClipCursor /
-// SetCursorPos / BlockInput）跟着 allowControl 走，那个开关的语义就是「让不让
-// 极域锁键鼠」。
+// 分三刀：光标可见性（ShowCursor / SetCursor）只看 keepCursorVisible，
+// 默认开 —— 允许教师控制不等于让指针消失；键盘封锁（WH_KEYBOARD 钩子 /
+// BlockInput）只看 blockKeyboardLock，默认开，跟 allowControl 无关 —— 锁键盘
+// 不是「控制」，是让这台机器没法用；鼠标封锁（ClipCursor / SetCursorPos）
+// 跟着 allowControl 走，窗口化之后失效。
 
 // 显示计数器是按线程存的（调用方线程），所以只能在调用线程里动它。
 // 拦的时候顺手拉回非负：注入常常发生在广播开始之后，计数器可能早就被压成
@@ -329,12 +342,15 @@ BOOL WINAPI hkBlockInput(BOOL fBlockIt)
 	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkBlockInput");
 	if (!loaded) return faBlockInput(fBlockIt);
-	if (allowControl && !VIsWindowedActive()) return faBlockInput(fBlockIt);
+	if (!blockKeyboardLock && allowControl && !VIsWindowedActive()) return faBlockInput(fBlockIt);
 	if (fBlockIt) {
 		faBlockInput(FALSE);
 		VRecordBlock(L"BlockInput", L"block blocked");
+		return TRUE;
 	}
-	return TRUE;
+	// 解开这一半必须真放行：堵着的状态可能是注入之前就设上的（那时我们还没
+	// 接手），这里吞掉就永远解不开 —— 用户看到的是「广播结束键盘还是死的」。
+	return faBlockInput(FALSE);
 }
 
 HCURSOR WINAPI hkSetCursor(HCURSOR hCursor)
@@ -402,12 +418,13 @@ BOOL WINAPI hkNtUserBlockInput(BOOL fBlockIt)
 	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkNtUserBlockInput");
 	if (!loaded) return faNtUserBlockInput(fBlockIt);
-	if (allowControl && !VIsWindowedActive()) return faNtUserBlockInput(fBlockIt);
+	if (!blockKeyboardLock && allowControl && !VIsWindowedActive()) return faNtUserBlockInput(fBlockIt);
 	if (fBlockIt) {
 		faNtUserBlockInput(FALSE);
 		VRecordBlock(L"NtUserBlockInput", L"block blocked");
+		return TRUE;
 	}
-	return TRUE;
+	return faNtUserBlockInput(FALSE);
 }
 
 HCURSOR WINAPI hkNtUserSetCursor(HCURSOR hCursor)

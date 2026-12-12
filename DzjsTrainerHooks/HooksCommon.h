@@ -109,6 +109,10 @@ bool VIsWindowedActive();
 void VReleaseBlockingInputHooks();
 // 光标可见性单独一刀，默认 true。教师控制开不开都不该让指针消失。
 extern bool keepCursorVisible;
+// 键盘封锁也单独一刀，默认 true。allowControl 的语义是「教师能操作这台机器」，
+// 不是「教师能把键盘焊死」—— 锁键盘不属于控制，属于让机器没法用。
+// ini 写 BlockKeyboardLock=FALSE 才回到旧行为（跟 allowControl 走）。
+extern bool blockKeyboardLock;
 // 「是否动手」开关（2026-11-14）。全部默认 0 = **只记录不拦截**：
 // detour 先看开关，关着就记一条 RECORD 日志后原样调用原函数，行为与没装钩子一致。
 // 用户在「防护策略」页打开对应选项后才真正拦截或替换。

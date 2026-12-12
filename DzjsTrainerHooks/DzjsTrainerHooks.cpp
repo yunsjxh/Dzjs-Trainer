@@ -167,6 +167,8 @@ bool allowMonitor = false, allowControl = false, allowGbTop = false, fakeFull = 
 doNotShowVirusWindow = true, forceDisableWatchDog = false;
 // 光标可见性，默认开。与 allowControl 无关：教师控制的是输入，不是让指针消失。
 bool keepCursorVisible = true;
+// 键盘封锁，默认也开。同上：锁键盘不是「控制」，是让这台机器没法用。
+bool blockKeyboardLock = true;
 // 「是否动手」开关，默认全 0 = 只记录（见 HooksCommon.h 的说明）。
 bool blockWindowOps = false, blockDriverAccess = false;
 // 关机拦截默认开。理由见 HooksCommon.h —— 它不是「防护策略」里的可选项，
@@ -1528,6 +1530,11 @@ void VInitSettings()
 	GetPrivateProfileString(L"JTSettings", L"KeepCursorVisible", L"TRUE", w, 32, mainIniPath);
 	if (StrEqual(w, L"FALSE") || StrEqual(w, L"false") || StrEqual(w, L"0")) keepCursorVisible = false;
 	else keepCursorVisible = true;
+	// 键盘封锁独立于 AllowControl。ini 里写 BlockKeyboardLock=FALSE 才允许宿主锁键盘，
+	// 那是给「确实需要老师把学生键盘按住」的场景留的后门，不是默认。
+	GetPrivateProfileString(L"JTSettings", L"BlockKeyboardLock", L"TRUE", w, 32, mainIniPath);
+	if (StrEqual(w, L"FALSE") || StrEqual(w, L"false") || StrEqual(w, L"0")) blockKeyboardLock = false;
+	else blockKeyboardLock = true;
 }
 void VLaterInit()
 {
