@@ -7,7 +7,7 @@
   <title>Dzjs Trainer · 开源最强的反电子教室软件</title>
   <link rel="stylesheet" href="assets/fonts/fonts.css?v=1">
   <link rel="stylesheet" href="styles.css?v=13">
-  <link rel="stylesheet" href="motion.css?v=11">
+  <link rel="stylesheet" href="motion.css?v=12">
 </head>
 <body class="home">
   <div class="noise" aria-hidden="true"></div>
@@ -95,7 +95,7 @@
 
     <section id="evidence" class="section wrap">
       <div class="section-intro">
-        <p class="eyebrow"><span></span>v13.4 静态分析 <i>/</i> 六项恶意行为</p>
+        <p class="eyebrow"><span></span>v13.4 静态分析 <i>/</i> 七项恶意行为</p>
         <h2 aria-label="适配全系学生机房管理助手，它就是恶意软件。">适配全系<br><span class="risk-name">学生机房管理助手</span><span class="risk-stamp" aria-hidden="true">病毒!!!</span></h2>
         <p>反编译出来的代码里，普通教学管理软件一辈子用不到的东西一应俱全：看门狗关机、21 条 IFEO 劫持、杀软黑名单、按日期算出来的随机进程名。这和木马病毒已经没有区别，说重一点，它本身就是一款病毒软件。</p>
         <a class="text-link" href="https://github.com/CreeperMPG/jfglzs" target="_blank" rel="noreferrer">查看分析原文 ↗</a>
@@ -109,6 +109,7 @@
           <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L74" target="_blank" rel="noreferrer"><strong>文件删除 <small lang="en">· File Deletion</small></strong><p>黑名单里的进程一启动就被结束，对应的 exe 一并删掉——删的不是它自己的东西，是你机器上的文件。</p></a></li>
           <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L63" target="_blank" rel="noreferrer"><strong>持久化 <small lang="en">· Persistence</small></strong><p>副本藏在 Program Files (x86) 的随机目录，带隐藏和系统属性，任务管理器里看不见；服务、两支 Run 键、按日期算的随机名进程，删掉一份还有备份。</p></a></li>
           <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L70" target="_blank" rel="noreferrer"><strong>系统策略修改 <small lang="en">· Policy Modification</small></strong><p>U 盘直接被停用，改回设置会被它重新改掉；防火墙关闭，CMD 和注册表编辑器一并禁用。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L79" target="_blank" rel="noreferrer"><strong>主页劫持牟利 <small lang="en">· Homepage Hijack</small></strong><p>篡改浏览器主页给自己挣外快，这还算免费无毒吗？改成某 23 开头的浏览器主页导航，一台机器一天几分到几角钱，一个中等规模学校少说 200 台，一个星期给钟鸣带来的收益就已不可估量。按月计，钟鸣至少可收取 200 到 1000 元不正当利益。</p></a></li>
         </ol>
       </div>
     </section>
@@ -510,6 +511,6 @@
   </div>
   <script src="script.js?v=3"></script>
   <script src="assets/story/three-math.min.js"></script>
-  <script src="motion.js?v=11"></script>
+  <script src="motion.js?v=12"></script>
 </body>
 </html>
