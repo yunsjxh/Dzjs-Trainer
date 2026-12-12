@@ -2223,7 +2223,17 @@ void VSwitchLockState(HWND hWnd, bool l) {
 // 在注入前就压上的那种（连广播都没开始）会永远解不开。按线程记深度：这层
 // 调用是同步的，同一个线程进出一次就够。
 __declspec(thread) static int g_kbdUnlockDepth = 0;
-bool VKeyboardUnlockInProgress() { return g_kbdUnlockDepth > 0; }
+// 解锁也可能不是同步的：UnLockLocalInput 要是把活派给别的线程（PostMessage
+// 回自己的 UI 线程之类），真正那条 IOCTL 就不在打过标记的线程里，会被一起
+// 吞掉。所以再加一个全局的放行窗口，从调用开始算 500 毫秒，谁发的都放。
+static volatile LONG g_kbdUnlockUntil = 0;
+bool VKeyboardUnlockInProgress()
+{
+	if (g_kbdUnlockDepth > 0) return true;
+	const LONG until = g_kbdUnlockUntil;
+	if (until == 0) return false;
+	return static_cast<LONG>(GetTickCount() - static_cast<DWORD>(until)) < 0;
+}
 
 void VUnHookKeyBoard() {
 	HMODULE hTDMaster = GetModuleHandle(L"LibTDMaster.dll");
@@ -2231,6 +2241,7 @@ void VUnHookKeyBoard() {
 		fnDoneHook DoneHook = (fnDoneHook)GetProcAddress(hTDMaster, "DoneHook");
 		UnLockLocalInput = (fnUnLockLocalInput)GetProcAddress(hTDMaster, "UnLockLocalInput");
 		++g_kbdUnlockDepth;
+		InterlockedExchange(&g_kbdUnlockUntil, static_cast<LONG>(GetTickCount() + 500));
 		if (UnLockLocalInput) {
 			UnLockLocalInput();
 			VOutPutStatus(L"[V] Unlocked Local Input. ");
