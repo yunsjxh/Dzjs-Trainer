@@ -41,9 +41,88 @@ static void VDeviceNameOf(HANDLE hDevice, WCHAR* out, int cch)
 	InterlockedExchange(&busy, 0);
 }
 
+// 这个句柄是不是 `\Device\TDKeybd`。GetFinalPathNameByHandle 只认文件句柄，
+// 设备句柄它直接失败，所以上面那套名字解析对宿主自己的设备句柄是空的。
+// 这里走 ntdll 的 NtQueryObject(ObjectNameInformation)，拿到的就是对象名。
+// 只查前 32 个不同句柄：个别句柄（管道）上这个调用会阻塞，不能让它进
+// DeviceIoControl 的热路径反复跑；命中结果按句柄记下来，之后直接查表。
+typedef LONG (NTAPI *fnNtQueryObject_t)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+struct VObjectName {
+	USHORT Length;
+	USHORT MaximumLength;
+	PWCHAR Buffer;
+};
+
+static bool VHandleIsTDKeybd(HANDLE hDevice)
+{
+	if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return false;
+	if (hDeviceTDKeybd && hDevice == hDeviceTDKeybd) return true;
+
+	static SRWLOCK lock = SRWLOCK_INIT;
+	static HANDLE seen[32] = {};
+	static bool   verdict[32] = {};
+	static int    seenCount = 0;
+
+	AcquireSRWLockShared(&lock);
+	for (int i = 0; i < seenCount; ++i) {
+		if (seen[i] == hDevice) {
+			const bool known = verdict[i];
+			ReleaseSRWLockShared(&lock);
+			return known;
+		}
+	}
+	ReleaseSRWLockShared(&lock);
+
+	bool found = false;
+	static fnNtQueryObject_t pNtQueryObject = nullptr;
+	if (!pNtQueryObject) {
+		HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+		if (ntdll) pNtQueryObject = reinterpret_cast<fnNtQueryObject_t>(GetProcAddress(ntdll, "NtQueryObject"));
+	}
+	if (pNtQueryObject) {
+		// ObjectNameInformation = 1。返回缓冲是 UNICODE_STRING，名字本体跟在结构后面。
+		BYTE buf[sizeof(VObjectName) + 260 * sizeof(WCHAR)] = {};
+		ULONG needed = 0;
+		if (pNtQueryObject(hDevice, 1, buf, sizeof(buf), &needed) >= 0) {
+			const VObjectName* name = reinterpret_cast<const VObjectName*>(buf);
+			if (name->Buffer && name->Length >= 8) {
+				WCHAR text[64] = {};
+				size_t chars = name->Length / sizeof(WCHAR);
+				if (chars > _countof(text) - 1) chars = _countof(text) - 1;
+				memcpy(text, name->Buffer, chars * sizeof(WCHAR));
+				found = StrStrIW(text, L"TDKeybd") != nullptr;
+			}
+		}
+	}
+
+	AcquireSRWLockExclusive(&lock);
+	if (seenCount < _countof(seen)) {
+		seen[seenCount] = hDevice;
+		verdict[seenCount] = found;
+		++seenCount;
+	}
+	ReleaseSRWLockExclusive(&lock);
+	return found;
+}
+
 BOOL WINAPI hkDeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, LPVOID lpInBuffer, DWORD nInBufferSize, LPVOID lpOutBuffer, DWORD nOutBufferSize, LPDWORD lpBytesReturned,  LPOVERLAPPED lpOverlapped) {
 	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkDeviceIoControl");
+	// 键盘过滤驱动单独一路，跟「拦截极域驱动访问」无关。极域在 TDKeybd 内核里
+	// 设的那面标志，SetWindowsHookEx 和 BlockInput 一概够不着；宿主往往在注入前
+	// 就把设备开了，挡 CreateFile 也来不及。只能让这条 IOCTL 永远改不动它。
+	// 返回成功而不是失败：失败会让宿主反复重试，严重的直接弹框、停广播。
+	if (loaded && blockKeyboardLock && !VKeyboardUnlockInProgress() && VHandleIsTDKeybd(hDevice)) {
+		static volatile LONG kbdIoctlCount = 0;
+		const LONG n = InterlockedIncrement(&kbdIoctlCount);
+		if (n <= 8 || (n % 64) == 0)
+			VRecordBlock(L"DeviceIoControl", L"TDKeybd code=0x%lX swallowed #%ld", dwIoControlCode, n);
+		if (lpOutBuffer && nOutBufferSize) ZeroMemory(lpOutBuffer, nOutBufferSize);
+		if (lpBytesReturned) *lpBytesReturned = 0;
+		SetLastError(ERROR_SUCCESS);
+		return TRUE;
+	}
 	// 只记录：没打开「拦截极域驱动访问」时一律放行。
 	if (!blockDriverAccess) {
 		WCHAR devName[64] = L"-";

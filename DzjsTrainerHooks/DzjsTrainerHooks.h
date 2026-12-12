@@ -64,6 +64,10 @@ void VOpenFuckDrivers();
 void VCloseFuckDrivers();
 
 void VUnHookKeyBoard();
+// 当前线程是不是正在走 VUnHookKeyBoard（借宿主自己的导出解锁）。
+// hkDeviceIoControl 看到它为真就放行 TDKeybd 的 IOCTL，否则我们自己的解锁
+// 会被「吞掉锁键盘 IOCTL」那条规则一起吞掉。
+bool VKeyboardUnlockInProgress();
 
 // 视频流修改控制：设置替换画面参数并启用/禁用截屏拦截
 void VSetVideoStreamModify(int width, int height, HDC hdcMem, bool enable);

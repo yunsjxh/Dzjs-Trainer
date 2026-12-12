@@ -72,6 +72,19 @@ void VReleaseBlockingInputHooks()
 	// 会被下面那三个钩子挡掉（窗口化生效时它们不再照办）。
 	if (faClipCursor) faClipCursor(NULL);
 	if (faBlockInput) faBlockInput(FALSE);
+	// 用户态这边摘干净了，内核里可能还压着一层：极域锁键盘靠 TDKeybd 过滤驱动，
+	// 钩子拆光了键照样进不来。借它自己的导出解一次（老项目里叫 ukt 的那条路）。
+	// 节流两秒 —— 这是宿主线程里调宿主自己的函数，每个窗口都调一遍没必要，
+	// 它要是内部发消息，调太勤会把线程拖住。
+	if (blockKeyboardLock) {
+		static volatile LONG lastUnlock = 0;
+		const DWORD now = GetTickCount();
+		const LONG last = lastUnlock;
+		if (last == 0 || now - static_cast<DWORD>(last) >= 2000) {
+			lastUnlock = static_cast<LONG>(now);
+			VUnHookKeyBoard();
+		}
+	}
 	if (n) VDebugLog(L"input hooks released n=%d", n);
 }
 
@@ -126,20 +139,25 @@ static HHOOK SetWindowsHookExImpl(int idHook, HOOKPROC lpfn, HINSTANCE hmod, DWO
 		VDebugLog(L"%s call index=%ld idHook=%d callback=%p module=%p thread=%lu loaded=%d",
 			name, logIndex, idHook, lpfn, hmod, dwThreadId, loaded);
 
+	// 键盘锁单独一路，挡在所有分支之前。三条理由：
+	//   · 极域锁键盘不必有广播窗口 —— 教师端单独下一条锁定命令时
+	//     VIsWindowedActive() 是假的，挂在这个判据下面等于没拦；
+	//   · allowControl 的语义是「教师能远程操作这台机器」，不是「把键盘焊死」；
+	//   · allowControl 关着走的是转发钩子那条路，宿主的回调照样能把键吞掉，
+	//     所以判断得放在它前面。
+	// 返回假句柄而不是 FALSE：有些产品把安装失败当致命错误，直接弹框或者停广播。
+	if (loaded && blockKeyboardLock && (idHook == WH_KEYBOARD || idHook == WH_KEYBOARD_LL)) {
+		VRecordBlock(L"SetWindowsHookEx", L"keyboard lock blocked idHook=%d", idHook);
+		if (logIndex <= 20)
+			VDebugLog(L"%s rejected reason=keyboard-lock idHook=%d allowControl=%d windowed=%d",
+				name, idHook, allowControl ? 1 : 0, VIsWindowedActive() ? 1 : 0);
+		return (HHOOK)1;
+	}
+
 	// 只记录：允许教师控制（默认）时不接管极域的输入钩子，原样放行。
 	if (allowControl) {
 		VRecordHook(name, L"idHook=%d module=%p thread=%lu", idHook, hmod, dwThreadId);
 		if (loaded && VIsInputBlockHook(idHook)) {
-			// 键盘单独一路，跟「允许教师控制」无关。极域锁键盘不必有广播窗口 ——
-			// 教师端可以单独下一条锁定命令，那种时候 VIsWindowedActive() 是假的，
-			// 下面那条判据一条都不成立，键盘就被吃干净了。何况锁键盘也不属于
-			// 「控制」：它让整台机器没法用，跟远程操作是两回事。
-			if (blockKeyboardLock && (idHook == WH_KEYBOARD || idHook == WH_KEYBOARD_LL)) {
-				VRecordBlock(L"SetWindowsHookEx", L"keyboard lock blocked idHook=%d", idHook);
-				VDebugLog(L"%s rejected reason=keyboard-lock idHook=%d allowControl=%d windowed=%d",
-					name, idHook, allowControl ? 1 : 0, VIsWindowedActive() ? 1 : 0);
-				return (HHOOK)1;
-			}
 			// 窗口化已经生效：这几个钩子挂上去就是替宿主把键鼠全吃掉，用户的桌面和
 			// 任务栏永远拿不到焦点。不装，给个假句柄让它继续跑 —— 返回 FALSE 有些
 			// 产品会当成致命错误，直接弹错误框或者停掉广播。

@@ -2218,11 +2218,19 @@ void VSwitchLockState(HWND hWnd, bool l) {
 		}
 	}
 }
+// 我们自己发起的解锁要放行到驱动。UnLockLocalInput 内部多半也在往 TDKeybd
+// 发 IOCTL，要是被 hkDeviceIoControl 一起吞掉，这次解锁就成了空转 —— 键盘锁
+// 在注入前就压上的那种（连广播都没开始）会永远解不开。按线程记深度：这层
+// 调用是同步的，同一个线程进出一次就够。
+__declspec(thread) static int g_kbdUnlockDepth = 0;
+bool VKeyboardUnlockInProgress() { return g_kbdUnlockDepth > 0; }
+
 void VUnHookKeyBoard() {
 	HMODULE hTDMaster = GetModuleHandle(L"LibTDMaster.dll");
 	if (hTDMaster) {
 		fnDoneHook DoneHook = (fnDoneHook)GetProcAddress(hTDMaster, "DoneHook");
 		UnLockLocalInput = (fnUnLockLocalInput)GetProcAddress(hTDMaster, "UnLockLocalInput");
+		++g_kbdUnlockDepth;
 		if (UnLockLocalInput) {
 			UnLockLocalInput();
 			VOutPutStatus(L"[V] Unlocked Local Input. ");
@@ -2231,6 +2239,7 @@ void VUnHookKeyBoard() {
 			DoneHook();
 			VOutPutStatus(L"[V] Forece call DoneHook .");
 		}
+		--g_kbdUnlockDepth;
 	}
 }
 void VGetStudentainVersion() 
