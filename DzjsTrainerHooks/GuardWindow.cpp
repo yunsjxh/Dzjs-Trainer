@@ -899,7 +899,23 @@ static bool VEduShouldWindow(HWND hWnd, int cx, int cy, bool willShow = false)
 	// 「请求铺满整个屏幕」，答完还被改小，四周重新露出黑边。
 	if (VEduIsTrainerWindow(hWnd)) return false;
 	if (!VEduCoversMonitor(hWnd, cx, cy)) return false;
-	if (!IsWindowVisible(hWnd) && !willShow) return false;
+	// 窗口还藏着、这一次也不打算显示。
+	//
+	// 这条原来一律放行，理由是「摆尺寸那一步不好问」。可那个理由只对询问模式成立，
+	// 而询问默认是关的 —— 放行的结果是宿主窗口**真的变成了整屏尺寸**（只是还没
+	// 露脸）。电子教室的键鼠封锁多半就挂在「广播窗口铺满整屏」这个状态上：它按
+	// 整屏摆好、把键鼠锁上，我们才在 show 之前把它缩成 70%。窗口是窗口化了，锁
+	// 已经压上了 —— 用户看到的正是「画面是小窗，键盘还是死的」。
+	//
+	// 只对**广播窗口**这么干，看标题（广播/演示/共享）。黑屏、遮罩那类窗口本来就
+	// 得铺满整屏，把它改小等于把锁屏改成一块小白板；别人的普通窗口也不该在没露脸
+	// 的时候被我们动尺寸。认不出标题的照旧放行，show 那一步还有补刀。
+	// 极域那条老路就是这么绕开的：请求在执行前就被改写（早期版本直接吞掉不执行），
+	// 窗口从头到尾没到过整屏，它那套全屏封锁根本没机会跑。
+	if (!IsWindowVisible(hWnd) && !willShow) {
+		if (askFullScreen) return false;
+		return VIsWindowGb(hWnd);
+	}
 	// 已经在问：别叠第二层框，也别放行 —— 宿主这时候还会把广播窗口撑满、置顶，
 	// 放行就等于让广播层盖到框上面。直接按窗口摆好，等这一轮答完再说。
 	if (g_eduAsking) return true;
@@ -4312,12 +4328,20 @@ void VEduSampleTrackedWindows()
 		++count;
 	}
 	ReleaseSRWLockShared(&g_eduWinLock);
+	// 「刚才还有窗口」要跨调用记住：只有从有到无的那一跳才开键盘的放行窗口。
+	static bool wasActive = false;
 	if (count == 0) {
 		// 一个跟踪窗口都不剩了，那块垫片没有要补的洞：收掉，不然桌面被宿主藏起来
 		// 的时候屏幕上只剩一张旧壁纸，图标一个都看不见。
 		VEduHideBackdrop();
+		// 广播收完了。刚才一直在拦 TDKeybd 的锁键盘 IOCTL，宿主收尾要发的那条
+		// 解锁也在里面 —— 现在放行一阵，让它走完；否则键盘会一直锁到下次广播。
+		// 只在「刚才还有窗口」的那一跳做，避免整段时间都关着这道防线。
+		if (wasActive) VKeyboardRelax(8000);
+		wasActive = false;
 		return;
 	}
+	wasActive = true;
 
 	for (int i = 0; i < count; ++i) {
 		// 单个窗口出事不该中断整趟巡查，更不能把宿主带走：每个窗口单独兜一次。

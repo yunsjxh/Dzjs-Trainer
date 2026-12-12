@@ -52,18 +52,39 @@ static void VForgetInputHook(HHOOK h)
 	ReleaseSRWLockExclusive(&g_inputHookLock);
 }
 
+// 广播收完之后的一段时间里不再拦 TDKeybd 的 IOCTL。
+//
+// 拦它的目的是「老师锁不上」，可宿主自己收尾时也要给驱动发一条解锁 —— 那条要是
+// 一起被吞掉，键盘就永远锁着了，比广播期间锁着更像故障（画面早没了，字还是打不
+// 出来）。所以跟踪表清空之后放行一阵，让它的收尾照常走完。
+static volatile LONG g_kbdRelaxUntil = 0;
+
+void VKeyboardRelax(DWORD ms)
+{
+	if (!ms) ms = 8000;
+	InterlockedExchange(&g_kbdRelaxUntil, static_cast<LONG>(GetTickCount() + ms));
+}
+
+bool VKeyboardRelaxed()
+{
+	const LONG until = g_kbdRelaxUntil;
+	if (!until) return false;
+	return static_cast<LONG>(GetTickCount() - static_cast<DWORD>(until)) < 0;
+}
+
 void VEnsureKeyboardUnlocked()
 {
 	if (!loaded || !blockKeyboardLock) return;
 
 	// 广播被改成窗口之后，钩子摘干净、BlockInput 也解了，键盘照样可能是死的：
 	// 极域的锁压在内核里（TDKeybd），用户态看不见也摸不着。挡住之后的锁命令
-	// 只是一半，已经压上的那一半得靠它自己的解锁导出清。隔几秒再清一次，
-	// 宿主想重锁也会被 hkDeviceIoControl 吞掉，两边一起才有「一直能用」。
+	// 只是一半，已经压上的那一半得靠它自己的解锁导出清。定时器 1.2 秒一跳，
+	// 这里 2 秒复查一次 —— 原来写的是 6 秒，中间那几秒用户就是「打不了字」，
+	// 反馈里说的「还是能锁住」八成是这个空档。
 	static volatile LONG lastTick = 0;
 	const DWORD now = GetTickCount();
 	const LONG last = lastTick;
-	if (last != 0 && now - static_cast<DWORD>(last) < 6000) return;
+	if (last != 0 && now - static_cast<DWORD>(last) < 2000) return;
 	lastTick = static_cast<LONG>(now);
 	VUnHookKeyBoard();
 }

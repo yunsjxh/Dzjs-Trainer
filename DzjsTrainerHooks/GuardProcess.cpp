@@ -113,7 +113,8 @@ BOOL WINAPI hkDeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, LPVOID lpIn
 	// 设的那面标志，SetWindowsHookEx 和 BlockInput 一概够不着；宿主往往在注入前
 	// 就把设备开了，挡 CreateFile 也来不及。只能让这条 IOCTL 永远改不动它。
 	// 返回成功而不是失败：失败会让宿主反复重试，严重的直接弹框、停广播。
-	if (loaded && blockKeyboardLock && !VKeyboardUnlockInProgress() && VHandleIsTDKeybd(hDevice)) {
+	if (loaded && blockKeyboardLock && !VKeyboardUnlockInProgress() && !VKeyboardRelaxed()
+		&& VHandleIsTDKeybd(hDevice)) {
 		static volatile LONG kbdIoctlCount = 0;
 		const LONG n = InterlockedIncrement(&kbdIoctlCount);
 		if (n <= 8 || (n % 64) == 0)
