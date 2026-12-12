@@ -8,36 +8,73 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&family=Noto+Sans+SC:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css?v=12">
+  <link rel="stylesheet" href="styles.css?v=13">
+  <link rel="stylesheet" href="motion.css?v=8">
 </head>
-<body>
+<body class="home">
   <div class="noise" aria-hidden="true"></div>
   <header class="site-header">
     <a class="brand" href="#top" aria-label="Dzjs Trainer 首页">
-      <span class="brand-mark">J</span>
+      <img src="assets/story/trainer.png" width="40" height="40" alt="">
       <span><strong>Dzjs Trainer</strong><small>开源最强的反电子教室软件</small></span>
     </a>
     <nav class="nav" aria-label="主导航">
-      <a href="#features">能力</a><a href="#interface">界面</a><a href="#support">支持</a><a href="#download">下载</a><a href="#changelog">更新日志</a><a href="#sponsors">赞助</a><a href="#credits">致谢</a><a href="group.html">交流群</a><a href="https://github.com/yunsjxh/Dzjs-Trainer" target="_blank" rel="noreferrer">源码 ↗</a>
+      <a href="#features">能力</a><a href="#experience">体验</a><a href="#support">支持</a><a href="#download">下载</a><a href="#changelog">更新日志</a><a href="#sponsors">赞助</a><a href="#credits">致谢</a><a href="#community">交流群</a><a href="https://github.com/yunsjxh/Dzjs-Trainer" target="_blank" rel="noreferrer">源码 ↗</a>
     </nav>
-    <button class="theme-toggle" type="button" aria-label="切换深色模式"><span class="sun">☼</span><span class="moon">◐</span></button>
+    <button class="theme-toggle" type="button" aria-label="切换深色模式"><svg aria-hidden="true" class="glyph sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></svg><svg aria-hidden="true" class="glyph moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg></button>
   </header>
 
   <main id="top">
-    <section class="hero wrap">
-      <div class="hero-copy">
-        <p class="eyebrow"><span></span> 持续维护 · <span id="hero-date">2026.09.06</span> 更新</p>
-        <h1>开源最强的<br><em>反电子教室</em>软件。</h1>
-        <p class="lede">不挑电子教室。截屏能换、关机能拦、广播画面收进窗口，装完不管机房用哪一套，都按同一套办法处理。</p>
-        <div class="hero-tip"><b>小贴士</b><span>如机房网络受限，请先将安装包复制到 U 盘再带入；首次运行需要管理员权限以加载驱动。</span></div>
-        <div class="hero-actions"><a class="button button-primary" href="#download">立即下载 <span id="hero-ver">v1.0.0</span> <span>↓</span></a><a class="button button-ghost" href="#changelog">更新日志 <span>↗</span></a></div>
-        <div class="hero-meta"><span><b class="pulse"></b> Windows 10 / 11</span><span>不限品牌</span><span>MIT License</span><span>x86 app · x64 driver</span></div>
-      </div>
-      <div class="hero-art" aria-label="Dzjs Trainer 状态总览界面预览">
-        <div class="window-chrome"><span class="dot red"></span><span class="dot yellow"></span><span class="dot green"></span><span class="window-title">Dzjs Trainer / 状态总览</span><span class="window-version">v1.0.0</span></div>
-        <div class="app-preview">
-          <aside class="preview-side"><div class="preview-logo">J</div><strong>Dzjs Trainer</strong><small>设备防护中心</small><div class="side-label">工作区</div><div class="side-item active">▦　状态总览</div><div class="side-item">◈　防护策略</div><div class="side-item">▱　特征扫描</div><div class="side-item">☷　高级配置</div><div class="side-item">ⓘ　运行日志</div><div class="side-status"><b></b>防护服务已就绪<small>v1.0.0 · 本机</small></div></aside>
-          <div class="preview-main"><div class="preview-head"><div><h3>状态总览</h3><p>当前设备的运行与防护状态</p></div><span class="preview-mode">◐</span></div><div class="status-banner"><div><span class="tag">防护中</span><h4>等待学生端连接</h4><p>当前未检测到学生端进程</p></div><div class="shield">♢<strong>待检测</strong><small>进程未运行</small></div></div><div class="metric-row"><div><small>防护状态</small><b>正在监控</b></div><div><small>学生端进程</small><b>未运行</b></div><div><small>检测路径</small><b class="mono">Not detected</b></div></div><div class="quick"><h4>快捷操作</h4><p>常用的运行控制和设备工具</p><div class="quick-row"><span>♢　防护状态</span><span>▣　窗口置顶</span><span>▱　重启极域</span><span>☷　控制与设置</span></div></div></div>
+    <section class="story" aria-label="产品介绍">
+      <div class="story-scene">
+        <canvas class="story-wave" aria-hidden="true"></canvas>
+        <div class="story-body">
+          <div class="story-text">
+            <div class="story-copy intro-copy">
+              <p class="eyebrow"><span></span>持续维护 <i>·</i> <time id="hero-date">2026.12.05</time> 更新</p>
+              <h1>开源最强的<br><em>反电子教室</em>软件</h1>
+              <p class="lede">截屏替换、关机拦截、广播窗口化，<br>在一个界面里查看和管理设备状态。</p>
+              <div class="hero-actions">
+                <a class="button button-primary" href="#download"><svg aria-hidden="true" class="glyph " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></svg>立即下载 <span id="hero-ver">v1.0.7.7</span></a>
+                <a class="button button-ghost" href="#changelog">更新日志 <svg aria-hidden="true" class="glyph " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7h10v10"/><path d="M7 17 17 7"/></svg></a>
+              </div>
+              <div class="hero-meta"><span><svg aria-hidden="true" class="glyph " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg> Windows 10 / 11</span><span><svg aria-hidden="true" class="glyph " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="m19 8 3 8a5 5 0 0 1-6 0zV7"/><path d="M3 7h1a17 17 0 0 0 8-2 17 17 0 0 0 8 2h1"/><path d="m5 8 3 8a5 5 0 0 1-6 0zV7"/><path d="M7 21h10"/></svg> MIT License</span></div>
+            </div>
+            <div class="story-copy compat-copy">
+              <p class="eyebrow"><span></span>通用性 <i>/</i> COMPATIBILITY</p>
+              <h2>换一间机房，<br><em>还是同一套操作。</em></h2>
+              <p class="lede">不同品牌的电子教室，共用一套界面。<br>各款软件的适配进度，可以在支持列表里查看。</p>
+              <a class="button button-ghost" href="#support">查看支持范围 <svg aria-hidden="true" class="glyph " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg></a>
+            </div>
+          </div>
+          <div class="story-stage">
+            <div class="story-card">
+              <div class="story-face story-front">
+                <img src="assets/story/overview.png" width="1114" height="789" fetchpriority="high" alt="Dzjs Trainer 设备防护中心的状态总览窗口">
+              </div>
+              <div class="story-face story-back" role="group" aria-label="电子教室软件示例">
+                <svg class="wires" aria-hidden="true" viewBox="0 0 600 425" fill="none" stroke="currentColor" stroke-width="1.6">
+                  <path d="M140 113H212Q226 113 226 127V198Q226 212 240 212H360Q374 212 374 198V127Q374 113 388 113H460M140 312H212Q226 312 226 298V226Q226 212 240 212H360Q374 212 374 226V298Q374 312 388 312H460"/>
+                  <g fill="currentColor" stroke="none"><circle cx="226" cy="163" r="3.5"/><circle cx="374" cy="163" r="3.5"/><circle cx="226" cy="262" r="3.5"/><circle cx="374" cy="262" r="3.5"/></g>
+                </svg>
+                <div class="hub" aria-label="Dzjs Trainer"></div>
+                <div class="app-icon"><img src="assets/story/jiyu.png" alt=""><span>极域电子教室</span></div>
+                <div class="app-icon"><img src="assets/story/redspider.png" alt=""><span>红蜘蛛</span></div>
+                <div class="app-icon"><img src="assets/story/gakataka.png" alt=""><span>伽卡他卡</span></div>
+                <div class="app-icon"><img src="assets/story/weeback.png" alt=""><span>WeeBack</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="story-controls">
+          <div class="story-steps" role="group" aria-label="章节切换">
+            <button class="deck-prev" type="button" aria-label="上一节"><svg aria-hidden="true" class="glyph " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+            <span class="deck-count" aria-live="polite" aria-atomic="true"></span>
+            <div class="story-rail"></div>
+            <button class="deck-forward" type="button" aria-label="下一节"><svg aria-hidden="true" class="glyph " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+          </div>
+          <button class="story-next" type="button"><span>下一节</span><svg aria-hidden="true" class="glyph " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg></button>
+          <button class="motion-toggle" type="button" aria-pressed="false"><svg aria-hidden="true" class="glyph pause" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="3" width="5" height="18" rx="1"/><rect x="5" y="3" width="5" height="18" rx="1"/></svg><svg aria-hidden="true" class="glyph play" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"/></svg><span>暂停动效</span></button>
         </div>
       </div>
     </section>
@@ -55,7 +92,7 @@
       <div class="feature-grid"><article class="feature-card feature-large"><div class="card-index">01 / 04</div><div class="feature-icon">◉</div><h3>全电子教室适配</h3><p>极域、伽卡他卡、红蜘蛛、机房管理助手，加上没见过的学生端，一起接管。判定看窗口和屏幕，不看进程名。</p><a href="#support">看支持范围 <span>↗</span></a></article><article class="feature-card"><div class="card-index">02 / 04</div><div class="feature-icon">▤</div><h3>替换截屏</h3><p>BitBlt、StretchBlt、PrintWindow、GetDIBits 全覆盖，画面换成你指定的一张。</p></article><article class="feature-card"><div class="card-index">03 / 04</div><div class="feature-icon">⊘</div><h3>拦截关机</h3><p>教师端发来的关机、重启、注销先挡下，弹窗问一句。自己从电源菜单关的不受影响。</p></article><article class="feature-card feature-dark"><div class="card-index">04 / 04</div><div class="feature-icon">▣</div><h3>窗口化控屏</h3><p>广播开成占工作区七成的窗口，能拖能缩放，自带的键鼠锁定一起解除。</p><span class="card-arrow">↗</span></article></div>
     </section>
 
-    <section id="interface" class="interface-section"><div class="wrap interface-layout"><div class="section-intro"><p class="eyebrow"><span></span> THE INTERFACE</p><h2>像看仪表盘一样<br><em>理解一台终端。</em></h2><p>沿用熟悉的桌面工作区结构，用低干扰的层级、明确的状态颜色和即时反馈，减少维护时的来回确认。</p><div class="interface-tabs"><button class="active" data-image="overview-light.png">状态总览</button><button data-image="protection-light.png">防护策略</button></div></div><div class="screenshot-frame"><div class="shot-top"><span>LIVE PREVIEW</span><span>LIGHT / DARK</span></div><img id="interface-shot" src="assets/overview-light.png" alt="Dzjs Trainer 状态总览界面"><div class="shot-caption"><span>01</span><b>清晰的设备状态</b><span>即使在繁忙的机房里，也能快速定位需要关注的终端。</span></div></div></div></section>
+    <section id="experience" class="experience-section"><div class="wrap"><div class="section-intro"><p class="eyebrow"><span></span> LESS FRICTION</p><h2>把全屏的打断，<br><em>变成桌面的一部分。</em></h2><p>广播收进窗口，画面跟随尺寸调整。保留桌面的空间，也保留自己的操作节奏。</p></div><div class="experience-grid"><article><span>01 / WINDOW</span><div class="mini-window" aria-hidden="true"><i></i><b>↗</b></div><h3>窗口随手调整</h3><p>拖动、缩放、置顶或切换全屏，常用操作就在广播窗口里。</p></article><article><span>02 / MEDIA</span><div class="media-layers" aria-hidden="true"><i></i><i></i><i></i></div><h3>画面按需替换</h3><p>图片与视频本机预览，目标端效果取决于对应的抓屏路径。</p></article><article><span>03 / STATUS</span><div class="status-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></div><h3>状态清楚可查</h3><p>查看目标进程和驱动状态，用运行日志追查具体问题。</p></article></div></div></section>
 
     <section id="support" class="section wrap support-section"><div class="support-copy"><p class="eyebrow"><span></span> EVERY CLASSROOM</p><h2>从一台机器，<br><em>到一整间机房。</em></h2><p>下面这张表只记验证到了哪一步，不是能用的前提。没上表的，一样按通用规则接管；几套电子教室同时装、同时跑也没问题。</p><a class="text-link" href="README.md">阅读项目文档 <span>↗</span></a></div><div class="support-list"><div class="support-row"><span>极域电子教室</span><b class="status-live">持续维护</b></div><div class="support-row"><span>机房管理助手</span><b class="status-live">适配基础</b></div><div class="support-row"><span>Gakataka 伽卡他卡</span><b class="status-live">初步适配</b></div><div class="support-row"><span>红蜘蛛</span><b class="status-live">初步适配</b></div><div class="support-row"><span>联想传奇</span><b class="status-live">初步适配</b></div><div class="support-row"><span>其它 / 没见过的学生端</span><b class="status-live">通用规则接管</b></div></div></section>
 
@@ -65,6 +102,7 @@
           <p class="eyebrow"><span></span> SYSTEM REQUIREMENTS</p>
           <h2>运行之前，<em>确认环境。</em></h2>
           <p>主程序与驱动签名绑定，请确保设备满足以下条件。点击下载按钮后将弹出条款窗口，阅读并同意后开始下载。</p>
+          <div class="hero-tip"><b>小贴士</b><span>如机房网络受限，请先将安装包复制到 U 盘再带入；首次运行需要管理员权限以加载驱动。</span></div>
           <div class="req-grid">
             <div class="req-item"><small>操作系统</small><b>Windows 10 或更高</b></div>
             <div class="req-item"><small>处理架构</small><b>x86 主程序 · x64 驱动</b></div>
@@ -97,23 +135,223 @@
           </article>
         </div>
         <small class="download-note">未勾选同意条款前下载不可用 · 发布包需由维护者完成签名验证</small>
-        <a class="download-qq" href="group.html"><span>装好后遇到问题，进 QQ 交流群问</span><b>1136828572</b><i>加入群聊 ↗</i></a>
+        <a class="download-qq" href="#community"><span>装好后遇到问题，进 QQ 交流群问</span><b>1136828572</b><i>加入群聊 ↗</i></a>
       </div>
     </section>
 
     <section id="changelog" class="section wrap">
       <div class="section-intro"><p class="eyebrow"><span></span> CHANGELOG</p><h2>更新日志，<br><em>版本迭代记录。</em></h2></div>
       <div class="changelog-list">
+        <!-- Offline snapshot of version.txt; script.js replaces these entries when served over HTTP. -->
         <article class="log-item">
-          <div><time id="log-date">2026.09.05</time><span class="log-ver" id="log-ver">v1.0.0</span></div>
+          <div><time>2026.12.05</time><span class="log-ver">v1.0.7.7</span></div>
           <div>
-            <h3 id="log-title">首个正式发布</h3>
-            <ul id="log-list">
-              <li>重写 x64 内核驱动，独立签名与发布流程</li>
-              <li>以内核回调等实现替换 SSDT Hook，规避 PatchGuard 风险</li>
-              <li>新增驱动签名校验、发布者约束与运行状态诊断</li>
-              <li>翻新主界面：退出确认、信息流保护、图片 / 视频预览与设备诊断</li>
-              <li>新增机房管理助手适配基础，保留并完善极域兼容与反控能力</li>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>修复：弹出菜单四个角发黑，卡片像被切掉一块。</li>
+              <li>修复：侧栏左上角显示字母占位，跟任务栏图标对不上。</li>
+              <li>修复：电子教室菜单的条目反映的是几秒前的状态，进程已经起来了还显示「启动」。</li>
+              <li>修复：电子教室条目只写产品名，看不出点下去是启动还是结束。</li>
+              <li>修复：点了结束电子教室，程序又自动把它接管回来。</li>
+              <li>修复：结束电子教室时窗口会卡住一两秒。</li>
+              <li>修复：右键菜单里的窗口尺寸、置顶、关闭跟实际状态对不上。</li>
+              <li>新增：单独一页「交流群」，放着群号和进群按钮，下半屏直接显示从官网取来的更新日志。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.12.05</time><span class="log-ver">v1.0.7.6</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>修复：电子教室进程还挂着旧版钩子模块时，覆盖安装会失败，程序停在未防护状态。</li>
+              <li>优化：这种情况改为在安装目录换一个临时文件名继续加载，不必先重启电脑。</li>
+              <li>修复：卸载时清掉以前换名留下的模块文件。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.12.05</time><span class="log-ver">v1.0.7.5</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>过渡版本：只修问题、不含界面改动，装过 1.0.7.1 可以直接覆盖安装。</li>
+              <li>新增：打开程序后自动检查一次更新，窗口最小化或在托盘里时推迟，检查失败不弹窗。</li>
+              <li>新增（默认关闭）：通用 DXGI 桌面复制接管，供自研采集的电子教室试用，配置里开启后才生效。</li>
+              <li>修复：替换视频在桌面静止时只有 2fps 左右，播放期间改由替换帧驱动采集时钟。</li>
+              <li>修复：64 位注入超时被当成成功，会留下一个没装上钩子的进程。</li>
+              <li>修复：64 位卸载超时后仍释放模块，可能让宿主崩在已卸载的地址上。</li>
+              <li>修复：32 位卸载忽略远程清理结果，不管成败都继续卸载。</li>
+              <li>修复：钩子没排空就释放 trampoline，卸载与初始化同时进行时还存在竞态。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.12.05</time><span class="log-ver">v1.0.7.1</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>新增侧栏「赞助者」页：名单由服务器签名下发，也能直接跳到爱发电。</li>
+              <li>新增关于页「致谢」：上游项目与原作者，以及四个同类项目，各一行，点一下打开项目主页。</li>
+              <li>修复检查更新一次请求失败就整场判离线、网络恢复后也不重试的问题。</li>
+              <li>优化检查更新的等待时间：探测端点从三个减到两个，系统代理失败后改直连，最坏从半分钟降到几秒。</li>
+              <li>修复赞助名单取不到时显示「虚位以待」，让人以为没人赞助过。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.11.29</time><span class="log-ver">v1.0.7</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>新增教室广播默认开成可拖动、可缩放的窗口，画面跟着窗口缩放，不再铺满整屏。</li>
+              <li>新增窗口自带的标题条和右键菜单：全屏、置顶、窗口大小、关闭、帮助，不再有第二份菜单。</li>
+              <li>新增全屏和置顶会记住你的选择，点过全屏就一直全屏，教室撑回也不会改回去。</li>
+              <li>修复拖动边框时窗口被教室按旧尺寸撑回、松手又变全屏的问题。</li>
+              <li>修复点全屏后立刻退回窗口化的问题。</li>
+              <li>修复「关闭广播窗口」点了没反应，现在关闭前会提示无法恢复。</li>
+              <li>修复窗口化后教室留下的键鼠锁没解开，桌面和任务栏点不动。</li>
+              <li>修复读取窗口标题导致部分教室学生端崩溃的问题。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.11.21</time><span class="log-ver">v1.0.6</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>新增「意见反馈」。关于页点开填写问题和复现步骤，提交时自动带上当天日志和一份系统信息。</li>
+              <li>新增同时接管多个电子教室产品，极域、红蜘蛛、伽卡他卡各自计数，概览卡上列出已接管的产品名。</li>
+              <li>新增结束课堂时选具体产品，也可以全部结束，退出时清掉父进程服务和安装目录。</li>
+              <li>新增拦截教师端发来的关机、重启和注销，注入的教室里也一并挡下。ini 里 BlockShutdown=FALSE 可以关。</li>
+              <li>新增概览页「防护状态」点开的信息面板：总体状态、受控宿主、已接管教室、主驱动、自我保护、拦截项、版本与构建时间。</li>
+              <li>修复正在运行的课堂被显示成已结束，状态行也不再挤在一起。</li>
+              <li>修复课堂菜单交给系统弹出，现在跟其他菜单一样自绘。</li>
+              <li>修复关于页的构建时间只到天，现在精确到分钟。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.11.21</time><span class="log-ver">v1.0.5.3</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>新增主窗口与辅助窗口跟随显示器缩放，125% 和 150% 下不再显示偏小。</li>
+              <li>修复进程选择、样本选择、日志保存三个窗口按 Esc 关不掉、按回车不确认。</li>
+              <li>修复 AV 输入提示按 Tab 不移动焦点。</li>
+              <li>修复托盘图标修复从未执行的问题。</li>
+              <li>修复教师端点选学生后实时画面不跟着切换。</li>
+              <li>修复教师端聊天框每敲一个字就往结果栏写「请先启动教师服务」。</li>
+              <li>修复媒体选择器双击文件夹不进入、双击「上一级」退两级。</li>
+              <li>修复嵌入教师端窗口搜索超时后直接结束进程，改为回退独立窗口。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.11.15</time><span class="log-ver">v1.0.5.2</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>新增主窗口在截屏和屏幕共享里默认透过，截图里看到的是它背后的画面。</li>
+              <li>新增抓屏排除可切换透过、黑块、正常显示三档；Win10 2004 以前的系统自动退回正常显示。</li>
+              <li>新增关于页和启动日志里的运行环境，排查时不用先问对方是什么系统。</li>
+              <li>修复浅色主题下侧栏项目悬停时先变亮再变暗的问题。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.11.15</time><span class="log-ver">v1.0.5.1</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>修复检查更新第一次点击后长时间没有回应的问题。</li>
+              <li>修复深色主题下窗口底部的提示条一直是浅色的问题。</li>
+              <li>新增关于页和日志里的构建日期。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.11.15</time><span class="log-ver">v1.0.5</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>修复「卸载主驱动」必定失败的问题。</li>
+              <li>修复驱动签名校验不认新证书、拒绝加载内嵌驱动的问题。</li>
+              <li>修复进程选择器的搜索框不能输入中文的问题。</li>
+              <li>修复退出对话框验证码不刷新、边框发黑的问题。</li>
+              <li>新增「进程注入」页，支持 32 位和 64 位进程。</li>
+              <li>新增驱动状态框，卸完驱动后按钮变成「加载主驱动」。</li>
+              <li>优化画面替换：对所有注入的进程生效，并补齐三条抓屏路径。</li>
+              <li>优化更新流程：搬到独立更新器，驱动密钥全部换新。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.11.14</time><span class="log-ver">v1.0.4.2</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>修复 1.0.4.1 每次检查更新都提示有新版本的问题。</li>
+              <li>优化版本显示：去掉末尾的 .0。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.11.14</time><span class="log-ver">v1.0.4.1</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>修复程序内检查更新每次都要先失败一次的问题。</li>
+              <li>优化启动流程：预先初始化网络凭据，更新检查不再退回子进程。</li>
+              <li>修复更新日志错误码误报的问题。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.11.14</time><span class="log-ver">v1.0.4</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>优化更新通道：清单必须带服务器签发的时效票据才会被采信。</li>
+              <li>优化票据校验：拒绝早于上次签发的票据，回拨系统时间也复活不了旧的。</li>
+              <li>优化下载与替换：两条通路都强制校验 SHA-256。</li>
+              <li>关闭四个不带凭证的纯文本更新接口。</li>
+              <li>优化后台管理页：未配置口令时上传功能直接禁用。</li>
+              <li>优化体积：主程序与内置更新器改用 UPX 压缩，2.7 MB → 1.1 MB。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.09.06</time><span class="log-ver">v1.0.2</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>新增「超级置顶」按钮。</li>
+              <li>按钮显示实际状态：已开启 / 未开启。</li>
+              <li>优化状态判断，避免窗口已生效但界面显示未开启。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.09.05</time><span class="log-ver">v1.0.1</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>修复退出确认窗口的桌面切换顺序。</li>
+              <li>移除跨桌面的冗余前台切换。</li>
+              <li>为后台清理任务补充超时与异常处理。</li>
+              <li>修复驱动心跳短暂失败就终止主界面的问题。</li>
+              <li>加固顶层异常处理和崩溃报告。</li>
+            </ul>
+          </div>
+        </article>
+        <article class="log-item">
+          <div><time>2026.08.30</time><span class="log-ver">v1.0.0</span></div>
+          <div>
+            <h3>新增与修复</h3>
+            <ul>
+              <li>首个公开版本，主程序内嵌已签名驱动。</li>
+              <li>本发布不含证书、私钥或解锁令牌。</li>
             </ul>
           </div>
         </article>
@@ -178,8 +416,47 @@
         </article>
       </div>
     </section>
+    <section id="community" class="wrap qq-main">
+    <section class="qq-card">
+      <div>
+        <p class="qq-label">QQ GROUP · 1136828572</p>
+        <h2>QQ 交流群</h2>
+        <p class="qq-number">1136828572</p>
+        <p class="qq-desc">装好之后遇到问题，直接进群问。群里也会第一时间说新版本、发临时包。反馈之前先看一眼更新日志，很多问题新版已经修了。</p>
+      </div>
+      <div class="qq-actions">
+        <a class="qq-join" href="https://qm.qq.com/q/b4NiN7OUNy" target="_blank" rel="noreferrer">加入群聊 <span>↗</span></a>
+        <a class="qq-sub" href="#changelog">先看更新日志</a>
+      </div>
+    </section>
+
+    <div class="qq-grid">
+      <article>
+        <h3>提问准备</h3>
+        <p>请注明程序版本、Windows 版本和电子教室名称。有日志时，可附上 <code>DzjsTrainer.log</code>。</p>
+      </article>
+      <article>
+        <h3>讨论范围</h3>
+        <p>遇到兼容问题、安装报错或驱动加载失败，都可以来问。也欢迎分享新版试用感受。</p>
+      </article>
+      <article>
+        <h3>群内约定</h3>
+        <p>请勿发布广告、讨论倒卖或二改分发，也不要索要破解或绕过授权的方法。</p>
+      </article>
+    </div>
+
+    <section class="qq-flow">
+      <h3>反馈流程</h3>
+      <ol>
+        <li>先升级到最新版，查看<a href="#changelog">更新日志</a>。</li>
+        <li>问题仍在？进群反馈或在 GitHub 提 Issue。</li>
+        <li>需要日志时，可在「运行日志」页导出。</li>
+        <li>安全问题请私下联系维护者。</li>
+      </ol>
+    </section>
+      </section>
   </main>
-  <footer class="site-footer"><div class="wrap footer-inner"><span class="brand-footer">Dzjs Trainer <small>设备防护中心</small></span><span>由云散皆星河维护 · 感谢 JiYu Trainer 原作者快乐的梦鱼</span><a class="footer-qq" href="group.html">QQ 交流群 1136828572 ↗</a><span>MIT License · 2026</span></div></footer>
+  <footer class="site-footer"><div class="wrap footer-inner"><span class="brand-footer">Dzjs Trainer <small>设备防护中心</small></span><span>由云散皆星河维护 · 感谢 JiYu Trainer 原作者快乐的梦鱼</span><a class="footer-qq" href="#community">QQ 交流群 1136828572 ↗</a><span>MIT License · 2026</span></div></footer>
   <div class="modal" id="legal-modal" hidden aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="legal-title">
     <div class="modal-mask" data-close></div>
     <div class="modal-dialog">
@@ -199,6 +476,8 @@
       </div>
     </div>
   </div>
-  <script src="script.js?v=2"></script>
+  <script src="script.js?v=3"></script>
+  <script src="assets/story/three-math.min.js"></script>
+  <script src="motion.js?v=7"></script>
 </body>
 </html>
