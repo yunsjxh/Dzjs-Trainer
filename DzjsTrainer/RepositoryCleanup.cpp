@@ -169,6 +169,14 @@ bool IsAssistantName(const std::wstring& name) {
     return IsFToOName(name) || IsRandomGuardName(name);
 }
 
+// 只认两个固定名。目录是从这里的进程推出来的，随机名规则太宽，用它反推
+// 目录会把不相干软件的整个安装目录算成目标。
+bool IsFixedAssistantName(const std::wstring& name) {
+    for (const wchar_t* known : kKnownNames)
+        if (NameEquals(name, known)) return true;
+    return NameEquals(name, L"zmserv");
+}
+
 std::wstring Label(const ProcessInfo& process) {
     return process.name + L"(PID=" + std::to_wstring(process.pid) + L")";
 }
@@ -320,7 +328,7 @@ void AddDir(const std::wstring& imagePath, std::set<std::wstring>& dirs, Logger*
 }
 
 // 目标目录来源：服务配置里的 zmserv 路径最可靠；剩下的从正在跑的进程里补，
-// 只认名字像它的那些，免得把不相干的软件目录算进来。
+// 只认固定名那几个，免得把不相干的软件目录算进来。
 void CollectDirs(const std::vector<ProcessInfo>& processes, std::set<std::wstring>& dirs, Logger* logger) {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (scm) {
@@ -329,7 +337,7 @@ void CollectDirs(const std::vector<ProcessInfo>& processes, std::set<std::wstrin
     }
     for (const ProcessInfo& process : processes) {
         if (process.path.empty()) continue;
-        if (!IsAssistantName(process.name)) continue;
+        if (!IsFixedAssistantName(process.name)) continue;
         AddDir(process.path, dirs, logger);
     }
 }
@@ -434,7 +442,7 @@ bool VerifyCleared(const std::set<std::wstring>& dirs, Logger* logger) {
     if (!Snapshot(processes, logger)) return false;
     bool cleared = true;
     for (const ProcessInfo& process : processes) {
-        if (!InsideAnyDir(process.path, dirs) && !IsAssistantName(process.name)) continue;
+        if (!InsideAnyDir(process.path, dirs) && !IsFixedAssistantName(process.name)) continue;
         if (logger) logger->LogError(L"RepositoryCleanup: %s 仍在运行", Label(process).c_str());
         cleared = false;
     }
