@@ -8280,11 +8280,13 @@ void MainWindow::PaintSponsors(Graphics& g, int width, int height, int offsetY)
 		return entry.note.empty() ? 22.0f : noteSlotH;
 	};
 
-	const float maxCardH = (std::max)(210.0f,
+	// 高度上限有两个：340 是观感上的极限，height - 96 是窗口下面还要留两行说明。
+	// 下限仍是 210，名单再少卡片也不缩，跟以前一样。
+	const float maxCardH = (std::max)(150.0f,
 		(std::min)(340.0f, static_cast<float>(height) - cardsY - 96.0f));
 	float wantedH = listTop + listPad;
 	for (const SponsorEntry& entry : sponsorMilktea) wantedH += entryHeight(entry);
-	const float cardH = (std::max)(210.0f, (std::min)(maxCardH, wantedH));
+	const float cardH = (std::min)(maxCardH, (std::max)(210.0f, wantedH));
 
 	// 这个高度里放得下几条。放得下全部就不留「还有 N 位」那一行；放不下才把
 	// 那 22 像素让出来重新数一遍，否则卡片明明按全员算高了，最后一条还是被切掉。
