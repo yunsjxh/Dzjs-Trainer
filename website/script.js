@@ -2,9 +2,9 @@ const root = document.documentElement;
 const themeButton = document.querySelector('.theme-toggle');
 themeButton.addEventListener('click', () => {
   root.classList.toggle('dark');
-  localStorage.setItem('dzjs-theme', root.classList.contains('dark') ? 'dark' : 'light');
+  try { localStorage.setItem('dzjs-theme', root.classList.contains('dark') ? 'dark' : 'light'); } catch (_) {}
 });
-if (localStorage.getItem('dzjs-theme') === 'dark') root.classList.add('dark');
+try { if (localStorage.getItem('dzjs-theme') === 'dark') root.classList.add('dark'); } catch (_) {}
 
 const shot = document.querySelector('#interface-shot');
 document.querySelectorAll('.interface-tabs button').forEach((button) => {

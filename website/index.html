@@ -7,7 +7,7 @@
   <title>Dzjs Trainer · 开源最强的反电子教室软件</title>
   <link rel="stylesheet" href="assets/fonts/fonts.css?v=1">
   <link rel="stylesheet" href="styles.css?v=13">
-  <link rel="stylesheet" href="motion.css?v=8">
+  <link rel="stylesheet" href="motion.css?v=10">
 </head>
 <body class="home">
   <div class="noise" aria-hidden="true"></div>
@@ -44,6 +44,12 @@
               <p class="lede">不同品牌的电子教室，共用一套界面。<br>各款软件的适配进度，可以在支持列表里查看。</p>
               <a class="button button-ghost" href="#support">查看支持范围 <svg aria-hidden="true" class="glyph " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg></a>
             </div>
+            <div class="story-copy compare-copy" id="comparison">
+              <p class="eyebrow"><span></span>图标对比 <i>/</i> BEFORE &amp; AFTER</p>
+              <h2>同一个图标，<br><em>两副面孔。</em></h2>
+              <p class="lede">蓝色屏幕，红色警示。<br>重绘表达质疑，判断还得看软件行为。</p>
+              <a class="button button-ghost" href="#evidence">查看行为记录 <svg aria-hidden="true" class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14m7-7-7 7-7-7"/></svg></a>
+            </div>
           </div>
           <div class="story-stage">
             <div class="story-card">
@@ -60,6 +66,14 @@
                 <div class="app-icon"><img src="assets/story/redspider.png" alt=""><span>红蜘蛛</span></div>
                 <div class="app-icon"><img src="assets/story/gakataka.png" alt=""><span>伽卡他卡</span></div>
                 <div class="app-icon"><img src="assets/story/weeback.png" alt=""><span>WeeBack</span></div>
+              </div>
+              <div class="story-face compare-face" role="group" aria-label="学生机房管理助手图标对比">
+                <div class="compare-window">
+                  <div class="compare-layer original"><img src="assets/story/compare-original.webp" alt="绿色制服与两台蓝屏显示器" draggable="false"></div>
+                  <div class="compare-layer redrawn"><img src="assets/story/compare-redrawn.webp" alt="骷髅与两台红屏显示器" draggable="false"></div>
+                  <div class="compare-divider" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 7-5 5 5 5m6-10 5 5-5 5"/></svg></div>
+                  <input type="range" min="0" max="100" value="50" aria-label="对比图分界位置" title="左右拖动对比图标" class="compare-range">
+                </div>
               </div>
             </div>
           </div>
@@ -78,6 +92,29 @@
     </section>
 
     <section class="trust-strip"><div class="wrap trust-inner"><span>全电子教室通用</span><i></i><span>截屏可替换</span><i></i><span>关机可拦截</span><i></i><span>广播可窗口化</span><i></i><span>开源维护</span></div></section>
+
+    <section id="evidence" class="section wrap">
+      <div class="section-intro">
+        <p class="eyebrow"><span></span>适配目标 <i>/</i> 软件行为争议</p>
+        <h2 aria-label="适配全系学生机房管理助手，它是病毒。">适配全系<br><span class="risk-name">学生机房管理助手</span><span class="risk-stamp" aria-hidden="true">病毒!!!</span></h2>
+        <p>不用猜。反编译出来的代码里，普通教学管理软件一辈子用不到的东西一应俱全：看门狗服务、21 条 IFEO 劫持、杀软黑名单、云端下发的 hosts 名单、按日期算出来的随机进程名。这些不做管理，只做一件事——让你卸不掉它。</p>
+        <a class="text-link" href="#support">查看已验证的适配范围 ↗</a>
+      </div>
+      <div class="risk-report">
+        <h3>仓库里记了哪些行为？</h3>
+        <ol>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L61" target="_blank" rel="noreferrer"><strong>结束主程序就强制关机</strong><p>zmserv 服务只干一件事：盯着主控。主控没了，立刻提权调关机，不给你保存的机会。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L107" target="_blank" rel="noreferrer"><strong>21 条 IFEO 劫持</strong><p>taskkill、ntsd、sethc、Magnify 全被劫持，扫雷纸牌麻将也没放过。sethc 是登录界面那个粘滞键，这个位置常被拿来在登录界面调出命令行。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L75" target="_blank" rel="noreferrer"><strong>先把杀软拉黑</strong><p>360、火绒、QQ 电脑管家的进程写在黑名单里，命中就结束进程。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L72" target="_blank" rel="noreferrer"><strong>从云端拉名单封网</strong><p>按注册表里的 zhuye 拉 hmd_net.txt，写 hosts、加黑洞路由、刷新 DNS。名单放在服务器上，随时能换。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L74" target="_blank" rel="noreferrer"><strong>新进程起来就杀，顺手删文件</strong><p>注册 WMI 进程创建回调，进程一启动就比对四张黑名单，命中直接结束并删掉对应文件。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L79" target="_blank" rel="noreferrer"><strong>11 个假浏览器顶掉快捷方式</strong><p>zy 目录下做了 360、2345、QQ、Chrome、Edge、Firefox 的外壳，桌面和任务栏的快捷方式全改过去。点开的不是浏览器。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L63" target="_blank" rel="noreferrer"><strong>换名字藏进 Program Files</strong><p>przs 把自己复制到 Program Files (x86) 下的随机目录，加隐藏和系统属性，启动副本后自杀。自启有三条：服务、两支 Run 键、按日期算出来的随机名进程。</p></a></li>
+          <li><a href="https://github.com/CreeperMPG/jfglzs/blob/c85f508e6b2e4e7ac8ba34a1d5594c5b40160614/README.md?plain=1#L70" target="_blank" rel="noreferrer"><strong>U 盘、CMD、注册表、防火墙一起关</strong><p>usbstor 的 Start 改成 4，改回 3 会被重新改回来；同时关掉防火墙，禁用 CMD 和注册表编辑器。</p></a></li>
+        </ol>
+        <small>来源：<a href="https://github.com/CreeperMPG/jfglzs" target="_blank" rel="noreferrer">CreeperMPG/jfglzs ↗</a> · v13.4 · 反编译源码逐条比对，样本未实机运行。</small>
+      </div>
+    </section>
 
     <section id="features" class="section wrap">
       <div class="section-intro"><p class="eyebrow"><span></span> WHAT IT DOES</p><h2>不管哪套电子教室，<br><em>都用同一套办法。</em></h2><p>不靠一份进程名清单。接管学生端之后，窗口、进程、抓屏、关机走的是同一层拦截，没适配过的也照这个来。</p></div>
@@ -476,6 +513,6 @@
   </div>
   <script src="script.js?v=3"></script>
   <script src="assets/story/three-math.min.js"></script>
-  <script src="motion.js?v=7"></script>
+  <script src="motion.js?v=10"></script>
 </body>
 </html>
