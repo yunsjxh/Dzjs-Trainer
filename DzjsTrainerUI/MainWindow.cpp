@@ -8263,8 +8263,45 @@ void MainWindow::PaintSponsors(Graphics& g, int width, int height, int offsetY)
 	const float gap = 14.0f;
 	const float cardW = (w - 84.0f - gap) * 0.5f;
 	const float cardsY = y + headH + 22.0f;
-	const float cardH = (std::max)(150.0f,
-		(std::min)(210.0f, static_cast<float>(height) - cardsY - 96.0f));
+
+	// 卡片高度跟着名单长。奶茶档的留言单独占两行，原来一律按 210 截死，
+	// 一句话没写完就被省略号切掉；名单长了就长高，长到窗口放不下为止，
+	// 放不下的照旧折成「还有 N 位」。
+	const float listTop = 104.0f;              // 卡片顶部到名单起点
+	const float listPad = 18.0f;               // 名单到底边
+	const float moreH = 22.0f;                 // 「还有 N 位」那行
+	const float nameH = 20.0f;                 // 有留言时，名字单占一行
+	// 行高按字体实际量出来的算，别写死：中文字体的行距跟字号不是简单的倍数，
+	// 写小一点第二行就被裁掉半个字，写大一点两张卡之间空一截。
+	Font* noteFont = ResolveTextFont(10, FontStyleRegular);
+	const float noteBoxH = noteFont ? noteFont->GetHeight(&g) * 2.0f + 2.0f : 34.0f;
+	const float noteSlotH = nameH + noteBoxH + 4.0f;
+	auto entryHeight = [&](const SponsorEntry& entry) {
+		return entry.note.empty() ? 22.0f : noteSlotH;
+	};
+
+	const float maxCardH = (std::max)(210.0f,
+		(std::min)(340.0f, static_cast<float>(height) - cardsY - 96.0f));
+	float wantedH = listTop + listPad;
+	for (const SponsorEntry& entry : sponsorMilktea) wantedH += entryHeight(entry);
+	const float cardH = (std::max)(210.0f, (std::min)(maxCardH, wantedH));
+
+	// 这个高度里放得下几条。放得下全部就不留「还有 N 位」那一行；放不下才把
+	// 那 22 像素让出来重新数一遍，否则卡片明明按全员算高了，最后一条还是被切掉。
+	auto fitEntries = [&](float room) {
+		size_t count = 0;
+		float used = 0.0f;
+		for (; count < sponsorMilktea.size(); ++count) {
+			const float h = entryHeight(sponsorMilktea[count]);
+			if (used + h > room) break;
+			used += h;
+		}
+		return count;
+	};
+	const float fullRoom = cardH - listTop - listPad;
+	size_t shown = fitEntries(fullRoom);
+	if (shown < sponsorMilktea.size()) shown = fitEntries(fullRoom - moreH);
+
 	for (int i = 0; i < 2; ++i) {
 		const float cx = x + 42 + i * (cardW + gap);
 		FillRound(g, RectF(cx, cardsY, cardW, cardH), 12, surface);
@@ -8303,20 +8340,24 @@ void MainWindow::PaintSponsors(Graphics& g, int width, int height, int offsetY)
 			FontStyleRegular, emptyColor);
 	}
 	else {
-		float rowY = cardsY + 104;
-		const size_t shown = (std::min)(sponsorMilktea.size(), static_cast<size_t>(4));
+		float rowY = cardsY + listTop;
 		for (size_t i = 0; i < shown; ++i) {
 			const SponsorEntry& entry = sponsorMilktea[i];
-			std::wstring line = entry.name;
-			if (!entry.note.empty()) {
-				line += L"  ——  ";
-				line += entry.note;
+			// 没有留言的照旧一行；有留言的让名字单占一行，留言换行写在下面，
+			// 这样一句话才写得下，不必挤成「名字 —— 前半句…」。
+			if (entry.note.empty()) {
+				TextSingleLine(g, entry.name.c_str(), rightX, rowY, cardW - 40, 20, 11,
+					FontStyleRegular, bodyColor);
+				rowY += 22.0f;
+				continue;
 			}
-			TextSingleLine(g, line.c_str(), rightX, rowY, cardW - 40, 20, 11,
-				FontStyleRegular, bodyColor);
-			rowY += 22.0f;
+			TextSingleLine(g, entry.name.c_str(), rightX, rowY, cardW - 40, nameH, 11,
+				FontStyleBold, bodyColor);
+			Text(g, entry.note.c_str(), rightX, rowY + nameH, cardW - 40, noteBoxH, 10,
+				FontStyleRegular, mutedColor);
+			rowY += noteSlotH;
 		}
-		if (sponsorMilktea.size() > shown) {
+		if (shown < sponsorMilktea.size()) {
 			wchar_t more[64] = {};
 			swprintf_s(more, L"还有 %zu 位，完整名单见官网", sponsorMilktea.size() - shown);
 			TextSingleLine(g, more, rightX, rowY, cardW - 40, 20, 10, FontStyleRegular, mutedColor);
