@@ -172,6 +172,9 @@ void VRestoreInputState();
 // 巡查兜底：光标被隐藏（显示计数器为负）时，借前台线程的手把计数拉回来。
 // 定时器里调用，内部按 3 秒节流。
 void VEnsureCursorVisible();
+// 巡查兜底：键盘锁被压在驱动里（TDKeybd）时，钩子和 BlockInput 都够不着，
+// 只能隔一会儿借极域自己的解锁导出清一次。定时器里调用，内部按 6 秒节流。
+void VEnsureKeyboardUnlocked();
 // 把「窗口被改成窗口化」这件事告诉主程序，进主日志。异步，不阻塞钩子。
 void VNotifyWindowed(HWND hWnd, const WCHAR* cls, int fromW, int fromH, int toW, int toH);
 // 全屏请求问过之后的结论也进主日志：用户反馈「全屏还是铺满」时，先看有没有这一行。

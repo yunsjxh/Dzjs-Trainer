@@ -52,6 +52,22 @@ static void VForgetInputHook(HHOOK h)
 	ReleaseSRWLockExclusive(&g_inputHookLock);
 }
 
+void VEnsureKeyboardUnlocked()
+{
+	if (!loaded || !blockKeyboardLock) return;
+
+	// 广播被改成窗口之后，钩子摘干净、BlockInput 也解了，键盘照样可能是死的：
+	// 极域的锁压在内核里（TDKeybd），用户态看不见也摸不着。挡住之后的锁命令
+	// 只是一半，已经压上的那一半得靠它自己的解锁导出清。隔几秒再清一次，
+	// 宿主想重锁也会被 hkDeviceIoControl 吞掉，两边一起才有「一直能用」。
+	static volatile LONG lastTick = 0;
+	const DWORD now = GetTickCount();
+	const LONG last = lastTick;
+	if (last != 0 && now - static_cast<DWORD>(last) < 6000) return;
+	lastTick = static_cast<LONG>(now);
+	VUnHookKeyBoard();
+}
+
 void VReleaseBlockingInputHooks()
 {
 	if (!loaded) return;

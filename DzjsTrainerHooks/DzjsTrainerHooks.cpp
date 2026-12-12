@@ -4555,6 +4555,9 @@ INT_PTR CALLBACK MainWndProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
 			// 极域广播时会把本地光标藏掉（画面里有教师端的假光标）。
 			// 计数在它的线程里，这里只能借前台线程复位，自带 3 秒节流。
 			VEnsureCursorVisible();
+			// 键盘锁还有一半压在驱动里，钩子够不着。广播被窗口化之后那一下已经
+			// 清过一次，这里隔几秒再清一次兜底（自带 6 秒节流）。
+			VEnsureKeyboardUnlocked();
 		}
 		if (wParam == TIMER_LIGNT_DELAY1) {
 			KillTimer(hDlg, TIMER_LIGNT_DELAY1);
