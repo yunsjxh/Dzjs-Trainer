@@ -25,7 +25,9 @@ constexpr ULONG kProcessBreakOnTermination = 29;
 constexpr DWORD kRespawnTimeoutMs = 60'000;
 constexpr DWORD kPollIntervalMs = 200;
 constexpr DWORD kTerminateWaitMs = 5'000;
-constexpr DWORD kServiceStopTimeoutMs = 10'000;
+// 服务不配合就别等它。三秒收不到 STOPPED 就直接结束服务进程，
+// 让 SCM 那边靠进程消失把状态扳回去。
+constexpr DWORD kServiceStopTimeoutMs = 3'000;
 
 constexpr const wchar_t* kKnownGuardProcess = L"jfglzsn.exe";
 constexpr const wchar_t* kCriticalProcess = L"zmserv.exe";
@@ -234,17 +236,35 @@ bool StopAndDeleteSvc(Logger* log) {
     SERVICE_STATUS_PROCESS st{};
     DWORD nb = 0;
     if (QueryServiceStatusEx(svc.Get(), SC_STATUS_PROCESS_INFO, (LPBYTE)&st, sizeof(st), &nb)) {
+        const DWORD servicePid = st.dwProcessId;
         if (st.dwCurrentState != SERVICE_STOPPED) {
             SERVICE_STATUS cs{};
             ControlService(svc.Get(), SERVICE_CONTROL_STOP, &cs);
             GuardLogSilent(L"GuardTerminator: 已发送停止服务请求: %s", kServiceName);
+            bool stopped = false;
             auto t0 = std::chrono::steady_clock::now();
             while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(kServiceStopTimeoutMs)) {
                 if (QueryServiceStatusEx(svc.Get(), SC_STATUS_PROCESS_INFO, (LPBYTE)&st, sizeof(st), &nb) && st.dwCurrentState == SERVICE_STOPPED) {
-                    GuardLogSilent(L"GuardTerminator: 服务已停止: %s", kServiceName);
+                    stopped = true;
                     break;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            if (stopped) {
+                GuardLogSilent(L"GuardTerminator: 服务已停止: %s", kServiceName);
+            } else if (servicePid) {
+                // 关键进程标识在第三步已经清掉，这里杀进程不会把机器带走。
+                // 服务不想停就没人能救它 —— 直接结束，状态交给 SCM 收尾。
+                UniqueHandle proc(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, servicePid));
+                if (proc && TerminateProcess(proc.Get(), kTerminateExitCode)) {
+                    WaitForSingleObject(proc.Get(), kTerminateWaitMs);
+                    GuardLogSilent(L"GuardTerminator: 服务 %s 未响应停止请求，已强制结束 PID=%lu", kServiceName, servicePid);
+                } else {
+                    log->LogError(L"GuardTerminator: 强制结束服务进程 %s(PID=%lu) 失败 err=%d",
+                                  kServiceName, servicePid, GetLastError());
+                }
+            } else {
+                log->LogError(L"GuardTerminator: 服务 %s 未停下且拿不到 PID", kServiceName);
             }
         }
     }
@@ -256,6 +276,15 @@ bool StopAndDeleteSvc(Logger* log) {
         GuardLogSilent(L"GuardTerminator: 已删除服务: %s", kServiceName);
     }
     return true;
+}
+
+// 只探服务在不在，不动它。没守护进程的时候靠这个决定还有没有活要干，
+// 探不到 SCM 就当作还在 —— 宁可多跑一轮空处置，也别把服务漏在后台。
+bool ServicePresent() {
+    UniqueSC scm(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    if (!scm) return true;
+    UniqueSC svc(OpenServiceW(scm.Get(), kServiceName, SERVICE_QUERY_STATUS));
+    return svc ? true : false;
 }
 
 // ---- Main logic ----
@@ -273,43 +302,54 @@ bool RunRemediation(Logger* log, HANDLE stopEvent) {
     if (!Snapshot(procs, log)) return false;
     auto protectors = FindByName(procs, kKnownGuardProcess);
     std::set<DWORD> ignore;
-    if (protectors.empty()) {
-        // 没有固定守护在跑，就没有要处置的对象。以前这里会空等 60 秒等它
-        // 重新拉起，然后报一条错误，外层每 75 秒再来一轮：极域根本没装或
-        // 没启动时，整份日志就只剩这行错误。外层 15 秒会重新扫一次，那时
-        // 真出现了再处理即可。
-        return true;
+    const bool hasGuardian = !protectors.empty();
+    if (!hasGuardian) {
+        // 守护不在不等于没事可做：zmserv 是 SCM 拉起的服务，跟 jfglzsn 的
+        // 生死不相干。以前这里直接返回，于是「守护先死、服务还挂着」的
+        // 机器上服务永远没人管，日志里那条 60 秒警告之后就一直静默。
+        // 三者都不在时才真的没活干。
+        if (FindByName(procs, kCriticalProcess).empty() && !ServicePresent()) return true;
+        GuardLogSilent(L"GuardTerminator: 未发现 %s，继续处置 %s 与服务",
+                 kKnownGuardProcess, kCriticalProcess);
     }
     for (auto& p : protectors) {
         ignore.insert(p.pid);
         if (!TerminateAndWait(p, log)) { log->LogError(L"GuardTerminator: 未能全部结束固定守护，中止"); return false; }
     }
 
-    // Step 2: wait for respawn and identify random guardian
+    // Step 2: wait for respawn and identify the random guardian.
+    // 只有真的杀过固定守护才值得等重拉；本来就不在的时候没有等的必要。
     GuardLogSilent(L"GuardTerminator: 第二步 等待并识别随机守护进程");
-	bool cancelled = false;
-	auto respawned = WaitRespawn(ignore, log, stopEvent, &cancelled);
-	if (cancelled) {
-		log->LogInfo(L"GuardTerminator: exit requested; respawn wait cancelled");
-		return true;
-	}
-    if (!respawned) {
-        // 已经结束了已知的守护，60 秒内没看到它被重新拉起，通常说明极域这边
-        // 没有别的看门狗了。这条不是错误，外层下一轮会重新确认。
-        log->LogWarn(L"GuardTerminator: 已结束 %s，60 秒内未见重新拉起", kKnownGuardProcess);
-        return true;
+    std::unique_ptr<PInfo> guardian;
+    if (hasGuardian) {
+        bool cancelled = false;
+        auto respawned = WaitRespawn(ignore, log, stopEvent, &cancelled);
+        if (cancelled) {
+            log->LogInfo(L"GuardTerminator: exit requested; respawn wait cancelled");
+            return true;
+        }
+        if (!respawned) {
+            // 没等到重拉，多半说明没有别的看门狗了。但 zmserv 服务和关键
+            // 进程还在，不能跟着一起跳过 —— 以前这里 return true，服务就
+            // 一直停在 RUNNING，正是这次日志里看到的。
+            log->LogWarn(L"GuardTerminator: 已结束 %s，60 秒内未见重新拉起；继续处置 %s 与服务",
+                         kKnownGuardProcess, kCriticalProcess);
+        } else {
+            GuardLogSilent(L"GuardTerminator: 已发现重新拉起的固定守护: %s", Label(*respawned).c_str());
+            std::vector<PInfo> respawnSnap;
+            if (!Snapshot(respawnSnap, log)) return false;
+            guardian = FindByPid(respawnSnap, respawned->ppid);
+            if (!guardian) { log->LogError(L"GuardTerminator: 无法找到随机守护进程父进程"); return false; }
+            if (!IsRandomGuardian(guardian->name)) { log->LogError(L"GuardTerminator: 随机守护 %s 不符合命名规则，中止", Label(*guardian).c_str()); return false; }
+            GuardLogSilent(L"GuardTerminator: 已识别随机守护: %s", Label(*guardian).c_str());
+        }
     }
-    GuardLogSilent(L"GuardTerminator: 已发现重新拉起的固定守护: %s", Label(*respawned).c_str());
-
-    std::vector<PInfo> procs2;
-    if (!Snapshot(procs2, log)) return false;
-    auto guardian = FindByPid(procs2, respawned->ppid);
-    if (!guardian) { log->LogError(L"GuardTerminator: 无法找到随机守护进程父进程"); return false; }
-    if (!IsRandomGuardian(guardian->name)) { log->LogError(L"GuardTerminator: 随机守护 %s 不符合命名规则，中止", Label(*guardian).c_str()); return false; }
-    GuardLogSilent(L"GuardTerminator: 已识别随机守护: %s", Label(*guardian).c_str());
 
     // Step 3: clear critical process flag
+    // 这里必须自己再拍一次：没等到重拉的时候，Step 2 里那份快照根本没生成。
     GuardLogSilent(L"GuardTerminator: 第三步 清除关键进程标识");
+    std::vector<PInfo> procs2;
+    if (!Snapshot(procs2, log)) return false;
     auto keyProcs = FindByName(procs2, kCriticalProcess);
     std::vector<TTarget> targets;
     std::set<DWORD> reg;
@@ -345,7 +385,9 @@ bool RunRemediation(Logger* log, HANDLE stopEvent) {
                 if (h) { targets.push_back({ p->pid, L"随机守护 " + Label(*p), std::move(h) }); reg.insert(p->pid); }
             }
         }
-    } else {
+    } else if (guardian) {
+        // 只有等到了重拉、也认出了随机守护，这里才有东西可杀；
+        // 没守护进程那一轮 guardian 是空的，硬解引用会直接崩。
         UniqueHandle h(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, guardian->pid));
         if (h) { targets.push_back({ guardian->pid, L"随机守护 " + Label(*guardian), std::move(h) }); reg.insert(guardian->pid); }
     }
