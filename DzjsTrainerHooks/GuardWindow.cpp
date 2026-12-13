@@ -75,7 +75,14 @@ static volatile LONG g_eduTrackedLive = 0;
 // 画面不缩放只是难看，掉线是没法用 —— 所以这里宁可退回 1:1。
 static volatile LONG g_eduScaleOff = 0;
 // 我们自己正在挪窗口（窗口化、菜单、拖动）。这期间不许钉位置，否则自己把自己挡住。
-static volatile bool g_eduPermitMove = false;
+//
+// **按线程算**。拖标题条的那一段跑在消息中心线程上，而被拖的窗口属于宿主线程：
+// 原来用一个全局标志，消息中心线程在跨线程 SetWindowPos 里把标志置上的这一瞬，
+// 宿主线程正好也在调 SetWindowPos（它那套保活每 30ms 一次），于是宿主那次请求
+// 一路绿灯，窗口当场撑成整屏；等下一拍又被钉回小窗。用户看到的就是拖动时窗口
+// 反复「闪全屏」，日志里全是 `fit child ... 1718x888 -> 1141x610` 的对跳。
+// 改成线程局部之后，一个线程的「放行」再也不会替另一个线程开门。
+static __declspec(thread) bool g_eduPermitMove = false;
 // 用户正在拖边框（WM_ENTERSIZEMOVE 到 WM_EXITSIZEMOVE 之间）。这段里所有尺寸
 // 变化都是用户的意思，一个都不许钉；松手时把新矩形（位置 + 尺寸）钉上。
 static volatile bool g_eduUserSizing = false;
@@ -86,6 +93,13 @@ static volatile bool g_eduUserSizing = false;
 static HWND g_eduSizingHwnd = NULL;
 static RECT g_eduSizingRect = {};
 static volatile bool g_eduSizingRectValid = false;
+// 拖标题条这一段（我们自己的拖动循环，不走 WM_ENTERSIZEMOVE）：只许挪，尺寸
+// 冻结在按下去那一刻。宿主的保活定时器每 30ms 想把窗口撑回整屏一次，只要漏过去
+// 一条，用户就看到窗口闪一下全屏再缩回来 —— 拖多久闪多久。尺寸单独存一份，
+// 位置由拖动循环一步步更新。
+static HWND g_eduCapDragHwnd = NULL;
+static RECT g_eduCapDragRect = {};
+static volatile bool g_eduCapDragValid = false;
 // 我们自己的巡查线程（消息中心）。建标题条这种「创建窗口 + 同步拉回一堆消息」的
 // 动作只在它上面做：宿主线程的钩子栈上建子窗口，会把宿主的布局循环看到半成品，
 // 之前整进程崩在 VEduCaptionButtons 的第一条写内存指令上就是这么来的。
@@ -468,6 +482,32 @@ static bool VEduSizingKeep(HWND hWnd, RECT& rc)
 	return rc.right > rc.left && rc.bottom > rc.top;
 }
 
+// 拖标题条期间的尺寸冻结。返回 true 表示参数被改写，调用方按改过的走。
+// 只改尺寸，不碰位置：位置是拖动循环一步一步摆出来的。
+static bool VEduCapDragHold(HWND hWnd, int& cx, int& cy, UINT& flags)
+{
+	if (!g_eduCapDragValid || !hWnd || hWnd != g_eduCapDragHwnd) return false;
+	if (flags & SWP_NOSIZE) return false;
+	const int w = static_cast<int>(g_eduCapDragRect.right - g_eduCapDragRect.left);
+	const int h = static_cast<int>(g_eduCapDragRect.bottom - g_eduCapDragRect.top);
+	if (w <= 0 || h <= 0) return false;
+	if (cx == w && cy == h) return false;
+	static volatile LONG s_n = 0;
+	if (InterlockedIncrement(&s_n) <= 12)
+		VDebugLog(L"drag size hold hwnd=%p host=%dx%d keep=%dx%d", hWnd, cx, cy, w, h);
+	cx = w;
+	cy = h;
+	flags &= ~SWP_NOSIZE;
+	return true;
+}
+
+static void VEduCapDragHoldEnd()
+{
+	g_eduCapDragValid = false;
+	g_eduCapDragHwnd = NULL;
+	g_eduCapDragRect = {};
+}
+
 // 这个窗口是不是记录在案的渲染子窗口（广播画面那一层）。
 static bool VEduIsRenderKid(HWND hWnd)
 {
@@ -502,6 +542,45 @@ static bool VEduKidWantRect(HWND kid, RECT& rc)
 	}
 	ReleaseSRWLockShared(&g_eduWinLock);
 	return found;
+}
+
+// 渲染层这一刻该在哪：父客户区减掉登记时量到的两侧差值。
+//
+// 和表里存的那份 want 相比，这一份用的是**此刻**的客户区。want 只在巡查和
+// WM_SIZE 之后更新，最多滞后一拍；拿它当判据，窗口正在变的时候就会把子窗口
+// 按回旧尺寸 —— 画面在「刚缩好的样子」和「上一格的样子」之间对跳，露出来的
+// 就是错位加黑边。这里现算，跟得上。
+static bool VEduKidLiveRect(HWND kid, RECT& rc)
+{
+	HWND parent = kid ? GetParent(kid) : NULL;
+	if (!parent) return false;
+	RECT cr = {};
+	if (!GetClientRect(parent, &cr)) return false;
+	const int cw = static_cast<int>(cr.right - cr.left);
+	const int ch = static_cast<int>(cr.bottom - cr.top);
+	if (cw < 32 || ch < 32) return false;
+	int iw = 0, ih = 0;
+	bool known = false;
+	if (TryAcquireSRWLockShared(&g_eduWinLock)) {
+		for (int i = 0; i < _countof(g_eduTracked); ++i) {
+			for (int k = 0; k < g_eduTracked[i].kidCount; ++k) {
+				if (g_eduTracked[i].kids[k] != kid) continue;
+				iw = g_eduTracked[i].kidInsetW[k];
+				ih = g_eduTracked[i].kidInsetH[k];
+				known = true;
+				break;
+			}
+			if (known) break;
+		}
+		ReleaseSRWLockShared(&g_eduWinLock);
+	}
+	// 不在册的子窗口（宿主的工具栏、状态条）一个参数都不许碰。
+	if (!known) return false;
+	rc.left = 0;
+	rc.top = 0;
+	rc.right = cw - iw;
+	rc.bottom = ch - ih;
+	return rc.right - rc.left >= 32 && rc.bottom - rc.top >= 32;
 }
 
 // 子窗口的挡截预算。宿主只是「摆回自己那一次」，几十次就够；真要是无限循环
@@ -1470,6 +1549,7 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 		if (g_eduCap.dragging && g_eduCap.dragParent) {
 			if ((GetKeyState(VK_LBUTTON) & 0x8000) == 0) {
 				g_eduCap.dragging = false;
+				VEduCapDragHoldEnd();
 				ReleaseCapture();
 				break;
 			}
@@ -1529,6 +1609,11 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 		// 拖动基准必须是窗口此刻真实的样子。上面那句可能刚把它从整屏缩回来，
 		// 还用按下去之前量到的矩形算偏移，窗口会跟着鼠标飞到屏幕外面去。
 		GetWindowRect(parent, &g_eduCap.dragRect);
+		// 从这一刻起尺寸冻结。宿主那段保活只要有一条漏过去，窗口就会闪成整屏，
+		// 拖动过程中反复闪就是从这里来的。
+		g_eduCapDragHwnd = parent;
+		g_eduCapDragRect = g_eduCap.dragRect;
+		g_eduCapDragValid = true;
 		VDebugLog(L"drag begin hwnd=%p rect=%d,%d %dx%d",
 			parent, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
 		SetCapture(hWnd);
@@ -1539,6 +1624,7 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 			HWND parent = g_eduCap.dragParent;
 			g_eduCap.dragging = false;
 			g_eduCap.dragParent = NULL;
+			VEduCapDragHoldEnd();
 			ReleaseCapture();
 			if (parent) {
 				RECT rc = {};
@@ -1616,6 +1702,7 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 		if (g_eduCap.dragging && g_eduCap.dragParent == GetParent(hWnd)) {
 			g_eduCap.dragging = false;
 			g_eduCap.dragParent = NULL;
+			VEduCapDragHoldEnd();
 		}
 		break;
 	}
@@ -1944,6 +2031,9 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		if (!forceWindowed || g_eduPermitMove) break;
 		WINDOWPOS* wp = reinterpret_cast<WINDOWPOS*>(lParam);
 		if (!wp) break;
+		// 拖标题条这一段只许挪位置，尺寸冻结在按下去那一刻。宿主的保活也落在
+		// 这一段里，它写的是「0,0 整屏」——放过去就是窗口闪一下全屏再缩回来。
+		VEduCapDragHold(hWnd, wp->cx, wp->cy, wp->flags);
 		// 用户正在拖边框：这一段里所有的尺寸变化都是他要的，一个都不钉。
 		// 松手走 WM_EXITSIZEMOVE，那时把新矩形钉上。
 		// 唯一的例外是「撑回整屏」：宿主每 1.2 秒一次的保活也会落在这一段里，
@@ -2145,7 +2235,30 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		break;
 	// 挪窗口不产生 WM_SIZE，但标题条得跟过去 —— 它是独立窗口，不会自己跟着走。
 	case WM_WINDOWPOSCHANGED:
-		if (forceWindowed) VEduLayoutCaption(hWnd);
+		if (forceWindowed) {
+			// 拖标题条期间，尺寸被「不走 WM_WINDOWPOSCHANGING」的路径改掉时
+			// （最大化状态、SetWindowPlacement、系统自己的还原），这里按冻结的
+			// 矩形立刻改回来。位置不动，继续跟着拖动循环走。
+			if (g_eduCapDragValid && hWnd == g_eduCapDragHwnd) {
+				const int w = static_cast<int>(g_eduCapDragRect.right - g_eduCapDragRect.left);
+				const int h = static_cast<int>(g_eduCapDragRect.bottom - g_eduCapDragRect.top);
+				RECT rc = {};
+				if (w > 0 && h > 0 && GetWindowRect(hWnd, &rc)
+					&& (rc.right - rc.left != w || rc.bottom - rc.top != h)) {
+					static volatile LONG s_n = 0;
+					if (InterlockedIncrement(&s_n) <= 12)
+						VDebugLog(L"drag size restore hwnd=%p %dx%d -> %dx%d", hWnd,
+							static_cast<int>(rc.right - rc.left),
+							static_cast<int>(rc.bottom - rc.top), w, h);
+					g_eduPermitMove = true;
+					if (raSetWindowPos)
+						raSetWindowPos(hWnd, NULL, rc.left, rc.top, w, h,
+							SWP_NOZORDER | SWP_NOACTIVATE);
+					g_eduPermitMove = false;
+				}
+			}
+			VEduLayoutCaption(hWnd);
+		}
 		break;
 	case WM_LBUTTONDOWN: {
 		if (!forceWindowed) break;
@@ -2347,7 +2460,7 @@ static bool VEduKidHandle(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, LRE
 		if (!wp) break;
 		if ((wp->flags & SWP_NOMOVE) && (wp->flags & SWP_NOSIZE)) break;
 		RECT want = {};
-		if (!VEduKidWantRect(hWnd, want)) break;
+		if (!VEduKidLiveRect(hWnd, want) && !VEduKidWantRect(hWnd, want)) break;
 		const int ww = static_cast<int>(want.right - want.left);
 		const int wh = static_cast<int>(want.bottom - want.top);
 		if (ww <= 0 || wh <= 0) break;
@@ -2594,11 +2707,15 @@ static bool VEduLockWindowGeometry(HWND hWnd, int& x, int& y, int& cx, int& cy, 
 		return true;
 	}
 	if (g_eduAsking && VEduIsAskBox(hWnd)) return false;
+	// 拖标题条这一段：尺寸冻结。宿主的保活走的是 API 直呼（SWP_NOSENDCHANGING
+	// 那条也到这里），这一层挡住它，窗口就不会在拖动过程中闪成整屏。
+	if (VEduCapDragHold(hWnd, cx, cy, uFlags)) return true;
 	if ((uFlags & SWP_NOMOVE) && (uFlags & SWP_NOSIZE)) return false;
 
-	// ① 渲染子窗口：钉在我们摆好的那一格（坐标相对父客户区，和 SetWindowPos 一致）。
+	// ① 渲染子窗口：钉在「父客户区减掉登记差值」那一格（坐标相对父客户区，
+	// 和 SetWindowPos 一致）。判据现算，不用表里那格会滞后的旧值。
 	RECT want = {};
-	if (VEduKidWantRect(hWnd, want)) {
+	if (VEduKidLiveRect(hWnd, want) || VEduKidWantRect(hWnd, want)) {
 		const int ww = static_cast<int>(want.right - want.left);
 		const int wh = static_cast<int>(want.bottom - want.top);
 		if (ww <= 0 || wh <= 0) return false;
@@ -2606,22 +2723,6 @@ static bool VEduLockWindowGeometry(HWND hWnd, int& x, int& y, int& cx, int& cy, 
 		const bool sizeOff = !(uFlags & SWP_NOSIZE) && (cx != ww || cy != wh);
 		if (!moveOff && !sizeOff) return false;
 		if (!VEduKidPinBudgetOk(hWnd)) return false;
-		// 宿主没越界就让它摆。渲染层现在从标题条下面开始，宿主的布局定时器本来
-		// 就是按当前窗口尺寸摆的，摆出来的值和我们要的一致；而 want 最多滞后
-		// 一个巡查周期（60ms），拿这个旧值去盖宿主的新尺寸，画面就会一帧大
-		// 一帧小 —— 用户看到的是「缩放一直在抽」。只有它想摆回整屏（比客户区
-		// 还大）、或者想把渲染层顶回 y=0（盖到标题条上、底边又留一条黑）时才拦，
-		// 那才是这条闸真正要挡的东西。
-		HWND parent = GetParent(hWnd);
-		RECT prc = {};
-		if (parent && GetClientRect(parent, &prc)) {
-			const int pcw = static_cast<int>(prc.right - prc.left);
-			const int pch = static_cast<int>(prc.bottom - prc.top);
-			if (!(uFlags & SWP_NOSIZE) && cx > 0 && cy > 0
-				&& cx <= pcw + 4 && cy <= pch + 4
-				&& x >= -4 && y >= want.top - 4)
-				return false;
-		}
 		static volatile LONG s_kidLog = 0;
 		if (InterlockedIncrement(&s_kidLog) <= 30)
 			VDebugLog(L"lock kid hwnd=%p host=%d,%d %dx%d keep=%d,%d %dx%d",
@@ -4933,6 +5034,14 @@ BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow)
 	// 宿主用 ShowWindow(SW_MAXIMIZE) 进全屏是另一条路：它不走 SetWindowPos 的
 	// 参数，系统内部直接摆窗口。这里先按窗口化尺寸摆好，再以普通方式显示。
 	const bool fakeAllowed = fakeFull;
+	// 拖标题条期间这一条格外重要：最大化不经过 WM_WINDOWPOSCHANGING，尺寸冻结
+	// 管不到它，只能在这里拦。拦不住就是「拖动时窗口反复闪全屏」。
+	if (loaded && forceWindowed && g_eduCapDragValid && hWnd == g_eduCapDragHwnd
+		&& (nCmdShow == SW_MAXIMIZE || nCmdShow == SW_MAX || nCmdShow == SW_SHOWMAXIMIZED)) {
+		VDebugLog(L"maximize blocked while dragging hwnd=%p", hWnd);
+		if (faShowWindow) return faShowWindow(hWnd, SW_SHOWNORMAL);
+		return ShowWindow(hWnd, SW_SHOWNORMAL);
+	}
 	if (loaded && forceWindowed && !fakeAllowed
 		&& (nCmdShow == SW_MAXIMIZE || nCmdShow == SW_MAX || nCmdShow == SW_SHOWMAXIMIZED)
 		&& VEduShouldWindow(hWnd, screenWidth, screenHeight, true)) {
