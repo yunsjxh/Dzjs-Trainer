@@ -50,14 +50,9 @@ struct VEduTrackedWindow {
 	RECT  kidWant[4];
 	bool  kidWantSet[4];
 	int   kidPinHits;
-	// 宿主自己悬在画面顶上的一条控件（极域广播那条 toolbar，38 像素高，
-	// 和渲染层一样贴在 y=0，重叠在画面上）。它不是渲染层 —— 高度连客户区的
-	// 一成都没有，进不了 kids[]；但窗口化之后标题条正好从 y=0 开始画，
-	// 把它压得只剩一条边。单独记一份，跟着标题条往下让。
-	HWND  topStrip;
-	RECT  topStripWant;
-	bool  topStripWantSet;
-	int   topStripPinHits;
+	// 宿主自己悬在画面顶上的控件（极域那条广播 toolbar）不用单记：它和渲染层
+	// 一样用客户区坐标，客户区让到标题条下面之后它自己就跟着下移了。挪它反而
+	// 要跟宿主的布局定时器抢位，还得压宽度 —— 两条都不做。
 	// 标题条。**不是子窗口**：宿主每帧把整个窗口矩形重画一遍（日志里那条
 	// blit=779x614 src=779x584 就是它拿渲染层的内容铺满整个窗口），画在
 	// 客户区里的子窗口会被这一下整条盖掉。改成一个属于我们的顶层小窗，
@@ -276,10 +271,6 @@ static void VEduTrackWindow(HWND hWnd, int cx, int cy, int srcW = 0, int srcH = 
 		SecureZeroMemory(g_eduTracked[slot].kidWantSet, sizeof(g_eduTracked[slot].kidWantSet));
 		g_eduTracked[slot].kidCount = 0;
 		g_eduTracked[slot].kidPinHits = 0;
-		g_eduTracked[slot].topStrip = NULL;
-		SecureZeroMemory(&g_eduTracked[slot].topStripWant, sizeof(g_eduTracked[slot].topStripWant));
-		g_eduTracked[slot].topStripWantSet = false;
-		g_eduTracked[slot].topStripPinHits = 0;
 		g_eduTracked[slot].pinned = false;
 		g_eduTracked[slot].pinPos.x = 0;
 		g_eduTracked[slot].pinPos.y = 0;
@@ -530,39 +521,6 @@ static bool VEduKidPinBudgetOk(HWND kid)
 			}
 			break;
 		}
-	}
-	ReleaseSRWLockExclusive(&g_eduWinLock);
-	return ok;
-}
-
-// 顶部那条宿主控件的目标矩形，口径和渲染层一样（相对父客户区）。
-static bool VEduTopStripWantRect(HWND strip, RECT& rc)
-{
-	if (!strip) return false;
-	bool found = false;
-	if (!TryAcquireSRWLockShared(&g_eduWinLock)) return false;
-	for (int i = 0; i < _countof(g_eduTracked); ++i) {
-		if (g_eduTracked[i].topStrip != strip || !g_eduTracked[i].topStripWantSet) continue;
-		rc = g_eduTracked[i].topStripWant;
-		found = true;
-		break;
-	}
-	ReleaseSRWLockShared(&g_eduWinLock);
-	return found;
-}
-
-static bool VEduTopStripPinBudgetOk(HWND strip)
-{
-	if (!strip) return false;
-	bool ok = false;
-	if (!TryAcquireSRWLockExclusive(&g_eduWinLock)) return false;
-	for (int i = 0; i < _countof(g_eduTracked); ++i) {
-		if (g_eduTracked[i].topStrip != strip) continue;
-		if (g_eduTracked[i].topStripPinHits < kEduPinBudget) {
-			++g_eduTracked[i].topStripPinHits;
-			ok = true;
-		}
-		break;
 	}
 	ReleaseSRWLockExclusive(&g_eduWinLock);
 	return ok;
@@ -1275,13 +1233,42 @@ static int VEduCaptionHeight(HWND hWnd)
 	return h;
 }
 
-// 标题条占掉的那一截由 VEduFitRenderChildren 一处裁决：客户区还是整窗，
-// 宿主自己排在顶上的控件（渲染层、那条广播工具栏）挨个从 y=0 让到 barH。
+// 标题条占掉的那一截，记在窗口属性上，由 WM_NCCALCSIZE 把客户区让出去。
 //
-// 也试过反过来做 —— 让 WM_NCCALCSIZE 把 rgrc[0].top 推下 barH，指望宿主照新
-// 客户区自己重排。这个版本的广播窗口不重排：它按自己记的画面尺寸摆子窗口
-// （日志里窗口已经缩到 1093 宽，渲染层还是 1718），客户区让出去的这一截，
-// 它照样拿 y=0 去摆，等于白让。所以让位只能由我们做。
+// 这是唯一一个「不用去挪宿主控件」的做法：客户区原点下移 barH 之后，宿主按
+// 客户区坐标摆在 y=0 的东西（渲染层、广播工具栏、按钮）在屏幕上一律跟着下移
+// 一个 barH —— 就跟运行时给对话框加一条菜单栏，里面的控件会整体让位一样。
+// 不用 SetWindowPos、不用和宿主的布局定时器抢位，也不压它们的宽度。
+//
+// 走窗口属性而不是跟踪表那把锁：NCCALCSIZE 每摆一次窗口都会来问，钩子栈上为
+// 这点数据去等锁，撞上巡查线程就是一次没必要的停顿。
+static const WCHAR kEduBarHProp[] = L"DzjsTrainerEduBarH";
+
+static int VEduBarHOf(HWND hWnd)
+{
+	if (!hWnd) return 0;
+	return static_cast<int>(reinterpret_cast<INT_PTR>(GetPropW(hWnd, kEduBarHProp)));
+}
+
+// 改属性，并让系统按新值重算一次非客户区。值没变就什么都不做 —— 宿主摆尺寸的
+// 频率很高，每条都发一次 SWP_FRAMECHANGED 等于每帧重算一遍非客户区。
+static void VEduSyncCaptionInset(HWND parent, int barH)
+{
+	if (!parent || !IsWindow(parent)) return;
+	if (barH < 0) barH = 0;
+	const int old = VEduBarHOf(parent);
+	if (old == barH) return;
+	SetPropW(parent, kEduBarHProp, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(barH)));
+	if (!raSetWindowPos) return;
+	const bool permit = g_eduPermitMove;
+	g_eduPermitMove = true;
+	raSetWindowPos(parent, NULL, 0, 0, 0, 0,
+		SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+	g_eduPermitMove = permit;
+	static volatile LONG s_insetLog = 0;
+	if (InterlockedIncrement(&s_insetLog) <= 16)
+		VDebugLog(L"caption inset parent=%p bar=%d->%d", parent, old, barH);
+}
 static HFONT VEduCaptionFont(HWND hWnd, int dpi)
 {
 	if (g_eduCap.font && g_eduCap.fontDpi == dpi) return g_eduCap.font;
@@ -1684,6 +1671,10 @@ static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH,
 	const int w = static_cast<int>(rcWin.right - rcWin.left);
 	const int h = barH > 0 ? barH : 1;
 	if (w <= 0) return;
+	// 摆条之前先把「顶上让多高」写进窗口属性：客户区得先让开，条才有地方站，
+	// 宿主的控件也才会跟着下移。收起时（全屏、或窗口被隐藏）清回 0，客户区
+	// 还回整窗 —— 不然顶上会一直空着一条没人画。
+	VEduSyncCaptionInset(parent, show ? h : 0);
 	RECT now = {};
 	const bool visible = IsWindowVisible(bar) != FALSE;
 	if (!show && !visible) return;
@@ -1909,6 +1900,11 @@ static int VEduLayoutCaption(HWND parent)
 
 static void VEduDestroyCaption(HWND parent)
 {
+	// 条没了就得把客户区还回去：不然窗口顶部一直空着一条，画面缩在下面。
+	if (parent && IsWindow(parent)) {
+		VEduSyncCaptionInset(parent, 0);
+		RemovePropW(parent, kEduBarHProp);
+	}
 	HWND bar = VEduCaptionOf(parent);
 	if (!bar) return;
 	VEduBindCaption(parent, NULL);
@@ -2019,20 +2015,31 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 	// 常规写法），这里再留一圈非客户区，同一幅画就会错开一个标题栏的高度画出
 	// 两份 —— 屏幕上看起来就是两个窗口叠在一起，右上角还露出一块没画到的黑。
 	//
-	// 标题条本身是个 WS_POPUP 的 owned 窗口（见 VEduPlaceCaption），它盖在
-	// 窗口顶上那一条，不占非客户区；顶上那一截谁让位，交给
-	// VEduFitRenderChildren 一处裁决 —— 宿主不会照新客户区重排自己的子窗口。
+	// 标题条是 WS_POPUP 的 owned 窗口（见 VEduPlaceCaption），不受客户区裁剪，
+	// 所以顶上那一截可以由 NCCALCSIZE 让出去：客户区原点下移 barH，宿主摆在
+	// 客户区 y=0 的控件（渲染层、广播工具栏、按钮）全部跟着下移一格，既不压缩
+	// 也不被压住。让出去的那一截只有我们的标题条在画，没有第二家往上糊。
 	case WM_NCCALCSIZE:
 		{
 			// wParam 是 TRUE 才需要重算客户区。一条都不来，说明窗口创建之后没人
 			// 再算过非客户区 —— 客户区尺寸会停在创建时那一套（带边框的）。
 			static volatile LONG s_nc = 0;
 			if (InterlockedIncrement(&s_nc) <= 12)
-				VDebugLog(L"nccalc hwnd=%p wParam=%d", hWnd, static_cast<int>(wParam));
+				VDebugLog(L"nccalc hwnd=%p wParam=%d bar=%d", hWnd,
+					static_cast<int>(wParam), VEduBarHOf(hWnd));
 		}
 		// nativeFrame：非客户区交回系统，客户区从标题栏下面开始，系统自己画边框
 		// 和标题栏，拖拽走 SC_SIZE。宿主的整窗绘制由 hkGetWindowDC 剪到客户区。
-		if (forceWindowed && wParam && !nativeFrame) return 0;
+		if (forceWindowed && wParam && !nativeFrame) {
+			// 窗口太矮就不推：推成负高度，宿主会拿到一个畸形的客户区。
+			const int barH = VEduBarHOf(hWnd);
+			if (barH > 0) {
+				NCCALCSIZE_PARAMS* np = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
+				if (np && barH + 64 < np->rgrc[0].bottom - np->rgrc[0].top)
+					np->rgrc[0].top += barH;
+			}
+			return 0;
+		}
 		break;
 	// 边框拖不动的原因同理：宿主的命中测试把整块都当客户区。边缘先自己判，
 	// 剩下的（标题条、按钮）走各自的窗口，客户区交给宿主。
@@ -2635,37 +2642,6 @@ static bool VEduLockWindowGeometry(HWND hWnd, int& x, int& y, int& cx, int& cy, 
 		return true;
 	}
 
-	// ①.5 顶上那条宿主控件：钉在标题条下面。它的布局会在窗口尺寸变化时把这条
-	// 摆回 y=0，一摆回去就被标题条压住，所以和渲染层用同一套挡截。预算和渲染层
-	// 分开算，免得渲染层的次数被它吃掉。
-	RECT stripWant = {};
-	if (VEduTopStripWantRect(hWnd, stripWant)) {
-		const int sw2 = static_cast<int>(stripWant.right - stripWant.left);
-		const int sh2 = static_cast<int>(stripWant.bottom - stripWant.top);
-		if (sw2 > 0 && sh2 > 0) {
-			const bool moveOff = !(uFlags & SWP_NOMOVE) && (x != stripWant.left || y != stripWant.top);
-			const bool sizeOff = !(uFlags & SWP_NOSIZE) && (cx != sw2 || cy != sh2);
-			if ((moveOff || sizeOff) && VEduTopStripPinBudgetOk(hWnd)) {
-				static volatile LONG s_stripLog = 0;
-				if (InterlockedIncrement(&s_stripLog) <= 20)
-					VDebugLog(L"lock strip hwnd=%p host=%d,%d %dx%d keep=%d,%d %dx%d",
-						hWnd, x, y, cx, cy, static_cast<int>(stripWant.left),
-						static_cast<int>(stripWant.top), sw2, sh2);
-				if (moveOff) {
-					x = stripWant.left;
-					y = stripWant.top;
-					uFlags &= ~SWP_NOMOVE;
-				}
-				if (sizeOff) {
-					cx = sw2;
-					cy = sh2;
-					uFlags &= ~SWP_NOSIZE;
-				}
-				return true;
-			}
-		}
-	}
-
 	// ② 顶层广播窗口：钉在用户最后一次摆好的矩形上（屏幕坐标）。
 	RECT pin = {};
 	if (!VEduPinnedRect(hWnd, pin)) return false;
@@ -2841,10 +2817,10 @@ static void VEduFitRenderChildren(HWND hWnd)
 	const int ch = static_cast<int>(rcClient.bottom - rcClient.top);
 	if (cw < 32 || ch < 32) return;
 
-	// 顶边：标题条下沿。客户区还是整窗（标题条是子窗口，必须留在客户区里），
-	// 所以这一步得我们自己做 —— 渲染层和宿主那条工具栏都从 y=0 让到 barH。
-	// 全屏时 barH 是 0，两者都回到 0，跟没窗口化一样。
-	const int top = (barH > 0 && barH < ch / 2) ? barH : 0;
+	// 顶边恒 0：客户区已经被 WM_NCCALCSIZE 整体让到标题条下面了，渲染层铺满
+	// 客户区就是「从标题条下沿开始」。全屏时 barH 是 0，客户区就是整窗，两边
+	// 一致。宿主自己那条广播工具栏也在这个坐标系里，跟着一起让，不用单独摆。
+	const int top = 0;
 
 	int alive = 0;
 	int wn = 0;
@@ -2888,83 +2864,10 @@ static void VEduFitRenderChildren(HWND hWnd)
 			hWnd, kid, cls[0] ? cls : L"-", kw, kh, nw, nh, tl.x, top, barH);
 	}
 
-	// 宿主自己的一条悬浮控件：极域广播的工具栏（AfxWnd80u，38 像素高），和
-	// 渲染层一样贴在客户区的 y=0，也就是被标题条压住的那一条。它不够「铺满
-	// 客户区」，进不了 kids[]，所以单算一份：跟着标题条一起让到 top。
-	// 让到下面之后它的 y 就是 barH 了，重新识别时得认这个位置，不能只认 0。
-	HWND strip = NULL;
-	{
-		AcquireSRWLockShared(&g_eduWinLock);
-		for (int i = 0; i < _countof(g_eduTracked); ++i) {
-			if (g_eduTracked[i].hwnd != hWnd) continue;
-			strip = g_eduTracked[i].topStrip;
-			break;
-		}
-		ReleaseSRWLockShared(&g_eduWinLock);
-		if (strip && (!IsWindow(strip) || GetParent(strip) != hWnd || !IsWindowVisible(strip)))
-			strip = NULL;
-		if (!strip) {
-			// 重新认一遍。判据全部按「一条贴在顶上的横条」来定：贴顶（原位的
-			// y=0，或者已经让我们挪到 top）、高度不到客户区四分之一、宽度占掉
-			// 大半。动画控件（SysAnimate32，56×56）和我们的标题条都过不了这几条。
-			for (HWND k = GetWindow(hWnd, GW_CHILD); k; k = GetWindow(k, GW_HWNDNEXT)) {
-				if (!IsWindowVisible(k) || VEduIsRenderKid(k)) continue;
-				RECT rc = {};
-				if (!GetWindowRect(k, &rc)) continue;
-				POINT tl = { rc.left, rc.top };
-				ScreenToClient(hWnd, &tl);
-				const int kw = static_cast<int>(rc.right - rc.left);
-				const int kh = static_cast<int>(rc.bottom - rc.top);
-				if (tl.y > top + 4 || tl.y < -4) continue;
-				if (kh < 8 || kh > ch / 4) continue;
-				if (kw < cw / 2) continue;
-				WCHAR cls[48] = {};
-				GetClassNameW(k, cls, _countof(cls));
-				if (wcsncmp(cls, kEduCaptionClass, _countof(kEduCaptionClass) - 1) == 0) continue;
-				strip = k;
-				break;
-			}
-		}
-	}
-	if (strip) {
-		RECT rc = {};
-		if (GetWindowRect(strip, &rc)) {
-			POINT tl = { rc.left, rc.top };
-			ScreenToClient(hWnd, &tl);
-			int kw = static_cast<int>(rc.right - rc.left);
-			const int kh = static_cast<int>(rc.bottom - rc.top);
-			// 宽度只压不拉：窗口比控件窄就压到客户区宽，宿主自己已经缩过就不动。
-			// 高度原样保留 —— 那条控件里的按钮是按这个高度摆的，按比例缩会把字裁掉。
-			if (kw > cw) kw = cw;
-			if (tl.x < 0) tl.x = 0;
-			if (kw > cw - tl.x) kw = cw - tl.x;
-			int sy = top;
-			if (sy + kh > ch) sy = (ch > kh) ? ch - kh : 0;
-			RECT want = { tl.x, sy, tl.x + kw, sy + kh };
-			AcquireSRWLockExclusive(&g_eduWinLock);
-			for (int i = 0; i < _countof(g_eduTracked); ++i) {
-				if (g_eduTracked[i].hwnd != hWnd) continue;
-				g_eduTracked[i].topStrip = strip;
-				g_eduTracked[i].topStripWant = want;
-				g_eduTracked[i].topStripWantSet = true;
-				g_eduTracked[i].topStripPinHits = 0;
-				break;
-			}
-			ReleaseSRWLockExclusive(&g_eduWinLock);
-			if (tl.x != want.left || tl.y != want.top
-				|| rc.right - rc.left != kw || rc.bottom - rc.top != kh) {
-				WCHAR cls[48] = {};
-				GetClassNameW(strip, cls, _countof(cls));
-				VDebugLog(L"fit strip parent=%p hwnd=%p class=%s %dx%d at %d,%d -> %dx%d at %d,%d bar=%d",
-					hWnd, strip, cls[0] ? cls : L"-",
-					static_cast<int>(rc.right - rc.left), kh, tl.x, tl.y, kw, kh,
-					want.left, want.top, barH);
-				g_eduPermitMove = true;
-				raMoveWindow(strip, want.left, want.top, kw, kh, TRUE);
-				g_eduPermitMove = false;
-			}
-		}
-	}
+	// 宿主自己排在顶上的那条广播工具栏不在这里摆：它和渲染层一样用客户区坐标，
+	// 客户区已经让到标题条下面了，它跟着走，我们既不用挪它，也不用压它的宽度。
+	// （以前那版把两条都往下推、把工具栏压到客户区宽 —— 压完里面的按钮会被 MFC
+	// 按新宽度重排，右边缺几个，用户看到的就是「控件被压坏了」。）
 
 	// 先登记再摆：摆的过程会走子类，子类拿这张表当判据。不先写进去，自己这一次
 	// 挪动也会被自己挡回来。
@@ -3006,10 +2909,6 @@ static void VEduFitRenderChildren(HWND hWnd)
 			SecureZeroMemory(g_eduTracked[i].kidInsetH, sizeof(g_eduTracked[i].kidInsetH));
 			SecureZeroMemory(g_eduTracked[i].kidWant, sizeof(g_eduTracked[i].kidWant));
 			SecureZeroMemory(g_eduTracked[i].kidWantSet, sizeof(g_eduTracked[i].kidWantSet));
-			g_eduTracked[i].topStrip = NULL;
-			SecureZeroMemory(&g_eduTracked[i].topStripWant, sizeof(g_eduTracked[i].topStripWant));
-			g_eduTracked[i].topStripWantSet = false;
-			g_eduTracked[i].topStripPinHits = 0;
 			g_eduTracked[i].kidCount = 0;
 			break;
 		}
@@ -3210,25 +3109,10 @@ bool TryScaleRenderBlit(HDC hdcDest, int x, int y, int cx, int cy, HDC hdcSrc, i
 	if (bm.bmWidth <= cw && bm.bmHeight <= ch)
 		return VEduScaleSkipLog(L"fits", wnd, hdcSrc, cx, cy);
 
-	// 渲染层要是被标题条盖着，就从标题条下面开始画 —— 否则整幅画面的顶上那一条
-	// 正好藏在标题条后面，看起来像少了一截。
-	int top = 0;
-	// 自己画的窗口没有父窗口：标题条是它自己的那一层，直接按它算。
-	HWND owner = kid ? GetParent(wnd) : wnd;
-	HWND cap = owner ? VEduCaptionOf(owner) : NULL;
-	// 标题条收起来的时候（全屏、或用户正把窗口拉到整屏）不能再往下让那一截：
-	// 让出来的地方没有任何东西负责画，窗口顶上就是一条空带子。
-	if (owner && cap && IsWindowVisible(cap) && VEduIsTracked(owner)) {
-		const int barH = VEduCaptionHeight(owner);
-		if (!kid) {
-			top = barH;
-		} else {
-			RECT wr = {}, pr = {};
-			if (GetWindowRect(wnd, &wr) && GetWindowRect(owner, &pr)) {
-				if (wr.top - pr.top < barH) top = barH;
-			}
-		}
-	}
+	// 顶边恒 0：客户区已经被 WM_NCCALCSIZE 让到标题条下面了，这个 DC 的原点
+	// （客户区 DC 也好、我们偏过原点的整窗 DC 也好，见 hkGetWindowDC）就在标题条
+	// 下沿，所以 (0,0) 起就是画面该在的地方，不用再让一截。
+	const int top = 0;
 	const int dh = ch - top;
 	if (dh < 32) return false;
 
@@ -3374,20 +3258,8 @@ bool TryScaleRenderDib(HDC hdcDest, int x, int y, int cx, int cy,
 	if (x != 0 || y != 0 || cx < fw - 2 || cy < fh - 2)
 		return VEduScaleSkipLog(L"dib-partial", wnd, NULL, cx, cy);
 
-	int top = 0;
-	HWND owner = kid ? GetParent(wnd) : wnd;
-	HWND cap = owner ? VEduCaptionOf(owner) : NULL;
-	if (owner && cap && IsWindowVisible(cap) && VEduIsTracked(owner)) {
-		const int barH = VEduCaptionHeight(owner);
-		if (!kid) {
-			top = barH;
-		} else {
-			RECT wr = {}, pr = {};
-			if (GetWindowRect(wnd, &wr) && GetWindowRect(owner, &pr)) {
-				if (wr.top - pr.top < barH) top = barH;
-			}
-		}
-	}
+	// 同 TryScaleRenderBlit：客户区原点已经在标题条下沿，顶边不用再让。
+	const int top = 0;
 	const int dh = ch - top;
 	if (dh < 32) return false;
 
@@ -5249,6 +5121,14 @@ HDC WINAPI hkGetWindowDC(__in_opt HWND hWnd) {
 				}
 			}
 		}
+	}
+	// 自绘标题条：客户区被 WM_NCCALCSIZE 让掉了顶上一条，而这支 DC 的原点在
+	// 窗口左上角 —— 宿主照老习惯拿 (0,0) 当画面起点，整幅就会压到标题条底下，
+	// 底下还少一条。把原点整体挪下去 barH，坐标语义重新和客户区对齐；
+	// 画面超出窗口底边的那一截由窗口矩形自己裁掉。
+	if (dc && hWnd && !nativeFrame && forceWindowed) {
+		const int barH = VEduBarHOf(hWnd);
+		if (barH > 0) SetViewportOrgEx(dc, 0, barH, NULL);
 	}
 	return dc;
 }
