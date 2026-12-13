@@ -1,5 +1,6 @@
 ﻿#include "HooksCommon.h"
 #include "GuardWindow.h"
+#include "GuardUnlock.h"
 #include "ReplaceCodec.h"
 
 // ===== GuardWindow ============================================================
@@ -1028,7 +1029,17 @@ static bool VEduCoversMonitor(HWND hWnd, int cx, int cy)
 	}
 	const int mw = mi.rcMonitor.right - mi.rcMonitor.left;
 	const int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
-	return cx >= mw - 2 && cy >= mh - 2;
+	if (cx >= mw - 2 && cy >= mh - 2) return true;
+	// 多屏还有另一种「整屏」：Veyon 的 LockWidget 用 QScreen::virtualSize() 定尺寸，
+	// 那是**所有屏幕拼起来的联合矩形**，比任何单块显示器都大，上面那条永远不成立。
+	// （WindowsInputDeviceFunctions / LockWidget.cpp 里 setFixedSize(leftMostScreen
+	// ->virtualSize())。）单屏时联合矩形就等于屏幕，多判一次也不会多命中什么。
+	// 只在「确实有第二块屏」时才按虚拟桌面判，免得缩放不一致的单屏被误判。
+	const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+	const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+	if (vw > mw + 2 && vh > mh + 2)
+		return cx >= vw - 2 && cy >= vh - 2;
+	return false;
 }
 
 // 算一块窗口化后的矩形：工作区的百分比，居中。类名有记忆就用记忆里的比例。
@@ -3668,9 +3679,21 @@ static bool VEduIsShellSurface(HWND hWnd)
 	static const wchar_t* const kCls[] = {
 		L"Progman", L"WorkerW", L"SHELLDLL_DefView",
 		L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd",
+		// Veyon 的 setStartMenuState(false) 还会藏开始菜单。老版（Win10 之前的
+		// 那套开始菜单宿主）类名是 DV2ControlHost，专用，直接认。
+		L"DV2ControlHost",
 	};
 	for (int i = 0; i < _countof(kCls); ++i)
 		if (wcscmp(cls, kCls[i]) == 0) return true;
+	// UWP 那版开始菜单的类名（Windows.UI.Core.CoreWindow）是所有 UWP 窗口共用的，
+	// 照类名一把抓等于不让任何 UWP 窗口被藏 —— 只认标题是 "Start" 的那一个，
+	// 和 Veyon 自己 FindWindow(类名, L"Start") 拿到的是同一个窗口。
+	// 用 FindWindow 而不是 GetWindowText：后者对别人的窗口是一次 SendMessage，
+	// 被藏着的开始菜单要是不处理消息，宿主的 UI 线程就卡在这儿了。
+	if (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+		HWND startMenu = FindWindowW(L"Windows.UI.Core.CoreWindow", L"Start");
+		if (startMenu && startMenu == hWnd) return true;
+	}
 	return false;
 }
 
@@ -4658,6 +4681,14 @@ void VEduSweepFullScreenWindows()
 void VEduSampleTrackedWindows()
 {
 	if (!loaded) return;
+	// 窗口化期间顺手把宿主按下去的那几样抬回来：任务栏/开始菜单被 EnableWindow(FALSE)
+	// 之后点不动、被 SetupAPI 停用的 HID 设备直接消失，这两条都不经过任何钩子。
+	// 各自内部有节流（shell 2 秒、设备 15 秒），放在巡查里每趟调一次没负担。
+	// 用户放行全屏时不碰：那时候藏任务栏本来就是宿主该做的事。
+	if (forceWindowed) {
+		VUnlockShellUsable();
+		VUnlockDisabledHidDevices();
+	}
 	g_eduUiThread = GetCurrentThreadId();
 	struct Snap { HWND hwnd; WCHAR cls[48]; int cx, cy; };
 	Snap snaps[_countof(g_eduTracked)] = {};
