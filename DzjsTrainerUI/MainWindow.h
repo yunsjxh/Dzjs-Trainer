@@ -161,6 +161,8 @@ private:
 	// 没等到 FLTK 窗口时不再杀进程，而是让教师端以自己的窗口独立运行。
 	bool teacherStandalone = false;
 	ULONGLONG teacherLaunchDeadline = 0;
+	// 抓不到教师端窗口时，每秒把子进程的顶层窗口往日志里记一遍的上次时刻。
+	ULONGLONG teacherWindowDumpAt = 0;
 	HWND teacherRefreshButton = nullptr;
 	HWND teacherViewButton = nullptr;
 	HWND teacherChatInput = nullptr;

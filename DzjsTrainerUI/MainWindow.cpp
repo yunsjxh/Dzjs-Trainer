@@ -3567,6 +3567,11 @@ std::wstring StripMarkup(LPCWSTR input) {
 struct TeacherWindowSearch {
 	DWORD processId = 0;
 	HWND window = nullptr;
+	// 类名不是 FLTK 的候选。教师端 exe 换过几轮，注册的窗口类名不一定永远叫
+	// "FLTK"；只认一个名字时，窗口明明已经在跑，我们却一直抓不到它，10 秒后
+	// 才退到「独立运行」——表现出来就是「点了没反应」。所以留一个兜底：只要是
+	// 子进程自己的、没有属主的顶层窗口，客户区大到不像消息框，就算候选。
+	HWND fallback = nullptr;
 	// 独立运行模式下要把控制台留着给用户看，不能再扫一遍藏起来。
 	bool hideConsole = true;
 };
@@ -3587,11 +3592,41 @@ BOOL CALLBACK FindTeacherWindow(HWND hwnd, LPARAM parameter)
 		if (search->hideConsole) ShowWindow(hwnd, SW_HIDE);
 		return TRUE;
 	}
-	if (search->window || lstrcmpW(className, L"FLTK") != 0 || GetWindow(hwnd, GW_OWNER) != nullptr)
+	if (search->window || GetWindow(hwnd, GW_OWNER) != nullptr)
 		return TRUE;
 	RECT client{};
-	if (GetClientRect(hwnd, &client) && client.right >= 320 && client.bottom >= 200) {
-		search->window = hwnd;
+	if (!GetClientRect(hwnd, &client) || client.right < 320 || client.bottom < 200)
+		return TRUE;
+	if (lstrcmpW(className, L"FLTK") == 0) search->window = hwnd;
+	else if (!search->fallback) search->fallback = hwnd;
+	return TRUE;
+}
+
+struct TeacherWindowDump {
+	DWORD processId = 0;
+	int count = 0;
+};
+
+// 抓不到窗口时把子进程的顶层窗口原样记一遍：日志里能直接看出是没有窗口
+// （进程起来就退了 / 被杀软拦了）、类名不是 FLTK、还是尺寸被当成对话框滤掉。
+BOOL CALLBACK LogTeacherWindow(HWND hwnd, LPARAM parameter)
+{
+	auto* dump = reinterpret_cast<TeacherWindowDump*>(parameter);
+	if (!dump) return TRUE;
+	DWORD pid = 0;
+	GetWindowThreadProcessId(hwnd, &pid);
+	if (pid != dump->processId) return TRUE;
+	wchar_t className[64]{};
+	GetClassNameW(hwnd, className, _countof(className));
+	RECT client{};
+	GetClientRect(hwnd, &client);
+	++dump->count;
+	if (currentLogger) {
+		// 不读标题：跨进程 GetWindowText 会给对方发消息，教师端卡住时这里
+		// 也会跟着卡。
+		currentLogger->LogInfo(L"教师端窗口 hwnd=%p class=%s client=%ldx%ld visible=%d owner=%d",
+			hwnd, className, client.right - client.left, client.bottom - client.top,
+			IsWindowVisible(hwnd) ? 1 : 0, GetWindow(hwnd, GW_OWNER) ? 1 : 0);
 	}
 	return TRUE;
 }
@@ -11698,7 +11733,7 @@ bool MainWindow::AttachEmbeddedTeacherGui()
 	if (!teacherChildWindow || !IsWindow(teacherChildWindow)) {
 		TeacherWindowSearch search{ teacherProcessId, nullptr };
 		EnumWindows(FindTeacherWindow, reinterpret_cast<LPARAM>(&search));
-		teacherChildWindow = search.window;
+		teacherChildWindow = search.window ? search.window : search.fallback;
 	}
 	if (!teacherChildWindow) return false;
 
@@ -11716,12 +11751,24 @@ bool MainWindow::AttachEmbeddedTeacherGui()
 	SetLastError(ERROR_SUCCESS);
 	SetParent(teacherChildWindow, teacherHostWindow);
 	if (GetParent(teacherChildWindow) != teacherHostWindow) {
+		const DWORD error = GetLastError();
+		if (currentLogger)
+			currentLogger->LogWarn(L"教师端挂接失败 hwnd=%p err=%lu", teacherChildWindow, error);
 		teacherChildWindow = nullptr;
 		return false;
 	}
 	SetWindowPos(teacherChildWindow, HWND_TOP, 0, 0, 0, 0,
 		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 	ShowWindow(teacherChildWindow, SW_SHOW);
+	if (currentLogger) {
+		wchar_t className[64]{};
+		GetClassNameW(teacherChildWindow, className, _countof(className));
+		RECT rect{};
+		GetWindowRect(teacherChildWindow, &rect);
+		currentLogger->LogInfo(L"教师端已嵌入 hwnd=%p class=%s rect=%ld,%ld %ldx%ld",
+			teacherChildWindow, className, rect.left, rect.top,
+			rect.right - rect.left, rect.bottom - rect.top);
+	}
 	SetWindowTextW(teacherLaunchButton, L"关闭教师端");
 	teacherLaunchPending = false;
 	teacherStandalone = false;
@@ -11748,25 +11795,26 @@ void MainWindow::LaunchEmbeddedTeacherGui()
 		base + L"\\JiYuTeacherGui.exe"
 	};
 	std::wstring executable;
+	// 先让内嵌资源过一遍。原来这里先看磁盘、有就直接用，于是第一次释放出来的
+	// 那份会一直用到今天，exe 里带的更新版本永远落不了地。
+	const wchar_t* embedded = JTAppEnsureTeacherGuiDirect();
+	if (embedded && *embedded && GetFileAttributesW(embedded) != INVALID_FILE_ATTRIBUTES)
+		executable = embedded;
 	for (const auto& candidate : candidates) {
+		if (!executable.empty()) break;
 		if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
 			executable = candidate;
 			break;
 		}
 	}
 	if (executable.empty()) {
-		// 发行包里只有一个 exe，教师端是内嵌资源：第一次点进来时落到同目录的
-		// TeacherEndpoint 下。磁盘上已经有一份就直接用那份。
-		const wchar_t* embedded = JTAppEnsureTeacherGuiDirect();
-		if (embedded && *embedded) executable = embedded;
-		if (executable.empty()) {
-			const wchar_t* why = JTAppTeacherGuiFailureDirect();
-			std::wstring detail = L"教师端程序没有释放出来。\n\n";
-			detail += (why && *why) ? why : L"主程序里带着它，但程序目录、用户目录、临时目录都没写成功。";
-			MessageBoxW(_hWnd, detail.c_str(), L"网络工具", MB_OK | MB_ICONERROR);
-			return;
-		}
+		const wchar_t* why = JTAppTeacherGuiFailureDirect();
+		std::wstring detail = L"教师端程序没有释放出来。\n\n";
+		detail += (why && *why) ? why : L"主程序里带着它，但程序目录、用户目录、临时目录都没写成功。";
+		MessageBoxW(_hWnd, detail.c_str(), L"网络工具", MB_OK | MB_ICONERROR);
+		return;
 	}
+	if (currentLogger) currentLogger->LogInfo(L"启动教师端 path=%s", executable.c_str());
 	std::wstring commandLine = L"\"" + executable + L"\"";
 	std::wstring workingDirectory = executable;
 	const size_t executableSlash = workingDirectory.find_last_of(L"\\/");
@@ -11781,14 +11829,23 @@ void MainWindow::LaunchEmbeddedTeacherGui()
 	// 用户。改成创建一个隐藏的控制台，嵌入成功就扫掉，失败就把它显示出来。
 	if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
 		CREATE_NEW_PROCESS_GROUP, nullptr, workingDirectory.c_str(), &startup, &process)) {
-		MessageBoxW(_hWnd, L"\u542f\u52a8\u6559\u5e08\u7aef\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5 TeacherEndpoint \u6587\u4ef6\u548c\u4f9d\u8d56\u5e93\u3002", L"\u7f51\u7edc\u5de5\u5177", MB_OK | MB_ICONERROR);
+		const DWORD error = GetLastError();
+		if (currentLogger)
+			currentLogger->LogError2(L"启动教师端失败 path=%s err=%lu", executable.c_str(), error);
+		wchar_t detail[512]{};
+		swprintf_s(detail, L"启动教师端失败，请检查 TeacherEndpoint 文件和依赖库。\n\n%s\n错误码 %lu",
+			executable.c_str(), error);
+		MessageBoxW(_hWnd, detail, L"网络工具", MB_OK | MB_ICONERROR);
 		return;
 	}
 	CloseHandle(process.hThread);
+	if (currentLogger)
+		currentLogger->LogInfo(L"教师端进程已启动 pid=%lu waitexpect=10000ms", process.dwProcessId);
 	teacherProcess = process.hProcess;
 	teacherProcessId = process.dwProcessId;
 	teacherLaunchPending = true;
 	teacherLaunchDeadline = GetTickCount64() + 10000;
+	teacherWindowDumpAt = 0;
 	SetWindowTextW(teacherLaunchButton, L"\u53d6\u6d88\u542f\u52a8");
 	WaitForInputIdle(teacherProcess, 100);
 	AttachEmbeddedTeacherGui();
@@ -11806,7 +11863,26 @@ void MainWindow::EnterStandaloneTeacherGui()
 		ShowWindow(target, SW_SHOW);
 		SetForegroundWindow(target);
 	}
+	if (currentLogger) {
+		wchar_t className[64]{};
+		if (target) GetClassNameW(target, className, _countof(className));
+		currentLogger->LogInfo(L"教师端独立运行 pid=%lu target=%p class=%s",
+			teacherProcessId, target, target ? className : L"-");
+	}
 	if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"关闭教师端");
+	if (!target) {
+		// 进程活着但一个窗口都没有。缺 64 位 VC++ 运行库、被杀软拦在半路、
+		// 或者这个版本本来就只有控制台而控制台被别的策略吞掉，都会长这样。
+		// 一句话告诉用户 pid 和该怎么办，别再让它静默地什么都不发生。
+		wchar_t detail[512]{};
+		swprintf_s(detail,
+			L"教师端进程（pid %lu）在运行，但没有创建任何窗口。\n\n"
+			L"先装一遍 64 位 VC++ 运行库（vc_redist.x64）；如果已经装过，多半是杀毒\n"
+			L"软件把它拦了，把程序目录加成信任再试。\n\n"
+			L"日志里会记下这个 pid 的窗口清单，导出来能给开发者看。",
+			teacherProcessId);
+		MessageBoxW(_hWnd, detail, L"网络工具", MB_OK | MB_ICONWARNING);
+	}
 	AppendNetworkResult(target
 		? L"教师端没有 FLTK 窗口，已改为独立窗口运行"
 		: L"教师端没有可嵌入的 FLTK 窗口，已在后台独立运行（没有可见窗口）");
@@ -11844,6 +11920,10 @@ void MainWindow::PollEmbeddedTeacherGui()
 	if (!teacherProcess) return;
 	DWORD exitCode = STILL_ACTIVE;
 	if (!GetExitCodeProcess(teacherProcess, &exitCode) || exitCode != STILL_ACTIVE) {
+		// 退出码是判定的关键：0xC0000135 是缺依赖库，0xC0000142 是 DLL 初始化失败，
+		// 杀软静默拦掉的通常没有退出码可言（进程根本没跑起来）。
+		if (currentLogger)
+			currentLogger->LogWarn(L"教师端已退出 pid=%lu exitCode=0x%08X", teacherProcessId, exitCode);
 		CloseHandle(teacherProcess);
 		teacherProcess = nullptr;
 		teacherProcessId = 0;
@@ -11851,15 +11931,20 @@ void MainWindow::PollEmbeddedTeacherGui()
 		teacherLaunchPending = false;
 		teacherStandalone = false;
 		teacherLaunchDeadline = 0;
+		teacherWindowDumpAt = 0;
 		if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"启动教师端");
-		AppendNetworkResult(L"教师端已退出");
+		wchar_t detail[128]{};
+		swprintf_s(detail, L"教师端已退出（退出码 0x%08X）", exitCode);
+		AppendNetworkResult(detail);
 		InvalidateRect(_hWnd, nullptr, FALSE);
 		return;
 	}
 	// The endpoint can create its console after the FLTK window. Sweep on every
 	// timer tick so a late console cannot remain visible after embedding.
 	// 独立运行时反过来，控制台是用户唯一能操作的窗口，必须留着。
-	TeacherWindowSearch consoleSweep{ teacherProcessId, nullptr, !teacherStandalone };
+	TeacherWindowSearch consoleSweep;
+	consoleSweep.processId = teacherProcessId;
+	consoleSweep.hideConsole = !teacherStandalone;
 	EnumWindows(FindTeacherWindow, reinterpret_cast<LPARAM>(&consoleSweep));
 	if (teacherChildWindow && !IsWindow(teacherChildWindow)) {
 		teacherChildWindow = nullptr;
@@ -11868,6 +11953,17 @@ void MainWindow::PollEmbeddedTeacherGui()
 	}
 	if (!teacherChildWindow) {
 		if (AttachEmbeddedTeacherGui()) return;
+		// 还没抓到时每秒把子进程的顶层窗口记一遍。日志里没有这一行，说明进程
+		// 根本没建窗口；有这一行而 class 不是 FLTK，就是认类名认窄了。
+		const ULONGLONG now = GetTickCount64();
+		if (now - teacherWindowDumpAt >= 1000) {
+			teacherWindowDumpAt = now;
+			TeacherWindowDump dump{ teacherProcessId, 0 };
+			EnumWindows(LogTeacherWindow, reinterpret_cast<LPARAM>(&dump));
+			if (currentLogger && dump.count == 0)
+				currentLogger->LogInfo(L"教师端暂无顶层窗口 pid=%lu pending=%d",
+					teacherProcessId, teacherLaunchPending ? 1 : 0);
+		}
 		if (teacherLaunchPending && teacherLaunchDeadline && GetTickCount64() >= teacherLaunchDeadline) {
 			// 不再 TerminateProcess：非 FLTK 的教师端（公开的 Python 版）根本没有
 			// FLTK 窗口，杀掉它等于把唯一能用的界面也一起收走。
