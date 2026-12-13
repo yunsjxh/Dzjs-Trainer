@@ -2544,18 +2544,20 @@ static bool VEduLockWindowGeometry(HWND hWnd, int& x, int& y, int& cx, int& cy, 
 		const bool sizeOff = !(uFlags & SWP_NOSIZE) && (cx != ww || cy != wh);
 		if (!moveOff && !sizeOff) return false;
 		if (!VEduKidPinBudgetOk(hWnd)) return false;
-		// 宿主没越界就让它摆。渲染层现在铺满整个客户区，宿主的布局定时器本来
+		// 宿主没越界就让它摆。渲染层现在从标题条下面开始，宿主的布局定时器本来
 		// 就是按当前窗口尺寸摆的，摆出来的值和我们要的一致；而 want 最多滞后
 		// 一个巡查周期（60ms），拿这个旧值去盖宿主的新尺寸，画面就会一帧大
 		// 一帧小 —— 用户看到的是「缩放一直在抽」。只有它想摆回整屏（比客户区
-		// 还大）时才拦，那才是这条闸真正要挡的东西。
+		// 还大）、或者想把渲染层顶回 y=0（盖到标题条上、底边又留一条黑）时才拦，
+		// 那才是这条闸真正要挡的东西。
 		HWND parent = GetParent(hWnd);
 		RECT prc = {};
 		if (parent && GetClientRect(parent, &prc)) {
 			const int pcw = static_cast<int>(prc.right - prc.left);
 			const int pch = static_cast<int>(prc.bottom - prc.top);
 			if (!(uFlags & SWP_NOSIZE) && cx > 0 && cy > 0
-				&& cx <= pcw + 4 && cy <= pch + 4 && x >= -4 && y >= -4)
+				&& cx <= pcw + 4 && cy <= pch + 4
+				&& x >= -4 && y >= want.top - 4)
 				return false;
 		}
 		static volatile LONG s_kidLog = 0;
@@ -2767,13 +2769,20 @@ static void VEduFitRenderChildren(HWND hWnd)
 		ScreenToClient(hWnd, &tl);
 		const int kw = static_cast<int>(rc.right - rc.left);
 		const int kh = static_cast<int>(rc.bottom - rc.top);
-		// 渲染层按**整个客户区**铺，不再往下让出标题条那一截。
-		// 让出去的时候窗口和渲染层必须精确差一个 barH，任何一处多算/少算都会在
-		// 窗口底边留一条白 —— 宿主的布局定时器和我们的巡查一直在抢这个高度，
-		// 抢输的那一拍就露白。铺满之后这条缝不存在了：多出来的高度由渲染层自己
-		// 盖住，画面靠缩放从标题条下面开始画（见 TryScaleRenderBlit 的 top）。
+		// 渲染层从标题条下面开始，高度正好等于「客户区减标题条」。
+		//
+		// 标题条是盖在客户区上的一层，不占非客户区 —— 窗口高度按「画面 + 标题条」
+		// 算，客户区就比画面高出整整一个 barH。极域这类宿主自己按比例自适应、
+		// 居中摆放，多出来的高度会被它平均分到上下两边：上面那条被标题条盖住，
+		// 下面那条露在窗口底边，看起来就是「底下一条黑」。
+		// 把渲染层按 barH 下移之后，它的客户区比例和画面一致，自适应正好填满。
+		//
+		// 以前这里是铺满整个客户区、靠 BitBlt 钩子把画面重新缩一遍。那条路只在
+		// 宿主用 GDI 贴图时成立；用 D3D/DirectDraw 渲染的版本钩子根本看不见，
+		// 黑边就留在那儿了。
+		const int top = (barH > 0 && barH < ch / 2) ? barH : 0;
 		const int nw = cw - insetW[i];
-		const int nh = ch - insetH[i];
+		const int nh = ch - insetH[i] - top;
 		if (nw < 32 || nh < 32) continue;
 		// 画面整帧缩进客户区之后就不需要滚动了，滚动条留着只会压住右边和下边
 		// 一条。这个函数在 WM_SIZE 之后跑，不在绘制里，改客户区不会引起重绘循环。
@@ -2783,15 +2792,15 @@ static void VEduFitRenderChildren(HWND hWnd)
 		// 渲染层本身铺满，底边永远和客户区底边对齐。
 		wantKid[wn] = kid;
 		wantRect[wn].left = tl.x;
-		wantRect[wn].top = 0;
+		wantRect[wn].top = top;
 		wantRect[wn].right = tl.x + nw;
-		wantRect[wn].bottom = nh;
+		wantRect[wn].bottom = top + nh;
 		++wn;
-		if (nw == kw && nh == kh && tl.y == 0) continue;
+		if (nw == kw && nh == kh && tl.y == top) continue;
 		WCHAR cls[48] = {};
 		GetClassNameW(kid, cls, _countof(cls));
 		VDebugLog(L"fit child parent=%p child=%p class=%s %dx%d -> %dx%d at %d,%d bar=%d",
-			hWnd, kid, cls[0] ? cls : L"-", kw, kh, nw, nh, tl.x, 0, barH);
+			hWnd, kid, cls[0] ? cls : L"-", kw, kh, nw, nh, tl.x, top, barH);
 	}
 
 	// 先登记再摆：摆的过程会走子类，子类拿这张表当判据。不先写进去，自己这一次
