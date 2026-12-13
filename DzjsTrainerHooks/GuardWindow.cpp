@@ -1275,43 +1275,13 @@ static int VEduCaptionHeight(HWND hWnd)
 	return h;
 }
 
-// 标题条占掉的那一截，记在窗口属性上。
+// 标题条占掉的那一截由 VEduFitRenderChildren 一处裁决：客户区还是整窗，
+// 宿主自己排在顶上的控件（渲染层、那条广播工具栏）挨个从 y=0 让到 barH。
 //
-// 这一截不是「盖在内容上」，而是**从客户区里让出去**：WM_NCCALCSIZE 把
-// rgrc[0].top 往下推 barH，宿主拿到的客户区自己就是从标题条下面开始的。
-// 它的工具栏、渲染层、按钮全都是照客户区摆的，于是自动落到标题条下面 ——
-// 不用我们一个个去挪，也就没有「我们摆下去、它的布局定时器摆回来」这一仗。
-//
-// 走窗口属性而不是 g_eduWinLock：NCCALCSIZE 每摆一次窗口都会来问，钩子栈上
-// 为这点数据去等锁，撞上巡查线程就是一次没必要的停顿。
-static const WCHAR kEduBarHProp[] = L"DzjsTrainerEduBarH";
-
-static int VEduBarHOf(HWND hWnd)
-{
-	if (!hWnd) return 0;
-	return static_cast<int>(reinterpret_cast<INT_PTR>(GetPropW(hWnd, kEduBarHProp)));
-}
-
-// 改属性 + 让系统按新值重算一次非客户区。值没变就什么都不做 —— 宿主摆尺寸
-// 的频率很高，每条都发一次 SWP_FRAMECHANGED 等于每帧重算一遍。
-static void VEduSyncCaptionInset(HWND parent, int barH)
-{
-	if (!parent || !IsWindow(parent)) return;
-	if (barH < 0) barH = 0;
-	const int old = VEduBarHOf(parent);
-	if (old == barH) return;
-	SetPropW(parent, kEduBarHProp, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(barH)));
-	if (!raSetWindowPos) return;
-	const bool permit = g_eduPermitMove;
-	g_eduPermitMove = true;
-	raSetWindowPos(parent, NULL, 0, 0, 0, 0,
-		SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-	g_eduPermitMove = permit;
-	static volatile LONG s_insetLog = 0;
-	if (InterlockedIncrement(&s_insetLog) <= 16)
-		VDebugLog(L"caption inset parent=%p bar=%d->%d", parent, old, barH);
-}
-
+// 也试过反过来做 —— 让 WM_NCCALCSIZE 把 rgrc[0].top 推下 barH，指望宿主照新
+// 客户区自己重排。这个版本的广播窗口不重排：它按自己记的画面尺寸摆子窗口
+// （日志里窗口已经缩到 1093 宽，渲染层还是 1718），客户区让出去的这一截，
+// 它照样拿 y=0 去摆，等于白让。所以让位只能由我们做。
 static HFONT VEduCaptionFont(HWND hWnd, int dpi)
 {
 	if (g_eduCap.font && g_eduCap.fontDpi == dpi) return g_eduCap.font;
@@ -1714,9 +1684,6 @@ static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH,
 	const int w = static_cast<int>(rcWin.right - rcWin.left);
 	const int h = barH > 0 ? barH : 1;
 	if (w <= 0) return;
-	// 先把「标题条占多高」记到窗口上，客户区才会从它下面开始。摆条之前做，
-	// 免得这一拍宿主还按老客户区布局、我们看到的是还没让位的那一帧。
-	VEduSyncCaptionInset(parent, show ? barH : 0);
 	RECT now = {};
 	const bool visible = IsWindowVisible(bar) != FALSE;
 	if (!show && !visible) return;
@@ -1942,11 +1909,6 @@ static int VEduLayoutCaption(HWND parent)
 
 static void VEduDestroyCaption(HWND parent)
 {
-	if (parent && IsWindow(parent) && VEduBarHOf(parent) != 0) {
-		// 条没了就得把客户区还回去：不然窗口顶部一直空着一条，画面缩在下面。
-		VEduSyncCaptionInset(parent, 0);
-		RemovePropW(parent, kEduBarHProp);
-	}
 	HWND bar = VEduCaptionOf(parent);
 	if (!bar) return;
 	VEduBindCaption(parent, NULL);
@@ -2053,37 +2015,24 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		}
 		break;
 	}
-	// 客户区从标题条下面开始 —— 顶上那一截是**让出去**的，不是盖在内容上面。
+	// 整个窗口都算客户区。宿主本来就把画面画到整个窗口矩形上（无边框窗口的
+	// 常规写法），这里再留一圈非客户区，同一幅画就会错开一个标题栏的高度画出
+	// 两份 —— 屏幕上看起来就是两个窗口叠在一起，右上角还露出一块没画到的黑。
 	//
-	// 宿主把画面画到整个窗口矩形上（无边框窗口的常规写法），所以以前这里一律
-	// return 0，整个窗口都是客户区，标题条只能压着内容画。代价是所有宿主控件
-	// 也跟着被压：极域那条 38 像素的广播工具栏贴在 y=0，被标题条盖得只剩一条边。
-	//
-	// 让出 barH 之后，宿主拿到的客户区自己就在标题条下面，它的工具栏、渲染层、
-	// 按钮全按这个客户区摆 —— 不用我们一个个去挪，也就没有「我们摆下去、它的
-	// 布局定时器摆回来」这一仗。画面如果仍然铺到整窗（拿 GetWindowDC 那种），
-	// 顶层那一条会被标题条盖住，和以前一样；但控件不会再被盖。
+	// 标题条本身是个 WS_POPUP 的 owned 窗口（见 VEduPlaceCaption），它盖在
+	// 窗口顶上那一条，不占非客户区；顶上那一截谁让位，交给
+	// VEduFitRenderChildren 一处裁决 —— 宿主不会照新客户区重排自己的子窗口。
 	case WM_NCCALCSIZE:
 		{
 			// wParam 是 TRUE 才需要重算客户区。一条都不来，说明窗口创建之后没人
 			// 再算过非客户区 —— 客户区尺寸会停在创建时那一套（带边框的）。
 			static volatile LONG s_nc = 0;
 			if (InterlockedIncrement(&s_nc) <= 12)
-				VDebugLog(L"nccalc hwnd=%p wParam=%d bar=%d", hWnd,
-					static_cast<int>(wParam), VEduBarHOf(hWnd));
+				VDebugLog(L"nccalc hwnd=%p wParam=%d", hWnd, static_cast<int>(wParam));
 		}
 		// nativeFrame：非客户区交回系统，客户区从标题栏下面开始，系统自己画边框
 		// 和标题栏，拖拽走 SC_SIZE。宿主的整窗绘制由 hkGetWindowDC 剪到客户区。
-		if (forceWindowed && wParam && !nativeFrame) {
-			// 窗口太矮就不推：推成负高度，宿主会拿到一个畸形的客户区。
-			const int barH = VEduBarHOf(hWnd);
-			if (barH > 0) {
-				NCCALCSIZE_PARAMS* np = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
-				if (np && barH + 64 < np->rgrc[0].bottom - np->rgrc[0].top)
-					np->rgrc[0].top += barH;
-			}
-			return 0;
-		}
+		if (forceWindowed && wParam && !nativeFrame) return 0;
 		break;
 	// 边框拖不动的原因同理：宿主的命中测试把整块都当客户区。边缘先自己判，
 	// 剩下的（标题条、按钮）走各自的窗口，客户区交给宿主。
@@ -2892,10 +2841,10 @@ static void VEduFitRenderChildren(HWND hWnd)
 	const int ch = static_cast<int>(rcClient.bottom - rcClient.top);
 	if (cw < 32 || ch < 32) return;
 
-	// 顶边恒 0：客户区已经整体让到标题条下面了（WM_NCCALCSIZE 推了 barH），
-	// 渲染层铺满客户区就是「从标题条下沿开始」，不用再加一次偏移。全屏时
-	// barH 是 0，客户区就是整窗，两边一致。
-	const int top = 0;
+	// 顶边：标题条下沿。客户区还是整窗（标题条是子窗口，必须留在客户区里），
+	// 所以这一步得我们自己做 —— 渲染层和宿主那条工具栏都从 y=0 让到 barH。
+	// 全屏时 barH 是 0，两者都回到 0，跟没窗口化一样。
+	const int top = (barH > 0 && barH < ch / 2) ? barH : 0;
 
 	int alive = 0;
 	int wn = 0;
@@ -2911,15 +2860,14 @@ static void VEduFitRenderChildren(HWND hWnd)
 		ScreenToClient(hWnd, &tl);
 		const int kw = static_cast<int>(rc.right - rc.left);
 		const int kh = static_cast<int>(rc.bottom - rc.top);
-		// 渲染层铺满整个客户区。客户区已经被 WM_NCCALCSIZE 让掉 barH，本身就
-		// 是画面比例（窗口高度 = 画面高 + 标题条，客户区 = 画面高），铺满即正好
-		// 等于画面，不用再减一次，也不会在底边留黑。
+		// 渲染层铺满「标题条下面那一块」。窗口高度按「画面 + 标题条」算，所以
+		// 客户区减掉 top 之后的高宽比就是画面本身的比例，宿主的自适应不用再
+		// 上下留边，底下那条黑也就没有了。
 		//
-		// 以前铺满的是「含标题条那一截的客户区」，比例比画面高，宿主的自适应
-		// 只能上下留边：上面那条被标题条盖住，下面那条露出来就是「底下一条黑」。
-		// 那会儿是靠把渲染层往下推 barH 来凑比例的，现在客户区本身就是对的。
+		// 反过来铺满整窗（含标题条那一截）时，客户区比例比画面高，宿主居中
+		// 自适应只能上下留边：上面那条被标题条盖住，下面那条露在窗口底边。
 		const int nw = cw - insetW[i];
-		const int nh = ch - insetH[i];
+		const int nh = ch - insetH[i] - top;
 		if (nw < 32 || nh < 32) continue;
 		// 画面整帧缩进客户区之后就不需要滚动了，滚动条留着只会压住右边和下边
 		// 一条。这个函数在 WM_SIZE 之后跑，不在绘制里，改客户区不会引起重绘循环。
@@ -2941,9 +2889,9 @@ static void VEduFitRenderChildren(HWND hWnd)
 	}
 
 	// 宿主自己的一条悬浮控件：极域广播的工具栏（AfxWnd80u，38 像素高），和
-	// 渲染层一样贴在客户区的 y=0。客户区让出标题条之后，它已经自动落在标题条
-	// 下面了，这里只剩一件事要做：窗口比它窄的时候把宽度压到客户区，别让它
-	// 伸到窗口外面去。它不够「铺满客户区」，进不了 kids[]，所以单算一份。
+	// 渲染层一样贴在客户区的 y=0，也就是被标题条压住的那一条。它不够「铺满
+	// 客户区」，进不了 kids[]，所以单算一份：跟着标题条一起让到 top。
+	// 让到下面之后它的 y 就是 barH 了，重新识别时得认这个位置，不能只认 0。
 	HWND strip = NULL;
 	{
 		AcquireSRWLockShared(&g_eduWinLock);
@@ -2956,9 +2904,9 @@ static void VEduFitRenderChildren(HWND hWnd)
 		if (strip && (!IsWindow(strip) || GetParent(strip) != hWnd || !IsWindowVisible(strip)))
 			strip = NULL;
 		if (!strip) {
-			// 重新认一遍。判据全部按「一条贴在顶上的横条」来定：贴顶、高度不到客户区
-			// 四分之一、宽度占掉大半。动画控件（SysAnimate32，56×56）和我们的标题条
-			// 都过不了这几条。
+			// 重新认一遍。判据全部按「一条贴在顶上的横条」来定：贴顶（原位的
+			// y=0，或者已经让我们挪到 top）、高度不到客户区四分之一、宽度占掉
+			// 大半。动画控件（SysAnimate32，56×56）和我们的标题条都过不了这几条。
 			for (HWND k = GetWindow(hWnd, GW_CHILD); k; k = GetWindow(k, GW_HWNDNEXT)) {
 				if (!IsWindowVisible(k) || VEduIsRenderKid(k)) continue;
 				RECT rc = {};
@@ -2967,7 +2915,7 @@ static void VEduFitRenderChildren(HWND hWnd)
 				ScreenToClient(hWnd, &tl);
 				const int kw = static_cast<int>(rc.right - rc.left);
 				const int kh = static_cast<int>(rc.bottom - rc.top);
-				if (tl.y > 4 || tl.y < -4) continue;
+				if (tl.y > top + 4 || tl.y < -4) continue;
 				if (kh < 8 || kh > ch / 4) continue;
 				if (kw < cw / 2) continue;
 				WCHAR cls[48] = {};
