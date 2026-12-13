@@ -245,6 +245,9 @@ extern fnSetWindowLongW faSetWindowLongW;
 extern fnSetWindowLongPtrW faSetWindowLongPtrW;
 extern fnShowWindow faShowWindow;
 extern fnShowWindowAsync faShowWindowAsync;
+// shell 可用性那一半（任务栏/开始菜单被 EnableWindow(FALSE)）。见 GuardWindow.cpp
+// 的 hkEnableWindow：只挡「关」，放行「开」。
+extern fnEnableWindow faEnableWindow;
 // 光标与输入封锁（GuardInput.cpp）。allowControl 关着的时候一律不生效。
 extern fnShowCursor faShowCursor;
 extern fnClipCursor faClipCursor;
@@ -329,6 +332,9 @@ extern BOOL hk63;
 extern BOOL hk64;
 // hk65：SetWindowLongPtrW。64 位宿主改样式只走这一条。
 extern BOOL hk65;
+// hk68：EnableWindow。shell 表面「藏 + 禁用」的后半条，见 hkEnableWindow。
+// 66/67 是窗口化时按需装的 DIB 贴图钩（不在注册表里），这里往后取号。
+extern BOOL hk68;
 // hk66/hk67：SetDIBitsToDevice / StretchDIBits。只在强制窗口化时按需装，
 // 用来把「不建内存 DC、直接把解码好的像素糊到窗口上」的产品也缩下来。
 extern BOOL hk66, hk67;

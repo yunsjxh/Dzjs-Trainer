@@ -174,6 +174,13 @@ typedef BOOL (WINAPI *fnShowWindow)(
 typedef BOOL (WINAPI *fnShowWindowAsync)(
 	_In_ HWND hWnd,
 	_In_ int nCmdShow);
+// EnableWindow 跟 ShowWindow 是一对：Veyon 的 setTaskbarState / setStartMenuState 每次
+// 都写成 `ShowWindow(w, SW_HIDE); EnableWindow(w, FALSE);`。前半条早就在钩子表里，
+// 后半条一直没有 —— 结果任务栏留在屏幕上、点了没反应，开始菜单更是毫无回应。
+// 只拦「往 FALSE 关」这一半：TRUE 方向一律原样转发，热路径上没有额外判断。
+typedef BOOL (WINAPI *fnEnableWindow)(
+	_In_ HWND hWnd,
+	_In_ BOOL bEnable);
 // 光标与输入封锁。极域锁键鼠不只靠 SetWindowsHookEx：ShowCursor(FALSE) 把光标
 // 藏掉、ClipCursor 把指针钉在一小块里、SetCursorPos 反复把指针拽回去、
 // BlockInput(TRUE) 直接堵住输入。这四条不拦，钩子拦得再干净光标也会消失。

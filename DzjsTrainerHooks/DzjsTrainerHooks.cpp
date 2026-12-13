@@ -58,7 +58,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261213-antidebug";
+static const wchar_t kBuildTag[] = L"20261213-enablewin";
 
 // 窗口那边（GuardWindow.cpp）也要在日志里带构建标记：debug 日志一旦被截断，
 // 加载时打的那一行 `hooks build=` 就没了，光看别的标记判断不出跑的是哪一版。
@@ -247,6 +247,7 @@ fnSetWindowLongW faSetWindowLongW = NULL;
 fnSetWindowLongPtrW faSetWindowLongPtrW = NULL;
 fnShowWindow faShowWindow = NULL;
 fnShowWindowAsync faShowWindowAsync = NULL;
+fnEnableWindow faEnableWindow = NULL;
 fnShowCursor faShowCursor = NULL;
 fnClipCursor faClipCursor = NULL;
 fnSetCursorPos faSetCursorPos = NULL;
@@ -608,6 +609,8 @@ BOOL hk63 = 0;
 BOOL hk64 = 0;
 // hk65：SetWindowLongPtrW（x64 宿主改样式的真实入口）。
 BOOL hk65 = 0;
+// hk68：EnableWindow（shell 被设成不可用的那一半）。66/67 被窗口化的 DIB 贴图占了。
+BOOL hk68 = 0;
 // hk66/hk67：自绘广播窗口的 DIB 贴图，只在强制窗口化时装。
 BOOL hk66 = 0, hk67 = 0;
 
@@ -1252,6 +1255,14 @@ DWORD WINAPI VHookInitializeThread(LPVOID lpThreadParameter) {
 	VOpenFuckDrivers();
 	VDebugLog(L"VHookInitializeThread driver handles opened");
 	VInstallHooks(VirusModeHook);
+	// 装完钩子先立刻把宿主动过的那两样抬回来，别等 1.2 秒的巡查。
+	// 注入常常发生在演示已经开始之后（甚至宿主正在收尾），任务栏可能已经处于
+	// 「看得见、点不动」的状态，HID 也可能已经被 SetupAPI 停掉。巡查定时器挂在
+	// 消息中心窗口上，宿主一旦在第一次 tick 之前退出，那两件事就永远没人管了 ——
+	// 日志里 Veyon 的 worker 从注入到 ExitProcess 只隔了 0.57 秒，一次 tick 都没跑到。
+	// 这两个函数自己有节流，重复调用无副作用。
+	VUnlockShellUsable();
+	VUnlockDisabledHidDevices();
 	VDebugLog(L"VHookInitializeThread hooks installed hk28=%d", hk28);
 	VSendMessageBack(L"hkb:succ", hWndMsgCenter);  // 通用宿主的回传在 VSendMessageBack 内被抑制
 	PostMessage(hWndMsgCenter, WM_HOOK_INITIALIZED, 0, 0);
@@ -3693,6 +3704,7 @@ void VInstallHooks(VirusMode mode) {
 	faSetWindowLongPtrW = (fnSetWindowLongPtrW)GetProcAddress(hUser32, "SetWindowLongPtrW");
 	faShowWindow = (fnShowWindow)GetProcAddress(hUser32, "ShowWindow");
 	faShowWindowAsync = (fnShowWindowAsync)GetProcAddress(hUser32, "ShowWindowAsync");
+	faEnableWindow = (fnEnableWindow)GetProcAddress(hUser32, "EnableWindow");
 	faShowCursor = (fnShowCursor)GetProcAddress(hUser32, "ShowCursor");
 	faClipCursor = (fnClipCursor)GetProcAddress(hUser32, "ClipCursor");
 	faSetCursorPos = (fnSetCursorPos)GetProcAddress(hUser32, "SetCursorPos");

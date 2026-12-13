@@ -11,6 +11,8 @@ LONG WINAPI hkSetWindowLongA(HWND hWnd, int nIndex, LONG dwNewLong);
 LONG WINAPI hkSetWindowLongW(HWND hWnd, int nIndex, LONG dwNewLong);
 BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow);
 BOOL WINAPI hkShowWindowAsync(HWND hWnd, int nCmdShow);
+// shell 被 EnableWindow(FALSE) 设成不可用的那一半（任务栏点了没反应、开始菜单打不开）。
+BOOL WINAPI hkEnableWindow(HWND hWnd, BOOL bEnable);
 BOOL WINAPI hkEnableMenuItem(HMENU hMenu, UINT uIDEnableItem, UINT uEnable);
 DWORD WINAPI hkSetClassLongA(HWND hWnd, int nIndex, LONG dwNewLong);
 DWORD WINAPI hkSetClassLongW(HWND hWnd, int nIndex, LONG dwNewLong);

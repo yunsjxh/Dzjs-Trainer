@@ -4685,10 +4685,12 @@ void VEduSampleTrackedWindows()
 	// 之后点不动、被 SetupAPI 停用的 HID 设备直接消失，这两条都不经过任何钩子。
 	// 各自内部有节流（shell 2 秒、设备 15 秒），放在巡查里每趟调一次没负担。
 	// 用户放行全屏时不碰：那时候藏任务栏本来就是宿主该做的事。
+	// 用户放行全屏时不碰显示那套；但「可用性」是另一回事 —— 任务栏留在屏幕上却
+	// 点不动，哪个模式下都不对，所以 shell 那条只按宿主身份判，不跟窗口化。
 	if (forceWindowed) {
-		VUnlockShellUsable();
 		VUnlockDisabledHidDevices();
 	}
+	if (g_eduHost) VUnlockShellUsable();
 	g_eduUiThread = GetCurrentThreadId();
 	struct Snap { HWND hwnd; WCHAR cls[48]; int cx, cy; };
 	Snap snaps[_countof(g_eduTracked)] = {};
@@ -5309,6 +5311,32 @@ BOOL WINAPI hkShowWindowAsync(HWND hWnd, int nCmdShow)
 		return TRUE;
 	}
 	return faShowWindowAsync(hWnd, nCmdShow);
+}
+
+// EnableWindow 是 ShowWindow 的另一半 —— 见 DzjsTrainerHooks.h 里的 fnEnableWindow。
+// Veyon 的 setTaskbarState / setStartMenuState 把两件事一起做：
+//     ShowWindow(w, SW_HIDE);
+//     EnableWindow(w, FALSE);
+// 「藏」那半早被 hkShowWindow 挡掉了，可挡完更难看：任务栏还在屏幕上、点上去毫无
+// 反应，开始菜单干脆打不开 —— 用户看到的就是「桌面像死了一样」。这条以前没人管。
+//
+// 挡「往 FALSE 关」这一半，等于让那两条调用整体失效，比事后轮询（最多晚 2 秒，
+// 宿主一退出就再没机会）干脆得多。EnableWindow(TRUE) 一律原样转发：热路径上不
+// 多花一次判断，宿主自己把窗口解禁也照旧生效。
+//
+// 只对外部的 shell 表面生效。宿主自己的窗口（广播层、黑屏框）要禁用就禁用，那是
+// 它自己的事；本进程的窗口也不归这条管。
+BOOL WINAPI hkEnableWindow(HWND hWnd, BOOL bEnable)
+{
+	if (!faEnableWindow) return FALSE;
+	if (!loaded || bEnable || !g_eduHost) return faEnableWindow(hWnd, bEnable);
+	if (!VEduIsShellSurface(hWnd)) return faEnableWindow(hWnd, bEnable);
+	if (VEduIsOwnWindow(hWnd)) return faEnableWindow(hWnd, bEnable);
+
+	WCHAR cls[64] = {};
+	VEduClassNameOf(hWnd, cls, _countof(cls));
+	VRecordBlock(L"EnableWindow", L"disable %s blocked", cls[0] ? cls : L"-");
+	return TRUE;
 }
 
 BOOL WINAPI hkEnableMenuItem(HMENU hMenu, UINT uIDEnableItem, UINT uEnable)

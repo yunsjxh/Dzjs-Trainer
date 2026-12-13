@@ -126,6 +126,12 @@ const HookSpec kFullSet[] = {
 	// 自己那套样式（WS_POPUP / WS_EX_TOOLWINDOW，没有 WS_THICKFRAME）走的正是这条，
 	// 结果就是边框忽有忽无、拖不动。32 位没有这个导出，InstallIfOriginal 自动跳过。
 	HOOK_IF_ORIGINAL(65, Window, "SetWindowLongPtrW",   faSetWindowLongPtrW,         hkSetWindowLongPtrW,         hk65),
+	// ---- hk66：shell 的「不可用」那一半 ---------------------------------------
+	// Veyon 的 setSystemUiState(false) 是 `ShowWindow(SW_HIDE)` + `EnableWindow(FALSE)`
+	// 成对做的。前半条 hk18/hk64 早就挡掉了，后半条一直没有 —— 于是任务栏留在屏幕上
+	// 却点不动、开始菜单打不开，看上去比直接藏还糟。挡掉「关」这一半，两条调用整体
+	// 就没作用了，也不用再靠 1.2 秒的巡查事后补救（宿主进程一退，巡查就没机会了）。
+	HOOK_IF_ORIGINAL(66, Window, "EnableWindow",         faEnableWindow,              hkEnableWindow,              hk68),
 };
 
 const size_t kFullSetCount = sizeof(kFullSet) / sizeof(kFullSet[0]);
