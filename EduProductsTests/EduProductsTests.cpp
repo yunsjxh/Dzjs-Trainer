@@ -10,6 +10,7 @@
 #include <cwchar>
 
 #include "..\DzjsTrainer\EduProducts.h"
+#include "..\DzjsTrainer\AssistantNameRules.h"
 
 namespace {
 
@@ -134,6 +135,33 @@ void TestNameOnlyRulesAreUnique()
 	}
 }
 
+// 退出清理的名字规则：随机名（5 位小写字母 + .exe）不能把系统关键进程捞进去。
+// 2026-12-13 那次「点退出 → 一分钟后自动重启」就是 csrss.exe 和 lsass.exe
+// 这个名字形状撞上了随机名规则，被退出清理当成机房管理助手的守护收掉了。
+void TestAssistantKillRules()
+{
+	const wchar_t* reserved[] = {
+		L"smss.exe", L"csrss.exe", L"wininit.exe", L"services.exe", L"lsass.exe",
+		L"winlogon.exe", L"svchost.exe", L"lsaiso.exe", L"fontdrvhost.exe",
+	};
+	for (const wchar_t* name : reserved) {
+		Expect(!AssistantNameRules::IsRandomGuardName(name), L"system process looks like a random guard name");
+		Expect(!AssistantNameRules::IsAssistantName(name), L"system process is treated as the assistant");
+		Expect(!AssistantNameRules::IsKnownGuardName(name), L"system process is a fixed guard name");
+	}
+
+	// 挡系统进程不能顺手把随机名这条规则关掉。
+	Expect(AssistantNameRules::IsRandomGuardName(L"abcde.exe"), L"random guard name is not recognized");
+	Expect(!AssistantNameRules::IsRandomGuardName(L"ABCDE.EXE"), L"uppercase name must not match");
+	Expect(!AssistantNameRules::IsRandomGuardName(L"abcdef.exe"), L"six letters is not the random pattern");
+
+	// 固定名：三个都要认出来，大小写和扩展名都不影响判定。
+	Expect(AssistantNameRules::IsKnownGuardName(L"zmserv.exe"), L"zmserv is not a fixed guard name");
+	Expect(AssistantNameRules::IsKnownGuardName(L"jfglzsn.exe"), L"jfglzsn is not a fixed guard name");
+	Expect(AssistantNameRules::IsKnownGuardName(L"_FacadeWrapper"), L"_FacadeWrapper is not a fixed guard name");
+	Expect(AssistantNameRules::IsKnownGuardName(L"ZMSERV.EXE"), L"fixed guard name must be case-insensitive");
+}
+
 } // namespace
 
 int main()
@@ -141,6 +169,7 @@ int main()
 	TestMatchCases();
 	TestTableShape();
 	TestNameOnlyRulesAreUnique();
+	TestAssistantKillRules();
 	if (failures == 0) {
 		std::wprintf(L"\nall pairs passed\n");
 		return 0;

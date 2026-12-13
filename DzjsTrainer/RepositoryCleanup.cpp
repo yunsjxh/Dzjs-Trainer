@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "RepositoryCleanup.h"
+#include "AssistantNameRules.h"
 
 #include <TlHelp32.h>
 
@@ -26,8 +27,11 @@ constexpr int kMaxSweeps = 3;
 
 // 机房管理助手会把可执行文件名随机化，按名字挑永远漏。它换不掉的是自己的
 // 安装目录，所以收网判据改成「映像路径落在这个目录（含子目录）里」。
+// 名字规则（固定名、随机名）在 AssistantNameRules.h 里，这里不再自带一份。
 constexpr const wchar_t* kAssistantService = L"zmserv";
-constexpr const wchar_t* kKnownNames[] = { L"_FacadeWrapper", L"jfglzsn" };
+using AssistantNameRules::IsAssistantName;
+using AssistantNameRules::IsKnownGuardName;
+using AssistantNameRules::NameEquals;
 
 struct ProcessInfo {
     DWORD pid = 0;
@@ -132,51 +136,6 @@ bool PlausibleInstallDir(const std::wstring& rawDir) {
     return true;
 }
 
-// ---- 名字规则（路径读不出来时兜底）----
-
-bool NameEquals(const std::wstring& actual, const wchar_t* requested) {
-    std::wstring a(actual);
-    std::wstring b(requested ? requested : L"");
-    auto strip = [](std::wstring& value) {
-        const size_t dot = value.find_last_of(L'.');
-        if (dot != std::wstring::npos && _wcsicmp(value.c_str() + dot, L".exe") == 0)
-            value.resize(dot);
-    };
-    strip(a);
-    strip(b);
-    return _wcsicmp(a.c_str(), b.c_str()) == 0;
-}
-
-bool IsFToOName(const std::wstring& name) {
-    if (name.size() < 4) return false;
-    return std::all_of(name.begin(), name.end(), [](wchar_t ch) {
-        return ch >= 102 && ch <= 111;
-    });
-}
-
-// 5 位小写字母 + .exe：它拉起子进程时用的随机名。
-bool IsRandomGuardName(const std::wstring& name) {
-    if (name.size() != 9) return false;
-    if (_wcsicmp(name.c_str() + 5, L".exe") != 0) return false;
-    for (int i = 0; i < 5; ++i)
-        if (name[i] < L'a' || name[i] > L'z') return false;
-    return true;
-}
-
-bool IsAssistantName(const std::wstring& name) {
-    for (const wchar_t* known : kKnownNames)
-        if (NameEquals(name, known)) return true;
-    return IsFToOName(name) || IsRandomGuardName(name);
-}
-
-// 只认两个固定名。目录是从这里的进程推出来的，随机名规则太宽，用它反推
-// 目录会把不相干软件的整个安装目录算成目标。
-bool IsFixedAssistantName(const std::wstring& name) {
-    for (const wchar_t* known : kKnownNames)
-        if (NameEquals(name, known)) return true;
-    return NameEquals(name, L"zmserv");
-}
-
 std::wstring Label(const ProcessInfo& process) {
     return process.name + L"(PID=" + std::to_wstring(process.pid) + L")";
 }
@@ -265,11 +224,37 @@ const NtApi& Nt() {
     return api;
 }
 
+// 映像路径落在 Windows 目录里的一律不动：那里住的都是系统进程，收错了不是
+// 蓝屏就是重启倒计时。
+bool IsUnderWindowsDir(const std::wstring& path) {
+    wchar_t windows[MAX_PATH] = {};
+    if (!GetWindowsDirectoryW(windows, MAX_PATH)) return false;
+    return PathInside(path, windows);
+}
+
 // 直接 TerminateProcess，不再走 net stop / ControlService 那套优雅路径。
-// zmserv 可以被标成关键进程，带着标识打死直接蓝屏；先探一次
-// ProcessBreakOnTermination，清不掉就宁可不杀。mayBeCritical 是为了这种情况：
-// 句柄权限不够、探不到标识时，凡是可能被标过的目标一律跳过。
-bool ForceKill(DWORD pid, const std::wstring& label, bool mayBeCritical, Logger* logger) {
+//
+// 规矩是「不确定就不杀」。2026-12-13 的教训：以前为了防蓝屏，会先把
+// ProcessBreakOnTermination 摘掉再打死；可摘了标识再杀并不蓝屏，Windows 只会
+// 认定「关键系统进程失败」，然后一分钟内自动重启 —— 退出程序长这样太吓人。
+// 现在标识只读不改，探到就放过；路径在 Windows 目录里、或者读不出映像路径的
+// （多半是受保护进程）也一律放过。只有固定名的那几个守护进程允许按原样处理：
+// 它们被自己标成关键进程时，摘标识正是「结束它而不是蓝屏」的本意。
+bool ForceKill(DWORD pid, const std::wstring& name, Logger* logger) {
+    if (pid <= 4) return true;  // Idle / System，没有可结束的东西
+    const std::wstring label = Label(pid, name);
+    const bool knownGuard = IsKnownGuardName(name);
+    const std::wstring path = QueryImagePath(pid);
+
+    if (!path.empty() && IsUnderWindowsDir(path)) {
+        if (logger) logger->LogError(L"RepositoryCleanup: %s 在 Windows 目录里，跳过", label.c_str());
+        return false;
+    }
+    if (path.empty() && !knownGuard) {
+        if (logger) logger->LogError(L"RepositoryCleanup: %s 读不到映像路径，跳过", label.c_str());
+        return false;
+    }
+
     HANDLE handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_SET_INFORMATION,
                                 FALSE, pid);
     if (!handle) handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
@@ -282,29 +267,36 @@ bool ForceKill(DWORD pid, const std::wstring& label, bool mayBeCritical, Logger*
 
     bool flagKnown = false;
     bool critical = false;
-    if (Nt().query && Nt().set) {
+    if (Nt().query) {
         ULONG flag = 0;
         ULONG returned = 0;
         if (Nt().query(handle, kProcessBreakOnTermination, &flag, sizeof(flag), &returned) >= 0) {
             flagKnown = true;
-            if (flag != 0) {
-                critical = true;
-                ULONG off = 0;
-                if (Nt().set(handle, kProcessBreakOnTermination, &off, sizeof(off)) >= 0) critical = false;
-            }
+            critical = flag != 0;
         }
     }
-    if (critical) {
-        if (logger) logger->LogError(L"RepositoryCleanup: %s 是关键进程且清不掉标识，跳过", label.c_str());
-        CloseHandle(handle);
-        return false;
-    }
-    if (!flagKnown && mayBeCritical) {
+    if (!flagKnown) {
         if (logger) logger->LogError(L"RepositoryCleanup: %s 探不到关键进程标识，跳过", label.c_str());
         CloseHandle(handle);
         return false;
     }
+    if (critical) {
+        if (!knownGuard) {
+            if (logger) logger->LogError(L"RepositoryCleanup: %s 是关键进程，不摘标识也不结束", label.c_str());
+            CloseHandle(handle);
+            return false;
+        }
+        ULONG off = 0;
+        if (!Nt().set || Nt().set(handle, kProcessBreakOnTermination, &off, sizeof(off)) < 0) {
+            if (logger) logger->LogError(L"RepositoryCleanup: %s 的关键标识摘不掉，跳过", label.c_str());
+            CloseHandle(handle);
+            return false;
+        }
+    }
 
+    if (logger)
+        logger->LogInfo(L"RepositoryCleanup: 结束 %s path=%s", label.c_str(),
+                        path.empty() ? L"(未知)" : path.c_str());
     const BOOL terminated = TerminateProcess(handle, kKillExitCode);
     const DWORD error = terminated ? ERROR_SUCCESS : GetLastError();
     if (terminated) WaitForSingleObject(handle, kKillWaitMs);
@@ -337,19 +329,20 @@ void CollectDirs(const std::vector<ProcessInfo>& processes, std::set<std::wstrin
     }
     for (const ProcessInfo& process : processes) {
         if (process.path.empty()) continue;
-        if (!IsFixedAssistantName(process.name)) continue;
+        if (!IsKnownGuardName(process.name)) continue;
         AddDir(process.path, dirs, logger);
     }
 }
 
 bool HasCandidate(const std::vector<ProcessInfo>& processes, const std::set<std::wstring>& dirs) {
     for (const ProcessInfo& process : processes) {
-        if (InsideAnyDir(process.path, dirs) || IsAssistantName(process.name)) return true;
+        if (InsideAnyDir(process.path, dirs) || IsKnownGuardName(process.name)) return true;
     }
     return false;
 }
 
-// 一轮进程收网：目录内的全部结束；路径读不出来的按名字规则兜底。
+// 一轮进程收网：只收「映像路径落在目标目录里」和几个固定名。名字形状再像
+// 也不动 —— csrss.exe 和 lsass.exe 长得跟它的随机名一模一样。
 int SweepProcesses(const std::set<std::wstring>& dirs, Logger* logger, HANDLE stopEvent, int& failed) {
     std::vector<ProcessInfo> processes;
     if (!Snapshot(processes, logger)) return 0;
@@ -357,12 +350,10 @@ int SweepProcesses(const std::set<std::wstring>& dirs, Logger* logger, HANDLE st
     for (const ProcessInfo& process : processes) {
         if (stopEvent && WaitForSingleObject(stopEvent, 0) == WAIT_OBJECT_0) break;
         const bool inDir = !process.path.empty() && InsideAnyDir(process.path, dirs);
-        const bool byName = !inDir && IsAssistantName(process.name);
-        if (!inDir && !byName) continue;
+        if (!inDir && !IsKnownGuardName(process.name)) continue;
         if (!inDir && logger)
             logger->LogInfo(L"RepositoryCleanup: 按名字结束 %s", Label(process).c_str());
-        const bool mayBeCritical = NameEquals(process.name, L"zmserv");
-        if (ForceKill(process.pid, Label(process), mayBeCritical, logger)) ++killed;
+        if (ForceKill(process.pid, process.name, logger)) ++killed;
         else ++failed;
     }
     return killed;
@@ -408,7 +399,7 @@ int SweepServices(const std::set<std::wstring>& dirs, Logger* logger, int& faile
             const DWORD pid = items[i].ServiceStatusProcess.dwProcessId;
             if (pid == 0) continue;  // 服务没在跑
             if (logger) logger->LogInfo(L"RepositoryCleanup: 强制结束服务 %s", Label(pid, name).c_str());
-            if (ForceKill(pid, Label(pid, name), true, logger)) ++killed;
+            if (ForceKill(pid, name, logger)) ++killed;
             else ++failed;
         }
     } else if (logger) {
@@ -442,7 +433,7 @@ bool VerifyCleared(const std::set<std::wstring>& dirs, Logger* logger) {
     if (!Snapshot(processes, logger)) return false;
     bool cleared = true;
     for (const ProcessInfo& process : processes) {
-        if (!InsideAnyDir(process.path, dirs) && !IsFixedAssistantName(process.name)) continue;
+        if (!InsideAnyDir(process.path, dirs) && !IsKnownGuardName(process.name)) continue;
         if (logger) logger->LogError(L"RepositoryCleanup: %s 仍在运行", Label(process).c_str());
         cleared = false;
     }
@@ -497,7 +488,7 @@ bool KillByName(const wchar_t* name, Logger* logger) {
     int failed = 0;
     for (const ProcessInfo& process : processes) {
         if (!NameEquals(process.name, name)) continue;
-        if (!ForceKill(process.pid, Label(process), false, logger)) ++failed;
+        if (!ForceKill(process.pid, process.name, logger)) ++failed;
     }
     return failed == 0;
 }
