@@ -1249,10 +1249,11 @@ static bool RemoteInvokeVUnloadAll(DWORD pid, LPCWSTR dllPath, LPCWSTR moduleNam
 // 磁盘上的文件换成新版也没用，进程跑的还是内存里那份旧代码。这条陷阱很隐蔽：
 // 日志一路显示「注入成功」，界面也显示已注入，行为却一点没变。
 //
-// 所以注入前先看目标里有没有同名模块，再比对 PE 时间戳：
+// 所以注入前先看目标里有没有我们的钩子模块，再比对 PE 时间戳：
 //   同构建 → 复用，什么也不用做；
-//   不同构建 → 先远程调 VUnloadAll，再 FreeLibrary；卸不掉就放弃注入并留下
-//   一条明确的日志，让用户重启那个进程 —— 硬塞进去只会继续跑旧代码。
+//   不同构建 → 远程调**它自己那份**的 VUnloadAll，等它报排空，再 FreeLibrary，
+//   然后照常注入新构建。卸不掉（老到不返回排空标记、或者卡在 detour 里）就
+//   放弃注入，并留一条说明原因的日志，让用户重启那个进程。
 
 // 换名落盘的 hooks 用这个名字形状：12 位小写十六进制 + .dll。见 App.cpp
 // 的 MakeStagedModuleName，两处是一份约定，改格式要一起改。
@@ -1309,6 +1310,163 @@ static DWORD LocalPeStamp(LPCWSTR path)
 	return stamp;
 }
 
+static DWORD LocalExportRva(LPCWSTR moduleName, LPCSTR funcName)
+{
+	const HMODULE mod = GetModuleHandleW(moduleName);
+	if (!mod || !funcName) return 0;
+	const FARPROC proc = GetProcAddress(mod, funcName);
+	if (!proc) return 0;
+	return static_cast<DWORD>(reinterpret_cast<const BYTE*>(proc) - reinterpret_cast<const BYTE*>(mod));
+}
+
+// 目标里那份模块自己的导出表。这一点是整件事的关键：内存里挂着的是旧构建，
+// 它的 VUnloadAll 在哪个 RVA 只有它自己知道。拿磁盘上新 DLL 的 RVA 去调，
+// 在那个偏移上是别的指令，宿主当场崩 —— 以前就是被这一条吓住，宁可让用户重启。
+static DWORD RemoteExportRva(HANDLE process, HMODULE base, LPCSTR funcName)
+{
+	if (!process || !base || !funcName || !*funcName) return 0;
+	IMAGE_DOS_HEADER dos = {};
+	SIZE_T read = 0;
+	if (!ReadProcessMemory(process, base, &dos, sizeof(dos), &read) || read != sizeof(dos)) return 0;
+	if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 0x1000) return 0;
+	IMAGE_NT_HEADERS32 nt = {};
+	if (!ReadProcessMemory(process, reinterpret_cast<BYTE*>(base) + dos.e_lfanew,
+		&nt, sizeof(nt), &read) || read != sizeof(nt)) return 0;
+	if (nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+		return 0;
+	const IMAGE_DATA_DIRECTORY dir =
+		nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+	if (dir.VirtualAddress == 0 || dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY)) return 0;
+	IMAGE_EXPORT_DIRECTORY exp = {};
+	if (!ReadProcessMemory(process, reinterpret_cast<BYTE*>(base) + dir.VirtualAddress,
+		&exp, sizeof(exp), &read) || read != sizeof(exp)) return 0;
+	if (exp.NumberOfNames == 0 || exp.AddressOfNames == 0 ||
+		exp.AddressOfFunctions == 0 || exp.AddressOfNameOrdinals == 0) return 0;
+
+	const DWORD count = exp.NumberOfNames > 4096 ? 4096 : exp.NumberOfNames;
+	for (DWORD i = 0; i < count; ++i) {
+		DWORD nameRva = 0;
+		if (!ReadProcessMemory(process, reinterpret_cast<BYTE*>(base) + exp.AddressOfNames + i * 4,
+			&nameRva, sizeof(nameRva), &read) || read != sizeof(nameRva)) return 0;
+		if (!nameRva) continue;
+		char name[64] = {};
+		// 名字串可能正好压在页尾，读不满就跳过这一条，不当作致命错误。
+		if (!ReadProcessMemory(process, reinterpret_cast<BYTE*>(base) + nameRva,
+			name, sizeof(name) - 1, &read) || read == 0) continue;
+		name[sizeof(name) - 1] = 0;
+		if (lstrcmpA(name, funcName) != 0) continue;
+		WORD ordinal = 0;
+		if (!ReadProcessMemory(process,
+			reinterpret_cast<BYTE*>(base) + exp.AddressOfNameOrdinals + i * 2,
+			&ordinal, sizeof(ordinal), &read) || read != sizeof(ordinal)) return 0;
+		DWORD funcRva = 0;
+		if (!ReadProcessMemory(process,
+			reinterpret_cast<BYTE*>(base) + exp.AddressOfFunctions + ordinal * 4,
+			&funcRva, sizeof(funcRva), &read) || read != sizeof(funcRva)) return 0;
+		return funcRva;
+	}
+	return 0;
+}
+
+static HMODULE RemoteModuleBase(DWORD pid, LPCWSTR moduleName)
+{
+	if (!pid || !moduleName || !*moduleName) return nullptr;
+	HMODULE base = nullptr;
+	const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+	if (snapshot == INVALID_HANDLE_VALUE) return nullptr;
+	MODULEENTRY32W entry = {};
+	entry.dwSize = sizeof(entry);
+	if (Module32FirstW(snapshot, &entry)) {
+		do {
+			if (_wcsicmp(entry.szModule, moduleName) == 0) { base = entry.hModule; break; }
+		} while (Module32NextW(snapshot, &entry));
+	}
+	CloseHandle(snapshot);
+	return base;
+}
+
+// 把宿主里那份「构建不同」的钩子摘掉：先远程调它**自己的** VUnloadAll，等它
+// 报「detour 已排空」，再 FreeLibrary。
+// 返回值表示「detour 是否已经清了」，也就是「现在能不能再注一份进去」。模块
+// 本身没被释放不算失败 —— 还有别的引用挂着时 FreeLibrary 只是减计数，钩子已经
+// 停了就不会有两套 detour，旧模块占着几百 KB 而已，下一次重启自然消失。
+static bool RemoteUnloadStaleHooks(DWORD pid, HMODULE remoteBase, LPCWSTR moduleName,
+	std::wstring* reason)
+{
+	if (reason) reason->clear();
+	const auto fail = [reason](const std::wstring& text) {
+		if (reason) *reason = text;
+		return false;
+	};
+	if (!pid || !remoteBase || !moduleName || !*moduleName) return fail(L"参数不完整");
+
+	HANDLE process = nullptr;
+	if (!NT_SUCCESS(MOpenProcessNt(pid, &process)) || !process) return fail(L"无法打开目标进程");
+
+	// 32 位主程序没法往 64 位进程里塞线程：这条路上只能照旧让用户重启。
+	BOOL wow64 = FALSE;
+	if (IsWow64Process(process, &wow64) && wow64) {
+		CloseHandle(process);
+		return fail(L"目标是 64 位进程，32 位主程序无法远程卸载");
+	}
+
+	const DWORD unloadRva = RemoteExportRva(process, remoteBase, "VUnloadAll");
+	if (!unloadRva) {
+		CloseHandle(process);
+		return fail(L"旧钩子里没有 VUnloadAll 导出");
+	}
+	const auto unloadFn = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+		reinterpret_cast<BYTE*>(remoteBase) + unloadRva);
+	const HANDLE thread = CreateRemoteThread(process, nullptr, 0, unloadFn, nullptr, 0, nullptr);
+	if (!thread) {
+		const DWORD error = GetLastError();
+		CloseHandle(process);
+		WCHAR text[96] = {};
+		swprintf_s(text, L"创建远程线程失败，错误 %lu", error);
+		return fail(text);
+	}
+	if (WaitForSingleObject(thread, 45000) != WAIT_OBJECT_0) {
+		CloseHandle(thread);
+		CloseHandle(process);
+		return fail(L"VUnloadAll 45 秒未返回，钩子可能还在执行");
+	}
+	DWORD code = 0;
+	const BOOL gotCode = GetExitCodeThread(thread, &code);
+	CloseHandle(thread);
+	CloseHandle(process);
+	if (!gotCode) return fail(L"无法读取 VUnloadAll 的返回值");
+	if (code != kHooksUnloadOk) {
+		// 0 是那几个返回 void 的老构建：它没承诺排空，就不能往下走。
+		return fail(code == 0 ? L"旧钩子未返回排空状态" : L"钩子未排空，仍有 detour 在执行");
+	}
+
+	// FreeLibrary 也要在目标里调，地址按目标里的 kernel32 算，不拿本进程的
+	// 模块基址碰运气。
+	const HMODULE kernel = RemoteModuleBase(pid, L"kernel32.dll");
+	const DWORD freeRva = LocalExportRva(L"kernel32.dll", "FreeLibrary");
+	if (!kernel || !freeRva) return true;  // detour 已清，模块留着无所谓
+	HANDLE process2 = nullptr;
+	if (!NT_SUCCESS(MOpenProcessNt(pid, &process2)) || !process2) return true;
+	const HANDLE freeThread = CreateRemoteThread(process2, nullptr, 0,
+		reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<BYTE*>(kernel) + freeRva),
+		remoteBase, 0, nullptr);
+	if (!freeThread) {
+		CloseHandle(process2);
+		return true;
+	}
+	const DWORD waited = WaitForSingleObject(freeThread, 15000);
+	CloseHandle(freeThread);
+	CloseHandle(process2);
+	if (waited != WAIT_OBJECT_0) return true;
+	// 再确认一眼：还在就记一笔，不算失败。
+	for (int attempt = 0; attempt < 10; ++attempt) {
+		if (!RemoteModuleBase(pid, moduleName)) return true;
+		Sleep(100);
+	}
+	currentLogger->LogWarn(L"宿主里的旧钩子已停用但模块未释放 pid=%lu module=%s", pid, moduleName);
+	return true;
+}
+
 bool TrainerWorkerInternal::ClearStaleHookModule(DWORD pid, LPCWSTR dllPath)
 {
 	if (!pid || !dllPath || !*dllPath) return true;
@@ -1320,6 +1478,7 @@ bool TrainerWorkerInternal::ClearStaleHookModule(DWORD pid, LPCWSTR dllPath)
 	// 份就是两套 detour 同时挂，比不生效更糟。
 	HMODULE staleBase = nullptr;
 	std::wstring otherHookName;
+	HMODULE otherHookBase = nullptr;
 	{
 		const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
 		if (snapshot != INVALID_HANDLE_VALUE) {
@@ -1331,8 +1490,10 @@ bool TrainerWorkerInternal::ClearStaleHookModule(DWORD pid, LPCWSTR dllPath)
 						staleBase = entry.hModule;
 						break;
 					}
-					if (otherHookName.empty() && IsHooksModuleName(entry.szModule))
+					if (otherHookName.empty() && IsHooksModuleName(entry.szModule)) {
 						otherHookName = entry.szModule;
+						otherHookBase = entry.hModule;
+					}
 				} while (Module32NextW(snapshot, &entry));
 			}
 			CloseHandle(snapshot);
@@ -1340,12 +1501,18 @@ bool TrainerWorkerInternal::ClearStaleHookModule(DWORD pid, LPCWSTR dllPath)
 	}
 
 	if (!staleBase) {
-		if (!otherHookName.empty()) {
-			currentLogger->LogWarn(L"宿主里已挂着另一个文件名的钩子 pid=%lu module=%s，"
-				L"本次注入跳过；重启该进程才会换成 %s", pid, otherHookName.c_str(), moduleName);
-			return false;
+		if (otherHookName.empty()) return true;
+		// 另一个名字的钩子：上一次落盘用的随机名，构建必然不是这一次的。
+		std::wstring why;
+		if (RemoteUnloadStaleHooks(pid, otherHookBase, otherHookName.c_str(), &why)) {
+			currentLogger->LogInfo(L"已摘掉宿主里另一份旧钩子 pid=%lu module=%s，继续注入 %s",
+				pid, otherHookName.c_str(), moduleName);
+			return true;
 		}
-		return true;
+		currentLogger->LogWarn(L"宿主里已挂着另一个文件名的钩子 pid=%lu module=%s，"
+			L"摘不掉：%s；本次注入跳过，重启该进程后才会换成 %s",
+			pid, otherHookName.c_str(), why.c_str(), moduleName);
+		return false;
 	}
 
 	DWORD remoteStamp = 0;
@@ -1362,11 +1529,18 @@ bool TrainerWorkerInternal::ClearStaleHookModule(DWORD pid, LPCWSTR dllPath)
 		return true;
 	}
 
-	// 不同构建：**不能**远程调它的 VUnloadAll。那个函数地址是按新版 DLL 的
-	// 导出表算出来的 RVA，旧版里同一个位置是别的代码，调下去十有八九把宿主
-	// 带崩。只能让用户重启那个进程 —— 新进程里不会再加载旧模块。
+	// 不同构建：地址从**它自己的**导出表算，所以能正常卸。以前用新 DLL 的 RVA
+	// 去调旧模块，等于往别的指令里跳，宿主当场崩 —— 那时候只好让用户重启进程，
+	// 表现就是「换了 exe、重启了主程序，行为一点没变」。
+	std::wstring why;
+	if (RemoteUnloadStaleHooks(pid, staleBase, moduleName, &why)) {
+		currentLogger->LogInfo(L"宿主里的旧版钩子已卸载 pid=%lu module=%s stamp=0x%08X/0x%08X，"
+			L"继续注入新构建", pid, moduleName, remoteStamp, diskStamp);
+		return true;
+	}
 	currentLogger->LogWarn(L"宿主里挂着旧版钩子 pid=%lu module=%s stamp=0x%08X/0x%08X，"
-		L"本次注入跳过；重启该进程后才生效", pid, moduleName, remoteStamp, diskStamp);
+		L"卸载失败：%s；本次注入跳过；重启该进程后才生效",
+		pid, moduleName, remoteStamp, diskStamp, why.c_str());
 	return false;
 }
 
