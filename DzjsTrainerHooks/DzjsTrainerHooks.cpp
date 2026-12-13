@@ -14,6 +14,8 @@
 #include "GuardWindow.h"
 #include "GuardProcess.h"
 #include "GuardInput.h"
+#include "GuardUnlock.h"
+#include "GuardAntiDebug.h"
 #include "GuardDisplay.h"
 #include "DxgiCapture.h"
 // 电子教室产品识别表与主程序共用一份（DzjsTrainer/EduProducts.h）：
@@ -56,7 +58,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261213-veyon";
+static const wchar_t kBuildTag[] = L"20261213-antidebug";
 
 // 窗口那边（GuardWindow.cpp）也要在日志里带构建标记：debug 日志一旦被截断，
 // 加载时打的那一行 `hooks build=` 就没了，光看别的标记判断不出跑的是哪一版。
@@ -4564,6 +4566,9 @@ INT_PTR CALLBACK MainWndProc(HWND hDlg, UINT message, WPARAM wParam, LPARAM lPar
 		if (wParam == TIMER_UI_HEARTBEAT)
 			VDebugLog(L"UI heartbeat hwnd=%p visible=%d watchdogRunning=%ld", hDlg, IsWindowVisible(hDlg), watchdogRunning);
 		if (wParam == TIMER_WINDOWED_SAMPLE) {
+			// 先问一句「这个宿主是不是正被调试」。命中就整套 detour 解除，后面
+			// 那几条巡查也不用跑了（内部已置 loaded=false）。
+			VAntiDebugTick();
 			// 先采样（用户可能刚拖过窗口，尺寸要记下来），再巡查创建即全屏的窗口。
 			VEduSampleTrackedWindows();
 			VEduSweepFullScreenWindows();

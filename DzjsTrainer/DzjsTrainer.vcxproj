@@ -199,6 +199,7 @@
     <ClInclude Include="RepositoryCleanup.h" />
     <ClInclude Include="DzjsTrainer.h" />
     <ClInclude Include="App.h" />
+    <ClInclude Include="AntiDebug.h" />
     <ClInclude Include="JyUdpAttack.h" />
     <ClInclude Include="KernelUtils.h" />
     <ClInclude Include="Logger.h" />
@@ -238,6 +239,7 @@
     </ClCompile>
     <ClCompile Include="DzjsTrainer.cpp" />
     <ClCompile Include="App.cpp" />
+    <ClCompile Include="AntiDebug.cpp" />
     <ClCompile Include="AvIntegrated.cpp" />
     <ClCompile Include="JyUdpAttack.cpp" />
     <ClCompile Include="KernelUtils.cpp" />

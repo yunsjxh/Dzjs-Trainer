@@ -121,6 +121,7 @@ Dzjs Trainer 是一个 Windows 电子教室工具，基于 JiYu Trainer 继续�
 | `WindowedPercent` | 默认 `70`，范围 25–95 | 广播窗口占工作区的比例 |
 | `AskFullScreen` | `FALSE` | 对部分全屏请求询问用户 |
 | `KeepCursorVisible` | `TRUE` | 尝试保持本地光标可见 |
+| `AntiDebug` | `TRUE` | 发现调试器附加就退出。自己排障时设为 `FALSE` |
 
 例如，把已有文件中的窗口大小改为：
 

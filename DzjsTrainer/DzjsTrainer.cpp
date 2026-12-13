@@ -4,6 +4,7 @@
 #include "stdafx.h"
 #include "DzjsTrainer.h"
 #include "App.h"
+#include "AntiDebug.h"
 #include <stdarg.h>
 #include <ShellAPI.h>
 #include <dbghelp.h>
@@ -200,6 +201,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR 
 	currentLogger = new LoggerInternal();
 	currentLogger->SetLogOutPut(LogOutPutConsolne);
 	currentLogger->SetLogLevel(LogLevelText);
+
+	// 反调试在驱动加载、自保护建立之前就要挂上。检测点在独立线程里跑，
+	// 主线程该干什么干什么。
+	StartAntiDebugMonitor();
 	// 在任何驱动加载 / 自保护建立之前跑，理由见函数注释。
 	WarmupSspiEarly();
 	int rs = APP_FAIL_INSTALL;
