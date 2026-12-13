@@ -2,7 +2,7 @@
 
 Dzjs Trainer 是一个 Windows 电子教室工具，基于 JiYu Trainer 继续开发。它可以把全屏广播变成可拖动的小窗口，调整屏幕查看和远程控制策略，替换抓屏画面，修复部分系统入口限制，并记录运行状态，方便排查问题。
 
-本文对应版本：**v1.0.8**。最新发布版本以 Releases 为准。
+本文对应版本：**v1.0.8.1**。最新发布版本以 Releases 为准。
 
 [下载发布版](https://github.com/yunsjxh/Dzjs-Trainer/releases) · [更新记录](CHANGELOG.md) · [开发者说明](DEVELOPMENT.md) · [问题反馈](https://github.com/yunsjxh/Dzjs-Trainer/issues) · [QQ 交流群](https://qm.qq.com/q/b4NiN7OUNy)
 
