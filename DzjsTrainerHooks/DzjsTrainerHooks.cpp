@@ -56,7 +56,11 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261213-dragfreeze";
+static const wchar_t kBuildTag[] = L"20261213-sizecap";
+
+// 窗口那边（GuardWindow.cpp）也要在日志里带构建标记：debug 日志一旦被截断，
+// 加载时打的那一行 `hooks build=` 就没了，光看别的标记判断不出跑的是哪一版。
+const wchar_t* VHooksBuildTag() { return kBuildTag; }
 
 #define DirectorySeparatorChar L'\\'
 #define AltDirectorySeparatorChar  L'/'

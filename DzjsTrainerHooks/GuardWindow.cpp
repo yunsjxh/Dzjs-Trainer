@@ -5,6 +5,9 @@
 // ===== GuardWindow ============================================================
 // 从 DzjsTrainerHooks.cpp 机械迁出，函数体逐字节保持原样。
 
+// 构建标记（定义在 DzjsTrainerHooks.cpp）。日志里带的这一串就是判「跑的是哪一版」的依据。
+extern const wchar_t* VHooksBuildTag();
+
 // ===== 强制窗口化 ============================================================
 // 电子教室的「全屏」无非是 SetWindowPos(0, 0, 屏宽, 屏高) 加一个 TOPMOST。以前的
 // 做法是把整个请求吞掉 —— 宿主那边还以为自己已经铺满了，底下的绘制层照旧按全屏
@@ -1167,6 +1170,57 @@ static bool VEduConstrainAspect(HWND hWnd, UINT edge, RECT* r)
 	default:
 		return false;
 	}
+
+	// 拉到头也不许超过工作区。窗口一旦涨到整块监视器那么大，钩子里那条
+	// 「尺寸覆盖监视器 = 宿主的保活撑回」的判据就分不出这是用户拉的还是宿主
+	// 干的，会把它当宿主顶回上一格 —— 用户看到的是「拉到某个尺寸，窗口自己
+	// 跳回小一号」。上限压在工作区之后，这个判据只会被宿主触发。
+	MONITORINFO mi = { sizeof(mi) };
+	HMONITOR mon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+	if (mon && GetMonitorInfoW(mon, &mi)) {
+		const int workW = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+		const int workH = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+		// 按同一比例算出来的「工作区装得下」的最大窗口：先看高度够不够，
+		// 高度先到顶就按高度反推宽度，反过来也一样。
+		int maxW = workW;
+		int maxH = MulDiv(workW, sh, sw) + barH;
+		if (maxH > workH) {
+			maxH = workH;
+			maxW = MulDiv(workH - barH, sw, sh);
+		}
+		if (maxW < 400) maxW = 400;
+		if (maxH < 300) maxH = 300;
+		const int cw = r->right - r->left;
+		const int ch = r->bottom - r->top;
+		if (cw > maxW || ch > maxH) {
+			const int scaleW = MulDiv(maxW, 1000, cw);
+			const int scaleH = MulDiv(maxH, 1000, ch);
+			const int scale = (scaleW < scaleH) ? scaleW : scaleH;
+			const int nw = MulDiv(cw, scale, 1000);
+			const int nh = MulDiv(ch, scale, 1000);
+			// 被拖的那条边不动，从对面那条边收回来。
+			switch (edge) {
+			case WMSZ_LEFT:
+			case WMSZ_TOPLEFT:
+			case WMSZ_BOTTOMLEFT:
+				r->left = r->right - nw;
+				break;
+			default:
+				r->right = r->left + nw;
+				break;
+			}
+			switch (edge) {
+			case WMSZ_TOP:
+			case WMSZ_TOPLEFT:
+			case WMSZ_TOPRIGHT:
+				r->top = r->bottom - nh;
+				break;
+			default:
+				r->bottom = r->top + nh;
+				break;
+			}
+		}
+	}
 	return true;
 }
 
@@ -2027,6 +2081,57 @@ static void VEduResetCaptionState()
 	g_eduCap.dragParent = NULL;
 }
 
+// 窗口这一刻跟 pin 差得远，就当场摆回去。
+//
+// 前面几道闸都是在「请求还没执行」时改参数：SetWindowPos / MoveWindow /
+// DeferWindowPos 那三条 API、窗口过程里的 WM_WINDOWPOSCHANGING、还有 ShowWindow
+// 里的最大化拦截。宿主真要绕过它们（样式位 + Show、SetWindowPlacement、它自己
+// 的窗口过程里直接摆），窗口就先铺满整屏，等下一趟巡查（1.2 秒）才缩回来 ——
+// 用户看到的是「有时候会闪一下全屏」。
+//
+// 这里补的是事后那一步，而且挑在 WM_WINDOWPOSCHANGED 里：那条消息是同步发的，
+// 摆回去和这次变化在同一轮消息里完成，屏幕上不会留下那一帧。巡查那边也调一次，
+// 兜住「窗口过程根本没被走到」的情况。
+static volatile LONG g_eduFlashLog = 0;
+
+static bool VEduRestorePinnedNow(HWND hWnd)
+{
+	if (!forceWindowed || !hWnd) return false;
+	if (g_eduPermitMove || g_eduUserSizing) return false;
+	// 拖标题条那段有自己的尺寸冻结（走的是 pin 步步更新），别在这里二次插手。
+	if (g_eduCapDragValid && hWnd == g_eduCapDragHwnd) return false;
+	// 用户明确要了全屏（假全屏、置顶询问里答了「全屏」）：不动。
+	if (VEduFullScreenAllowed(hWnd)) return false;
+	RECT pin = {};
+	if (!VEduPinnedRect(hWnd, pin)) return false;
+	const int pw = static_cast<int>(pin.right - pin.left);
+	const int ph = static_cast<int>(pin.bottom - pin.top);
+	if (pw <= 0 || ph <= 0) return false;
+	RECT rc = {};
+	if (!GetWindowRect(hWnd, &rc)) return false;
+	const int w = static_cast<int>(rc.right - rc.left);
+	const int h = static_cast<int>(rc.bottom - rc.top);
+	// 只认明显不是那一格的变化。差几十像素的是主题/Q 弹回这类正常抖动，
+	// 真出问题的是「撑成整屏」那一下。
+	if (abs(w - pw) < 32 && abs(h - ph) < 32
+		&& abs(static_cast<int>(rc.left) - static_cast<int>(pin.left)) < 32
+		&& abs(static_cast<int>(rc.top) - static_cast<int>(pin.top)) < 32)
+		return false;
+	static __declspec(thread) bool s_inRestore = false;
+	if (s_inRestore) return false;
+	s_inRestore = true;
+	const bool permit = g_eduPermitMove;
+	g_eduPermitMove = true;
+	if (raSetWindowPos)
+		raSetWindowPos(hWnd, NULL, pin.left, pin.top, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+	g_eduPermitMove = permit;
+	s_inRestore = false;
+	const LONG n = InterlockedIncrement(&g_eduFlashLog);
+	if (n <= 12 || (n % 50) == 0)
+		VDebugLog(L"flash restore hwnd=%p %dx%d -> %dx%d", hWnd, w, h, pw, ph);
+	return true;
+}
+
 static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam,
 	UINT_PTR id, DWORD_PTR ref)
 {
@@ -2265,6 +2370,11 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 							SWP_NOZORDER | SWP_NOACTIVATE);
 					g_eduPermitMove = permit;
 				}
+			}
+			else {
+				// 不在拖动里：宿主绕过前面几道闸把窗口撑大了，就在这里同一条消息
+				// 内摆回去，别等 1.2 秒后的巡查。
+				VEduRestorePinnedNow(hWnd);
 			}
 			VEduLayoutCaption(hWnd);
 		}
@@ -4511,6 +4621,28 @@ static BOOL CALLBACK VEduSweepProc(HWND hWnd, LPARAM lp)
 	return TRUE;
 }
 
+// 每 10 秒留一行现场。`hooks build=` 只在 VLoad 时打一次，日志被截断之后就
+// 再也说不清跑的是哪一版；这里定时刷一遍，把构建标记、窗口矩形、pin、以及
+// 「用户是不是正在拖」放在同一行里，「改了没生效」和「生效了但没摆对」一眼能分开。
+static void VEduGeoLog(HWND hWnd, const WCHAR* cls)
+{
+	static ULONGLONG s_last = 0;
+	const ULONGLONG now = GetTickCount64();
+	if (now - s_last < 10000) return;
+	s_last = now;
+	RECT cur = {}, pin = {};
+	GetWindowRect(hWnd, &cur);
+	const bool hasPin = VEduPinnedRect(hWnd, pin);
+	VDebugLog(L"geo build=%s hwnd=%p class=%s cur=%d,%d %dx%d pin=%d,%d %dx%d sizing=%d drag=%d",
+		VHooksBuildTag(), hWnd, (cls && cls[0]) ? cls : L"-",
+		static_cast<int>(cur.left), static_cast<int>(cur.top),
+		static_cast<int>(cur.right - cur.left), static_cast<int>(cur.bottom - cur.top),
+		hasPin ? static_cast<int>(pin.left) : 0, hasPin ? static_cast<int>(pin.top) : 0,
+		hasPin ? static_cast<int>(pin.right - pin.left) : 0,
+		hasPin ? static_cast<int>(pin.bottom - pin.top) : 0,
+		g_eduUserSizing ? 1 : 0, g_eduCapDragValid ? 1 : 0);
+}
+
 void VEduSweepFullScreenWindows()
 {
 	// 询问模式下也照查，只是不弹框：这条路径跑在消息中心线程上，从那里弹框会把
@@ -4584,6 +4716,10 @@ void VEduSampleTrackedWindows()
 		// 如果是窗口化之后才建出来的，这里也顺手认一下。
 		VEduNoteRenderChildren(hWnd);
 		VEduFitRenderChildren(hWnd);
+		// 巡查兜底：窗口被某条绕过窗口过程的路撑大了，在这里拉回来。窗口过程
+		// 那条路已经在 WM_WINDOWPOSCHANGED 里当场摆回去了，这条只管它没走到的情形。
+		VEduRestorePinnedNow(hWnd);
+		VEduGeoLog(hWnd, snaps[i].cls);
 		// 背景层被宿主中途再藏一次也说不定，每趟巡查顺手补一下。
 		VEduRestoreBackdrop(hWnd);
 		// 补完还是黑的（桌面那一层没了/被换成纯黑），就自己铺一张壁纸。
