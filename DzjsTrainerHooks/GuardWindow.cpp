@@ -2134,7 +2134,10 @@ static bool VEduRestorePinnedNow(HWND hWnd)
 	const bool permit = g_eduPermitMove;
 	g_eduPermitMove = true;
 	if (raSetWindowPos)
-		raSetWindowPos(hWnd, NULL, pin.left, pin.top, pw, ph, SWP_NOZORDER | SWP_NOACTIVATE);
+		// 同 VEduShrinkFullScreenWindow：宿主窗口过程（Qt）会在 CHANGING 里把尺寸
+		// 改回它记住的那一格，跳过 CHANGING 才落得下去。
+		raSetWindowPos(hWnd, NULL, pin.left, pin.top, pw, ph,
+			SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
 	g_eduPermitMove = permit;
 	s_inRestore = false;
 	const LONG n = InterlockedIncrement(&g_eduFlashLog);
@@ -2513,16 +2516,20 @@ static void VEduInstallDragProxy(HWND hWnd)
 	// SetWindowSubclass 对同一个 (proc,id) 返回 FALSE，下面那一步就变成先摘后装 ——
 	// 窗口在这中间没有子类过程，命中测试和钉尺寸全都漏掉，还白花两次全局锁。
 	if (GetPropW(hWnd, kEduDragPropName)) return;
+	SetLastError(0);
 	if (!pSetWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId, 0)) {
+		const DWORD firstErr = GetLastError();
 		// 别的路径装过同一个 id：摘掉重装一次。
 		pRemoveWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId);
+		SetLastError(0);
 		if (!pSetWindowSubclass(hWnd, VEduDragSubclassProc, kEduDragSubclassId, 0)) {
 			// 跨线程子类化有可能被拒。拒了就没有命中测试和钉位置，边框照样拖不动，
 			// 日志里必须留下这一条，不然只能靠猜。
 			static volatile LONG s_fail = 0;
 			if (InterlockedIncrement(&s_fail) <= 6)
-				VDebugLog(L"drag proxy failed hwnd=%p owner=%lu self=%lu err=%lu",
-					hWnd, GetWindowThreadProcessId(hWnd, NULL), GetCurrentThreadId(), GetLastError());
+				VDebugLog(L"drag proxy failed hwnd=%p owner=%lu self=%lu err=%lu first=%lu proc=%p",
+					hWnd, GetWindowThreadProcessId(hWnd, NULL), GetCurrentThreadId(),
+					GetLastError(), firstErr, reinterpret_cast<void*>(pSetWindowSubclass));
 			return;
 		}
 	}
@@ -4299,9 +4306,29 @@ static bool VEduShrinkFullScreenWindow(HWND hWnd, bool allowAsk)
 	// 不放开的话 WM_WINDOWPOSCHANGING 会把它按回旧坐标，窗口看着纹丝不动。
 	VEduClearPinnedPos(hWnd);
 	VEduShrinkBread(L"unpin", hWnd);
+	BOOL moved = FALSE;
+	SetLastError(0);
+	// SWP_NOSENDCHANGING 是这里的关键：Qt 的窗口过程在 WM_WINDOWPOSCHANGING 里
+	// 把 WINDOWPOS 的 cx/cy 改回「QWindow 认为的 geometry」，外部改小等于白改 ——
+	// 位置能落下去，尺寸原样弹回整屏（Veyon 的 DemoClientWindow 就是这样）。
+	// 跳过 CHANGING，Qt 只收 WM_WINDOWPOSCHANGED，它会把这时的真实矩形当成新
+	// geometry 记下来，之后自己的布局也就按小窗算了。
 	if (raSetWindowPos)
-		raSetWindowPos(hWnd, dropTop ? HWND_NOTOPMOST : HWND_TOPMOST, x, y, cx, cy,
-			SWP_NOACTIVATE);
+		moved = raSetWindowPos(hWnd, dropTop ? HWND_NOTOPMOST : HWND_TOPMOST, x, y, cx, cy,
+			SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+	// 改完立刻读回来。这一条是为了分开两种「缩了没用」：调用本身失败（返回 0）、
+	// 调用成功但尺寸没落到窗口上（最大化状态、被 DWM/Qt 顶回）。没有这条只能靠猜。
+	{
+		static volatile LONG s_v = 0;
+		if (InterlockedIncrement(&s_v) <= 20) {
+			RECT now = {};
+			GetWindowRect(hWnd, &now);
+			VDebugLog(L"shrink verify hwnd=%p want=%d,%d %dx%d ret=%d err=%lu got=%ld,%ld %ldx%ld zoom=%d st=0x%08lX",
+				hWnd, x, y, cx, cy, moved, GetLastError(),
+				now.left, now.top, now.right - now.left, now.bottom - now.top,
+				IsZoomed(hWnd), GetWindowLongW(hWnd, GWL_STYLE));
+		}
+	}
 	VEduShrinkBread(L"move", hWnd);
 	VEduSetPinnedRect(hWnd, x, y, cx, cy);
 	VEduShrinkBread(L"pin", hWnd);
@@ -4877,6 +4904,17 @@ BOOL WINAPI hkSetWindowPos(HWND hWnd, HWND hWndInsertAfter, int x, int y, int cx
 	}
 	VTraceHook(L"hkSetWindowPos");
 	VEduTickOnOwner(hWnd);
+	// 宿主怎么把窗口撑回整屏的，日志里得有证据。只记「大尺寸」的请求：
+	// 尺寸超过工作区六成就算，滚屏、重排这类小改动不占额度。
+	{
+		static volatile LONG s_sp = 0;
+		const int sw = GetSystemMetrics(SM_CXSCREEN);
+		const int sh = GetSystemMetrics(SM_CYSCREEN);
+		if (sw > 0 && sh > 0 && (uFlags & SWP_NOSIZE) == 0
+				&& (long long)cx * 2 > sw && (long long)cy * 2 > sh
+				&& InterlockedIncrement(&s_sp) <= 60)
+			VDebugLog(L"sp call hwnd=%p %d,%d %dx%d flags=0x%X", hWnd, x, y, cx, cy, uFlags);
+	}
 	if (loaded)
 	{
 		// 正在弹「全屏请求」的框：只有框自己的操作原样放行。宿主这时会把广播
