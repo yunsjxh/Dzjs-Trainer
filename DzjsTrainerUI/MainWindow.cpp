@@ -11928,7 +11928,18 @@ void MainWindow::LaunchEmbeddedTeacherGui()
 		MessageBoxW(_hWnd, detail.c_str(), L"网络工具", MB_OK | MB_ICONERROR);
 		return;
 	}
-	if (currentLogger) currentLogger->LogInfo(L"启动教师端 path=%s", executable.c_str());
+	if (currentLogger) {
+		currentLogger->LogInfo(L"启动教师端 path=%s", executable.c_str());
+		// 顺带记下这份文件的尺寸和写时间。上一次「界面还是老样子」查到最后是
+		// 测试机跑的根本不是新构建，而日志里只有路径，看不出来。
+		WIN32_FILE_ATTRIBUTE_DATA info{};
+		if (GetFileAttributesExW(executable.c_str(), GetFileExInfoStandard, &info)) {
+			const unsigned long long size =
+				(static_cast<unsigned long long>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+			currentLogger->LogInfo(L"教师端文件 size=%llu written=%08lX%08lX",
+				size, info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime);
+		}
+	}
 	std::wstring commandLine = L"\"" + executable + L"\"";
 	std::wstring workingDirectory = executable;
 	const size_t executableSlash = workingDirectory.find_last_of(L"\\/");
