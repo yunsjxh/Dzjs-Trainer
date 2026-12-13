@@ -146,3 +146,5 @@ extern "C" LPCWSTR JTAppGetAvServiceNameDirect();
 // 释放到 <exe目录>\TeacherEndpoint\。磁盘上已经有一份就原样返回，不覆盖。
 // 返回值在进程生命周期内有效，失败返回 nullptr。
 extern "C" LPCWSTR JTAppEnsureTeacherGuiDirect();
+// 上面那个函数失败时写下的原因（路径 + 错误码），成功时返回 nullptr。
+extern "C" LPCWSTR JTAppTeacherGuiFailureDirect();

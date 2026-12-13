@@ -122,6 +122,10 @@ namespace {
 bool ResourceMatchesFile(HINSTANCE module, LPWSTR resourceId, LPCWSTR resourceType, LPCWSTR filePath);
 
 std::wstring g_teacherGuiPath;
+// 释放失败时写给弹出的那句话：哪个位置、写入返回什么、系统错误码多少。
+// 这个功能出问题的场景（只读安装目录、被杀软拦写、程序目录落在别人的
+// ACL 下）光看「没释放出来」四个字分辨不了，界面上必须带上这几个数。
+std::wstring g_teacherGuiError;
 
 bool IsRegularFile(const std::wstring& path)
 {
@@ -136,11 +140,16 @@ bool ExtractTeacherGui(const std::wstring& target)
 		return true;
 
 	JTAppInternal* app = static_cast<JTAppInternal*>(currentApp);
-	if (!app) return false;
+	if (!app) {
+		g_teacherGuiError = L"程序内部状态没有就绪（主应用对象为空），取不到内嵌资源。";
+		return false;
+	}
 
 	DeleteFileW(target.c_str());
-	if (app->InstallResFile(module, MAKEINTRESOURCEW(IDR_TEACHER_GUI), L"BIN", target.c_str())
-		== EXTRACT_RES::ExtractSuccess)
+	SetLastError(0);
+	const EXTRACT_RES result =
+		app->InstallResFile(module, MAKEINTRESOURCEW(IDR_TEACHER_GUI), L"BIN", target.c_str());
+	if (result == EXTRACT_RES::ExtractSuccess)
 		return true;
 
 	// 运行中的教师端会把文件占住，删不掉也写不进新的。手上这份还能跑就先
@@ -151,6 +160,14 @@ bool ExtractTeacherGui(const std::wstring& target)
 		return true;
 	}
 	if (currentLogger) currentLogger->LogError2(L"释放教师端失败：%s (%lu)", target.c_str(), error);
+	g_teacherGuiError = FormatString(
+		L"往 %s 写入失败。\n内嵌资源返回 %s，系统错误码 %lu。",
+		target.c_str(),
+		result == EXTRACT_RES::ExtractCreateFileError ? L"建文件被拒"
+			: result == EXTRACT_RES::ExtractWriteFileError ? L"写文件被拒"
+			: result == EXTRACT_RES::ExtractReadResError ? L"读资源失败"
+			: L"未知",
+		error);
 	return false;
 }
 
@@ -171,6 +188,7 @@ bool EnsureDirectory(const std::wstring& path)
 extern "C" LPCWSTR JTAppEnsureTeacherGuiDirect()
 {
 	if (!g_teacherGuiPath.empty()) return g_teacherGuiPath.c_str();
+	g_teacherGuiError.clear();
 
 	wchar_t modulePath[MAX_PATH] = {};
 	if (!GetModuleFileNameW(nullptr, modulePath, _countof(modulePath))) return nullptr;
@@ -212,7 +230,34 @@ extern "C" LPCWSTR JTAppEnsureTeacherGuiDirect()
 		}
 	}
 
+	// 最后一条：临时目录。前两处都可能因为 ACL、组策略重定向或杀软拦写而
+	// 落不下去，%TEMP% 几乎总是可写 —— 一个能跑的教师端比「干净地失败」
+	// 有用得多。写在这里的那份每次启动重新校验，旧了会被覆盖。
+	wchar_t tempPath[MAX_PATH] = {};
+	const DWORD tempLength = GetTempPathW(_countof(tempPath), tempPath);
+	if (tempLength > 0 && tempLength < _countof(tempPath)) {
+		const std::wstring tempDir = std::wstring(tempPath) + L"DzjsTrainerTeacherEndpoint";
+		const std::wstring tempFile = tempDir + L"\\JiYuTeacherGui.exe";
+		if (IsRegularFile(tempFile)) {
+			g_teacherGuiPath = tempFile;
+			return g_teacherGuiPath.c_str();
+		}
+		if (EnsureDirectory(tempDir) && ExtractTeacherGui(tempFile)) {
+			g_teacherGuiPath = tempFile;
+			return g_teacherGuiPath.c_str();
+		}
+	}
+
+	if (g_teacherGuiError.empty())
+		g_teacherGuiError = FormatString(L"程序目录（%s）和用户目录都写不进去，临时目录也一样。", directory.c_str());
 	return nullptr;
+}
+
+// 上一次 JTAppEnsureTeacherGuiDirect 失败的原因，成功时为空。界面把它贴在
+// 提示框里，省得用户只看到「没释放出来」还得再找人问。
+extern "C" LPCWSTR JTAppTeacherGuiFailureDirect()
+{
+	return g_teacherGuiError.empty() ? nullptr : g_teacherGuiError.c_str();
 }
 
 extern "C" LPVOID JTAppRunOperationDirect(AppOperation op)

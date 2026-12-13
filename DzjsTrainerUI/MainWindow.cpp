@@ -11759,8 +11759,13 @@ void MainWindow::LaunchEmbeddedTeacherGui()
 		// TeacherEndpoint 下。磁盘上已经有一份就直接用那份。
 		const wchar_t* embedded = JTAppEnsureTeacherGuiDirect();
 		if (embedded && *embedded) executable = embedded;
-		MessageBoxW(_hWnd, L"教师端程序没有释放出来。\n\n主程序里带着它，但既写不进程序目录，也没能落到用户目录。请确认程序目录可写，或换个位置放主程序再试。", L"网络工具", MB_OK | MB_ICONERROR);
-		return;
+		if (executable.empty()) {
+			const wchar_t* why = JTAppTeacherGuiFailureDirect();
+			std::wstring detail = L"教师端程序没有释放出来。\n\n";
+			detail += (why && *why) ? why : L"主程序里带着它，但程序目录、用户目录、临时目录都没写成功。";
+			MessageBoxW(_hWnd, detail.c_str(), L"网络工具", MB_OK | MB_ICONERROR);
+			return;
+		}
 	}
 	std::wstring commandLine = L"\"" + executable + L"\"";
 	std::wstring workingDirectory = executable;
