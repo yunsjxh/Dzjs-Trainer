@@ -163,6 +163,17 @@ private:
 	ULONGLONG teacherLaunchDeadline = 0;
 	// 抓不到教师端窗口时，每秒把子进程的顶层窗口往日志里记一遍的上次时刻。
 	ULONGLONG teacherWindowDumpAt = 0;
+	// 启动那一刻的 tick。崩溃时要能说出「起来多久死的」—— 6 秒和 60 秒指向
+	// 的原因完全不是一回事。
+	ULONGLONG teacherLaunchTick = 0;
+	// 这次启动有没有弹过崩溃说明。轮询会反复进来，弹窗只该出现一次。
+	bool teacherCrashExplained = false;
+	// 崩溃退出时事件日志是 WER 服务事后写的，进程刚死那一刻多半还读不到。
+	// 记录挂起到 deadline，之后每个轮询周期再读一次，读到或者超时就收尾。
+	bool teacherCrashPending = false;
+	ULONGLONG teacherCrashDeadline = 0;
+	DWORD teacherCrashExitCode = 0;
+	ULONGLONG teacherCrashElapsed = 0;
 	HWND teacherRefreshButton = nullptr;
 	HWND teacherViewButton = nullptr;
 	HWND teacherChatInput = nullptr;
@@ -635,6 +646,7 @@ private:
 	void LaunchEmbeddedTeacherGui();
 	void StopEmbeddedTeacherGui();
 	void PollEmbeddedTeacherGui();
+	void ResolveTeacherCrashReport();
 	bool AttachEmbeddedTeacherGui();
 	void EnterStandaloneTeacherGui();
 	void LayoutEmbeddedTeacherGui();

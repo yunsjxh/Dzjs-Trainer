@@ -303,12 +303,48 @@ void TrainerWorkerInternal::HandleMessageFromVirus(LPCWSTR buf)
 		}
 	}
 }
+// 「极域没在运行」不是故障，是常态：这条链路每 9 秒发五条命令，全都找不到接收
+// 窗口，日志里就是五条一组的 windowFound=0 error=2，把真正要看的东西全埋了。
+// 只在 worker 线程里读写，不加锁。
+namespace {
+bool g_virusUnreachableNoted = false;
+unsigned g_virusUnreachableSuppressed = 0;
+ULONGLONG g_virusUnreachableNextReport = 0;
+constexpr ULONGLONG kVirusUnreachableReportMs = 60000;
+}
+
 void TrainerWorkerInternal::SendMessageToVirus(LPCWSTR buf)
 {
 	MsgCenterSendResult result = MsgCenterSendToVirus(buf, hWndMain);
-	if (!result.delivered)
-		currentLogger->LogInfo(L"Control message send failed command=%s windowFound=%d error=%lu elapsedMs=%llu",
-			buf, result.windowFound, result.error, result.elapsedMs);
+	if (result.delivered) {
+		// 只要送出过一条，说明对面活了，下次失败重新记。
+		g_virusUnreachableNoted = false;
+		return;
+	}
+	// 窗口没找到 + 找不到文件：没人接。第一次记一条并开始按分钟汇总。
+	if (result.windowFound == 0 && result.error == ERROR_FILE_NOT_FOUND) {
+		const ULONGLONG now = GetTickCount64();
+		if (!g_virusUnreachableNoted) {
+			g_virusUnreachableNoted = true;
+			g_virusUnreachableSuppressed = 0;
+			g_virusUnreachableNextReport = now + kVirusUnreachableReportMs;
+			currentLogger->LogInfo(
+				L"Control message: 极域没有在运行（windowFound=0 error=%lu），这条链路改为按分钟汇总",
+				result.error);
+			return;
+		}
+		++g_virusUnreachableSuppressed;
+		if (now >= g_virusUnreachableNextReport) {
+			currentLogger->LogInfo(L"Control message: 极域仍未运行，上一分钟压掉 %u 条",
+				g_virusUnreachableSuppressed);
+			g_virusUnreachableSuppressed = 0;
+			g_virusUnreachableNextReport = now + kVirusUnreachableReportMs;
+		}
+		return;
+	}
+	g_virusUnreachableNoted = false;
+	currentLogger->LogInfo(L"Control message send failed command=%s windowFound=%d error=%lu elapsedMs=%llu",
+		buf, result.windowFound, result.error, result.elapsedMs);
 }
 
 bool TrainerWorkerInternal::Kill(bool autoWork)

@@ -3631,6 +3631,120 @@ BOOL CALLBACK LogTeacherWindow(HWND hwnd, LPARAM parameter)
 	return TRUE;
 }
 
+// 教师端被运行时打死时，我们能拿到的只有退出码（0xC0000005 之类），它说不出
+// 崩在哪个模块。Windows 会把每一次崩溃记进「应用程序」日志（来源 Application
+// Error，事件 1000），那条记录里正好有出错模块名、版本和偏移。
+//
+// 这里用老式的 ReadEventLogW 而不是 EvtQuery：只用 advapi32，倒着读、命中一条
+// 就停，几十行就够。事件 1000 的参数是固定顺序的插入字符串，按位置取可以不
+// 受系统语言影响 —— 中文系统里它们叫「错误模块名称」，英文系统叫 Faulting
+// module name，按名字匹配反而不可靠。
+//
+// 一个坑：新格式日志（Win7 起的 .evtx）在记录里放的是 UTF-16 字符串，不是
+// ANSI。按 char 读会得到一串单字母，什么都匹配不上。插入字符串的起点以记录头
+// 的 StringOffset 为准，不要自己顺着「来源名 + 计算机名 + SID」往后数。
+struct TeacherCrashReport {
+	bool valid = false;
+	std::wstring module;
+	std::wstring moduleVersion;
+	std::wstring code;
+	std::wstring offset;
+	std::wstring modulePath;
+};
+
+// 64 位 FILETIME 里，事件记录的 TimeGenerated 是 1970 起的秒数。
+unsigned long long EventTimeToFileTime(DWORD seconds)
+{
+	return static_cast<unsigned long long>(seconds) * 10000000ULL + 116444736000000000ULL;
+}
+
+// 只认「刚刚发生」的那条：进程退出到我们轮询之间最多几秒，留十分钟余量，
+// 免得把昨天那次崩溃当成现在的。
+bool ReadTeacherCrashReport(const wchar_t* exeName, TeacherCrashReport& report)
+{
+	report = TeacherCrashReport();
+	if (!exeName || !*exeName) return false;
+
+	HANDLE log = OpenEventLogW(nullptr, L"Application");
+	if (!log) return false;
+
+	FILETIME nowFileTime{};
+	GetSystemTimeAsFileTime(&nowFileTime);
+	const unsigned long long now = (static_cast<unsigned long long>(nowFileTime.dwHighDateTime) << 32) |
+		nowFileTime.dwLowDateTime;
+	const unsigned long long oldest = now > 6000000000ULL ? now - 6000000000ULL : 0;
+
+	std::vector<BYTE> buffer(64 * 1024);
+	bool found = false;
+	// 一次最多翻八轮（每轮 64 KB 起）。日志通常远到不了这里，翻不到就收手。
+	for (int round = 0; round < 8 && !found; ++round) {
+		DWORD read = 0;
+		DWORD needed = 0;
+		if (!ReadEventLogW(log, EVENTLOG_BACKWARDS_READ | EVENTLOG_SEQUENTIAL_READ, 0,
+			buffer.data(), static_cast<DWORD>(buffer.size()), &read, &needed)) {
+			if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && needed > buffer.size()) {
+				buffer.resize(needed);
+				continue;
+			}
+			break;
+		}
+		if (read == 0) break;
+
+		size_t cursor = 0;
+		while (cursor + sizeof(EVENTLOGRECORD) <= read) {
+			const auto* record = reinterpret_cast<const EVENTLOGRECORD*>(buffer.data() + cursor);
+			if (record->Length < sizeof(EVENTLOGRECORD) || cursor + record->Length > read) break;
+			const size_t recordLength = record->Length;
+			const BYTE* base = buffer.data() + cursor;
+			const WORD eventId = static_cast<WORD>(record->EventID & 0xFFFF);
+
+			if (eventId == 1000 && record->NumStrings >= 8 &&
+				EventTimeToFileTime(record->TimeGenerated) >= oldest) {
+				// 记录头（56 字节）后面先是来源名，也是 UTF-16。
+				std::wstring sourceName;
+				for (size_t pos = sizeof(EVENTLOGRECORD); pos + sizeof(wchar_t) <= recordLength;
+					pos += sizeof(wchar_t)) {
+					const wchar_t ch = *reinterpret_cast<const wchar_t*>(base + pos);
+					if (ch == 0) break;
+					sourceName.push_back(ch);
+				}
+				// 插入字符串从 StringOffset 开始，逐条读到 0 结尾。
+				std::vector<std::wstring> fields;
+				fields.reserve(record->NumStrings);
+				size_t pos = record->StringOffset;
+				for (WORD i = 0; i < record->NumStrings; ++i) {
+					std::wstring field;
+					bool terminated = false;
+					while (pos + sizeof(wchar_t) <= recordLength) {
+						const wchar_t ch = *reinterpret_cast<const wchar_t*>(base + pos);
+						pos += sizeof(wchar_t);
+						if (ch == 0) { terminated = true; break; }
+						field.push_back(ch);
+					}
+					if (!terminated) break;
+					fields.push_back(field);
+				}
+				// fields[0] 应用程序名、[3] 出错模块、[4] 模块版本、[6] 异常代码、
+				// [7] 偏移、[11] 出错模块全路径。
+				if (fields.size() >= 8 && lstrcmpiW(sourceName.c_str(), L"Application Error") == 0 &&
+					lstrcmpiW(fields[0].c_str(), exeName) == 0) {
+					report.valid = true;
+					report.module = fields[3];
+					report.moduleVersion = fields[4];
+					report.code = fields[6];
+					report.offset = fields[7];
+					if (fields.size() > 11) report.modulePath = fields[11];
+					found = true;
+				}
+			}
+			if (found) break;
+			cursor += recordLength;
+		}
+	}
+	CloseEventLog(log);
+	return report.valid;
+}
+
 struct TeacherStandaloneSearch {
 	DWORD processId = 0;
 	HWND console = nullptr;
@@ -11846,6 +11960,8 @@ void MainWindow::LaunchEmbeddedTeacherGui()
 	teacherLaunchPending = true;
 	teacherLaunchDeadline = GetTickCount64() + 10000;
 	teacherWindowDumpAt = 0;
+	teacherLaunchTick = GetTickCount64();
+	teacherCrashExplained = false;
 	SetWindowTextW(teacherLaunchButton, L"\u53d6\u6d88\u542f\u52a8");
 	WaitForInputIdle(teacherProcess, 100);
 	AttachEmbeddedTeacherGui();
@@ -11911,19 +12027,40 @@ void MainWindow::StopEmbeddedTeacherGui()
 	teacherLaunchPending = false;
 	teacherStandalone = false;
 	teacherLaunchDeadline = 0;
+	// 用户主动关掉的时候不该再补一条崩溃说明，虽然理论上走不到（崩了就没进程了）。
+	teacherCrashPending = false;
 	if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"启动教师端");
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
 void MainWindow::PollEmbeddedTeacherGui()
 {
+	// 崩溃退出的收尾在事件日志落盘之后才做，那段单独跑。
+	if (teacherCrashPending) {
+		ResolveTeacherCrashReport();
+		return;
+	}
 	if (!teacherProcess) return;
 	DWORD exitCode = STILL_ACTIVE;
 	if (!GetExitCodeProcess(teacherProcess, &exitCode) || exitCode != STILL_ACTIVE) {
 		// 退出码是判定的关键：0xC0000135 是缺依赖库，0xC0000142 是 DLL 初始化失败，
-		// 杀软静默拦掉的通常没有退出码可言（进程根本没跑起来）。
+		// 0xC0000005 是它自己崩了，杀软静默拦掉的通常没有退出码可言（进程根本没跑起来）。
+		const ULONGLONG nowTick = GetTickCount64();
+		const ULONGLONG elapsed = (teacherLaunchTick && nowTick >= teacherLaunchTick)
+			? nowTick - teacherLaunchTick : 0;
+		const bool launchPhase = teacherLaunchPending;
+		const bool crashed = (exitCode & 0xC0000000u) == 0xC0000000u;
 		if (currentLogger)
-			currentLogger->LogWarn(L"教师端已退出 pid=%lu exitCode=0x%08X", teacherProcessId, exitCode);
+			currentLogger->LogWarn(L"教师端已退出 pid=%lu exitCode=0x%08X alive=%llums launchPhase=%d",
+				teacherProcessId, exitCode, elapsed, launchPhase ? 1 : 0);
+		if (crashed && launchPhase) {
+			// 事件日志由 WER 服务在进程死掉之后才写，通常几百毫秒，慢的时候
+			// 两三秒。这里不傻等，挂起后由 200 ms 一次的轮询补读。
+			teacherCrashPending = true;
+			teacherCrashDeadline = nowTick + 8000;
+			teacherCrashExitCode = exitCode;
+			teacherCrashElapsed = elapsed;
+		}
 		CloseHandle(teacherProcess);
 		teacherProcess = nullptr;
 		teacherProcessId = 0;
@@ -11933,9 +12070,18 @@ void MainWindow::PollEmbeddedTeacherGui()
 		teacherLaunchDeadline = 0;
 		teacherWindowDumpAt = 0;
 		if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"启动教师端");
-		wchar_t detail[128]{};
-		swprintf_s(detail, L"教师端已退出（退出码 0x%08X）", exitCode);
-		AppendNetworkResult(detail);
+
+		std::wstring detail = L"教师端已退出（退出码 0x";
+		{
+			wchar_t code[16]{};
+			swprintf_s(code, L"%08X）", exitCode);
+			detail += code;
+		}
+		AppendNetworkResult(detail.c_str());
+		if (crashed && launchPhase) {
+			// 崩溃说明等 ResolveTeacherCrashReport 拿到模块名再一起给。
+			AppendNetworkResult(L"正在从系统事件日志里取崩溃位置…");
+		}
 		InvalidateRect(_hWnd, nullptr, FALSE);
 		return;
 	}
@@ -11977,6 +12123,57 @@ void MainWindow::PollEmbeddedTeacherGui()
 		AttachEmbeddedTeacherGui();
 	}
 	else LayoutEmbeddedTeacherGui();
+}
+
+// 崩溃退出的收尾。进程刚死那一刻事件日志多半还没写进去，所以这里每个轮询周期
+// 读一次，读到就收工；八秒还读不到按「没有记录」收尾，界面不能一直挂着。
+void MainWindow::ResolveTeacherCrashReport()
+{
+	if (!teacherCrashPending) return;
+	TeacherCrashReport crash;
+	const bool found = ReadTeacherCrashReport(L"JiYuTeacherGui.exe", crash);
+	if (!found && GetTickCount64() < teacherCrashDeadline) return;
+
+	teacherCrashPending = false;
+	if (currentLogger) {
+		if (found)
+			currentLogger->LogWarn(L"教师端崩溃详情：模块=%s 版本=%s 代码=%s 偏移=0x%s",
+				crash.module.c_str(), crash.moduleVersion.c_str(),
+				crash.code.c_str(), crash.offset.c_str());
+		else
+			currentLogger->LogWarn(L"教师端崩溃详情：事件日志里没有对应记录（WER 关闭或报告还没落盘）");
+	}
+	if (found) {
+		std::wstring where = L"教师端崩溃位置：" + crash.module;
+		if (!crash.offset.empty()) where += L"+0x" + crash.offset;
+		AppendNetworkResult(where.c_str());
+	}
+	if (teacherCrashExplained) return;
+	teacherCrashExplained = true;
+
+	// 点了「启动教师端」、界面还没出来进程就没了 —— 只把按钮复位，看起来就是
+	// 「点了没反应」。这一段把能查的东西一次说清楚。
+	std::wstring message = L"教师端启动后崩溃了。\n\n";
+	wchar_t line[256]{};
+	swprintf_s(line, L"退出码 0x%08X，启动后 %.1f 秒结束。\n", teacherCrashExitCode,
+		static_cast<double>(teacherCrashElapsed) / 1000.0);
+	message += line;
+	if (found) {
+		message += L"出错模块：" + crash.module;
+		if (!crash.moduleVersion.empty()) message += L" " + crash.moduleVersion;
+		if (!crash.offset.empty()) message += L"，偏移 0x" + crash.offset;
+		message += L"\n";
+	}
+	else {
+		message += L"系统事件日志里没有这次崩溃的记录，多半是安全软件直接把它结束了。\n";
+	}
+	message +=
+		L"\n同一个文件在开发机上是能正常出窗口的，所以问题多半出在这台机器的环境：\n"
+		L"一是 64 位 VC++ 运行库（vc_redist.x64）版本太旧或残缺；\n"
+		L"二是杀毒或安全软件在启动时拦了它。\n\n"
+		L"要定位的话，把程序日志导出来就行，里面那行「教师端崩溃详情」写明了崩在哪个模块。";
+	MessageBoxW(_hWnd, message.c_str(), L"网络工具", MB_OK | MB_ICONERROR);
+	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
 void MainWindow::AppendNetworkResult(LPCWSTR text)
