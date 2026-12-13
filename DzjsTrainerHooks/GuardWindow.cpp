@@ -576,9 +576,16 @@ static bool VEduKidLiveRect(HWND kid, RECT& rc)
 	}
 	// 不在册的子窗口（宿主的工具栏、状态条）一个参数都不许碰。
 	if (!known) return false;
-	rc.left = 0;
-	rc.top = 0;
-	rc.right = cw - iw;
+	rc = {};
+	// 左边沿用子窗口此刻的横向位置：有的产品把它摆在客户区中间，按 0 算等于
+	// 每拍都往左拽一格。
+	RECT wr = {};
+	if (GetWindowRect(kid, &wr)) {
+		POINT tl = { wr.left, wr.top };
+		ScreenToClient(parent, &tl);
+		if (tl.x > 0 && tl.x < cw / 4) rc.left = tl.x;
+	}
+	rc.right = rc.left + (cw - iw);
 	rc.bottom = ch - ih;
 	return rc.right - rc.left >= 32 && rc.bottom - rc.top >= 32;
 }
@@ -1562,10 +1569,11 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 			const int ny = g_eduCap.dragRect.top + dy;
 			// 先钉再挪：宿主在同一时刻把自己搬回屏幕中央的那一次会被这里挡掉。
 			VEduSetPinnedPos(g_eduCap.dragParent, nx, ny);
+			const bool permit = g_eduPermitMove;
 			g_eduPermitMove = true;
 			raSetWindowPos(g_eduCap.dragParent, NULL, nx, ny, 0, 0,
 				SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-			g_eduPermitMove = false;
+			g_eduPermitMove = permit;
 			// 标题条是独立窗口，不会跟着 owner 走，拖的时候得自己跟上去。
 			RECT rcFollow = g_eduCap.dragRect;
 			OffsetRect(&rcFollow, dx, dy);
@@ -2250,11 +2258,12 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 						VDebugLog(L"drag size restore hwnd=%p %dx%d -> %dx%d", hWnd,
 							static_cast<int>(rc.right - rc.left),
 							static_cast<int>(rc.bottom - rc.top), w, h);
+					const bool permit = g_eduPermitMove;
 					g_eduPermitMove = true;
 					if (raSetWindowPos)
 						raSetWindowPos(hWnd, NULL, rc.left, rc.top, w, h,
 							SWP_NOZORDER | SWP_NOACTIVATE);
-					g_eduPermitMove = false;
+					g_eduPermitMove = permit;
 				}
 			}
 			VEduLayoutCaption(hWnd);
