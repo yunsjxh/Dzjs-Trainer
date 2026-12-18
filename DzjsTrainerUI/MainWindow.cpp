@@ -3221,46 +3221,54 @@ bool IsSupportedMediaName(const std::wstring& name, bool image)
 		_wcsicmp(extension, L".mkv") == 0;
 }
 
-void MediaPickerNavigate(MediaPickerContext* context, const std::wstring& requestedPath)
+// requestedPath 必须按值收：双击目录时调用方传进来的是 entries 元素的引用
+// （MediaPickerAccept 里 entry.path），而本函数会替换 entries —— 按引用收的话
+// 读到的是释放后的 string，多数时候变成空串，走成「回到此电脑」；之后列表
+// 里只剩盘符，再双击同样中招，表现为「进不去任何文件夹」。
+void MediaPickerNavigate(MediaPickerContext* context, std::wstring requestedPath)
 {
 	if (!context) return;
-	context->entries.clear();
-	context->selectedIndex = -1;
-	context->scrollOffset = 0;
+	// 先在新容器里排好，全部成功才替换。任何一步失败（路径不存在、没有权限）
+	// 都退回原样，别把当前列表清空成「此位置没有可选文件」。
+	std::vector<MediaPickerEntry> entries;
+	std::wstring nextDirectory;
 	if (requestedPath.empty()) {
 		wchar_t drives[512] = {};
 		const DWORD length = GetLogicalDriveStringsW(_countof(drives), drives);
 		if (length != 0 && length < _countof(drives)) {
 			for (const wchar_t* drive = drives; *drive; drive += wcslen(drive) + 1)
-				context->entries.push_back({ drive, drive, true });
+				entries.push_back({ drive, drive, true });
 		}
-		context->currentDirectory.clear();
-		InvalidateRect(context->window, nullptr, FALSE);
-		return;
 	}
-
-	wchar_t fullPath[32768] = {};
-	const DWORD length = GetFullPathNameW(requestedPath.c_str(), _countof(fullPath), fullPath, nullptr);
-	if (length == 0 || length >= _countof(fullPath) ||
-		(GetFileAttributesW(fullPath) & FILE_ATTRIBUTE_DIRECTORY) == 0) return;
-	std::wstring directory(fullPath);
-	while (directory.size() > 3 && (directory.back() == L'\\' || directory.back() == L'/')) directory.pop_back();
-	WIN32_FIND_DATAW data{};
-	HANDLE find = FindFirstFileW(JoinSamplePath(directory, L"*").c_str(), &data);
-	if (find == INVALID_HANDLE_VALUE) return;
-	do {
-		if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
-		const bool isDirectory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-		if (isDirectory || IsSupportedMediaName(data.cFileName, context->image))
-			context->entries.push_back({ data.cFileName, JoinSamplePath(directory, data.cFileName), isDirectory });
-	} while (FindNextFileW(find, &data));
-	FindClose(find);
-	std::sort(context->entries.begin(), context->entries.end(),
-		[](const MediaPickerEntry& left, const MediaPickerEntry& right) {
-			if (left.directory != right.directory) return left.directory > right.directory;
-			return CompareStringOrdinal(left.name.c_str(), -1, right.name.c_str(), -1, TRUE) == CSTR_LESS_THAN;
-		});
-	context->currentDirectory = directory;
+	else {
+		wchar_t fullPath[32768] = {};
+		const DWORD length = GetFullPathNameW(requestedPath.c_str(), _countof(fullPath), fullPath, nullptr);
+		if (length == 0 || length >= _countof(fullPath)) return;
+		const DWORD attributes = GetFileAttributesW(fullPath);
+		if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return;
+		std::wstring directory(fullPath);
+		while (directory.size() > 3 && (directory.back() == L'\\' || directory.back() == L'/')) directory.pop_back();
+		WIN32_FIND_DATAW data{};
+		HANDLE find = FindFirstFileW(JoinSamplePath(directory, L"*").c_str(), &data);
+		if (find == INVALID_HANDLE_VALUE) return;
+		do {
+			if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+			const bool isDirectory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+			if (isDirectory || IsSupportedMediaName(data.cFileName, context->image))
+				entries.push_back({ data.cFileName, JoinSamplePath(directory, data.cFileName), isDirectory });
+		} while (FindNextFileW(find, &data));
+		FindClose(find);
+		std::sort(entries.begin(), entries.end(),
+			[](const MediaPickerEntry& left, const MediaPickerEntry& right) {
+				if (left.directory != right.directory) return left.directory > right.directory;
+				return CompareStringOrdinal(left.name.c_str(), -1, right.name.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+			});
+		nextDirectory = std::move(directory);
+	}
+	context->entries = std::move(entries);
+	context->currentDirectory = std::move(nextDirectory);
+	context->selectedIndex = -1;
+	context->scrollOffset = 0;
 	InvalidateRect(context->window, nullptr, FALSE);
 }
 
@@ -3360,7 +3368,8 @@ void MediaPickerPaint(MediaPickerContext* context, HDC dc)
 void MediaPickerAccept(MediaPickerContext* context)
 {
 	if (!context || context->selectedIndex < 0 || context->selectedIndex >= static_cast<int>(context->entries.size())) return;
-	const auto& entry = context->entries[context->selectedIndex];
+	// 拷一份再导航：Navigate 会置换 entries，留着元素引用传进去就是悬垂。
+	const MediaPickerEntry entry = context->entries[context->selectedIndex];
 	if (entry.directory) {
 		MediaPickerNavigate(context, entry.path);
 		return;
