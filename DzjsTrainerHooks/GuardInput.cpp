@@ -344,6 +344,9 @@ static LONG VCursorBlockTick()
 // 藏光标还有一条路：SetCursor(NULL) 把形状清掉。清掉之后宿主往往不再调
 // SetCursor —— 它只在自己那套 WM_SETCURSOR 里补，而那时轮次已经过去了。
 // 所以「挡掉」还不够，得在同一个线程里把箭头塞回去。
+// 空光标判定在文件后部实现（原先只在那里给巡查用），SetCursor 钩子这里也要用。
+static bool VCursorIsBlank(HCURSOR hcur);
+
 static void VRestoreArrowCursor()
 {
 	if (!faSetCursor) return;
@@ -425,6 +428,20 @@ HCURSOR WINAPI hkSetCursor(HCURSOR hCursor)
 		}
 		return previous;
 	}
+	// Veyon 的 LockWidget 执行 setCursor(Qt::BlankCursor) / setOverrideCursor：
+	// Qt 不是调 SetCursor(NULL)，而是塞进来一个「全透明光标」句柄（32x64 单色掩码
+	// 全 1，AND=保留屏幕、XOR=0）。这个句柄非 NULL，以前一路放行，鼠标一进锁屏
+	// 窗口就消失 —— 「在这个窗口内不允许 Veyon 隐藏鼠标」指的就是它。
+	if (VCursorIsBlank(hCursor)) {
+		const LONG seen = VCursorBlockTick();
+		if (seen) VRecordBlock(L"SetCursor", L"blank blocked #%ld", seen);
+		HCURSOR previous = hCursor;
+		if (faSetCursor) {
+			HCURSOR arrow = VArrowCursor();
+			if (arrow) previous = faSetCursor(arrow);
+		}
+		return previous;
+	}
 	return faSetCursor(hCursor);
 }
 
@@ -496,6 +513,15 @@ HCURSOR WINAPI hkNtUserSetCursor(HCURSOR hCursor)
 		}
 		return previous;
 	}
+	if (VCursorIsBlank(hCursor)) {
+		VRecordBlock(L"NtUserSetCursor", L"blank blocked");
+		HCURSOR previous = hCursor;
+		if (faNtUserSetCursor) {
+			HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
+			if (arrow) previous = faNtUserSetCursor(arrow);
+		}
+		return previous;
+	}
 	return faNtUserSetCursor(hCursor);
 }
 
@@ -521,26 +547,59 @@ static VOID CALLBACK VShowCursorApc(ULONG_PTR)
 	VRestoreArrowCursor();
 }
 
-// 有的产品不调 ShowCursor，也不调 SetCursor(NULL)，而是换成一个全透明的光标
-// （CreateCursor 出来的空掩码）。这时计数器正常、CURSOR_SHOWING 也是 1，
-// 只能去看掩码是不是全 0。掩码是单色位图，高度是光标的两倍（AND + XOR）。
+// 有的产品不调 ShowCursor，也不调 SetCursor(NULL)，而是换成一个全透明的光标。
+// 这种光标计数器正常、CURSOR_SHOWING 也是 1，只能去看位图。
+// 两种空光标形态都要认：
+//   · 全 0 掩码（大部分产品自己 CreateCursor 出来的空掩码）；
+//   · Qt 的 Qt::BlankCursor / setOverrideCursor(BlankCursor)：单色光标，hbmMask
+//     高度是两倍，上半（AND）全 0xFF=保留屏幕、下半（XOR）全 0x00=不反色，
+//     没有彩色位图（hbmColor=NULL）。以前只查「全 0」，这种全 1 的完全漏掉，
+//     鼠标一进 Veyon 锁屏窗口就看不见。
 static bool VCursorIsBlank(HCURSOR hcur)
 {
 	if (!hcur) return true;
+	if (hcur == VArrowCursor()) return false;
 	ICONINFO ii = {};
 	if (!GetIconInfo(hcur, &ii)) return false;
 	bool blank = false;
 	if (ii.hbmMask) {
 		BITMAP bm = {};
 		if (GetObjectW(ii.hbmMask, sizeof(bm), &bm) == sizeof(bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
-			const int stride = ((bm.bmWidth + 31) / 32) * 4;
+			const int stride = bm.bmWidthBytes > 0 ? bm.bmWidthBytes : ((bm.bmWidth + 31) / 32) * 4;
 			const int total = stride * bm.bmHeight;
-			if (total > 0 && total <= 8192) {
-				BYTE buf[8192];
+			if (total > 0 && total <= 16384) {
+				BYTE buf[16384];
 				if (GetBitmapBits(ii.hbmMask, total, buf) == total) {
-					blank = true;
-					for (int i = 0; i < total; ++i)
-						if (buf[i]) { blank = false; break; }
+					if (ii.hbmColor) {
+						// 彩色光标：AND 全 1（透明）且彩色位图 alpha 全 0 → 看不见。
+						bool allOnes = true;
+						for (int i = 0; i < total; ++i)
+							if (buf[i] != 0xFF) { allOnes = false; break; }
+						if (allOnes) {
+							BITMAP cm = {};
+							BYTE cbuf[16384];
+							if (GetObjectW(ii.hbmColor, sizeof(cm), &cm) == sizeof(cm) &&
+								cm.bmBitsPixel == 32) {
+								const int csz = cm.bmWidthBytes * cm.bmHeight;
+								if (csz > 0 && csz <= 16384 &&
+									GetBitmapBits(ii.hbmColor, csz, cbuf) == csz) {
+									bool alphaZero = true;
+									for (int i = 3; i < csz; i += 4)
+										if (cbuf[i]) { alphaZero = false; break; }
+									blank = alphaZero;
+								}
+							}
+						}
+					} else {
+						// 单色光标：上下两半（AND + XOR）。
+						const int half = total / 2;
+						bool andOnes = true, xorZero = true;
+						for (int i = 0; i < half; ++i)
+							if (buf[i] != 0xFF) { andOnes = false; break; }
+						for (int i = half; i < total; ++i)
+							if (buf[i] != 0x00) { xorZero = false; break; }
+						blank = andOnes && xorZero;
+					}
 				}
 			}
 		}

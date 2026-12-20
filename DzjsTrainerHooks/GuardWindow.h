@@ -13,6 +13,9 @@ BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow);
 BOOL WINAPI hkShowWindowAsync(HWND hWnd, int nCmdShow);
 // shell 被 EnableWindow(FALSE) 设成不可用的那一半（任务栏点了没反应、开始菜单打不开）。
 BOOL WINAPI hkEnableWindow(HWND hWnd, BOOL bEnable);
+// 窗口化后拒掉宿主的 SetCapture（LockWidget 的 grabMouse）：否则鼠标消息全进
+// 锁屏窗口，其它窗口悬停不高亮、点不动。
+HWND WINAPI hkSetCapture(HWND hWnd);
 BOOL WINAPI hkEnableMenuItem(HMENU hMenu, UINT uIDEnableItem, UINT uEnable);
 DWORD WINAPI hkSetClassLongA(HWND hWnd, int nIndex, LONG dwNewLong);
 DWORD WINAPI hkSetClassLongW(HWND hWnd, int nIndex, LONG dwNewLong);

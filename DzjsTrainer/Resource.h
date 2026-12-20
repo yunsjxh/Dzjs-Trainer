@@ -12,6 +12,7 @@
 #define IDR_DLL_HOOKS64                 136
 #define IDR_INJECTOR64_EXE              137
 #define IDR_TEACHER_GUI                 138
+#define IDR_TEACHER_CRT                 139
 
 #define IDI_APP_MAIN                         135
 #define IDI_WARN                        147

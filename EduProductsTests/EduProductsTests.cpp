@@ -48,27 +48,49 @@ void TestMatchCases()
 		const wchar_t* expected;
 	};
 	const Case cases[] = {
-		// Veyon：只看安装目录名 + 会话进程名。server 是服务、master 是教师端，
-		// 两个都不该被当成宿主。
+		// Veyon：worker / server / service / master 等都登记为宿主（宁可选错
+		// 也不漏）。名字本身带 veyon- 前缀，放到别处也认名字。
 		{ L"veyon-worker.exe", L"C:\\Program Files\\Veyon\\bin\\veyon-worker.exe", L"Veyon" },
 		{ L"VEYON-WORKER.EXE", L"c:\\program files\\veyon\\bin\\veyon-worker.exe", L"Veyon" },
-		{ L"veyon-server.exe", L"C:\\Program Files\\Veyon\\bin\\veyon-server.exe", nullptr },
-		{ L"veyon-master.exe", L"C:\\Program Files\\Veyon\\bin\\veyon-master.exe", nullptr },
-		// 同名 exe 放在别处就不该命中：随便拷一个 worker 到自己目录不算 Veyon。
-		{ L"veyon-worker.exe", L"C:\\Users\\Public\\tools\\veyon-worker.exe",    nullptr },
+		{ L"veyon-server.exe", L"C:\\Program Files\\Veyon\\bin\\veyon-server.exe", L"Veyon" },
+		{ L"VEYON-SERVER.EXE", L"c:\\program files\\veyon\\bin\\veyon-server.exe", L"Veyon" },
+		{ L"veyon-master.exe", L"C:\\Program Files\\Veyon\\bin\\veyon-master.exe", L"Veyon" },
+		{ L"veyon-service.exe", L"C:\\Program Files\\Veyon\\bin\\veyon-service.exe", L"Veyon" },
+		{ L"veyon-worker.exe", L"C:\\Users\\Public\\tools\\veyon-worker.exe",    L"Veyon" },
+		{ L"veyon-server.exe", L"C:\\Users\\Public\\tools\\veyon-server.exe",    L"Veyon" },
 		// 伽卡他卡装在中文目录下，路径里没有 gakataka 这串字母。
 		{ L"Student.exe",  L"D:\\咖卡他卡安装\\Student\\Student.exe",            L"伽卡他卡" },
 		{ L"Student.exe",  L"D:\\伽卡他卡安装\\Student\\Student.exe",            L"伽卡他卡" },
-		{ L"Student.exe",  L"C:\\Program Files\\SomethingElse\\Student.exe",     nullptr },
-		{ L"Student.exe",  L"C:\\Program Files\\Veyon\\bin\\Student.exe",        nullptr },
-		// 红蜘蛛：目录特征不分大小写。
+		// 兜底规则：不带任何特征的同名 Student.exe 也按伽卡他卡接管（宁可错杀）。
+		{ L"Student.exe",  L"C:\\Program Files\\SomethingElse\\Student.exe",     L"伽卡他卡" },
+		{ L"Student.exe",  L"C:\\Program Files\\Veyon\\bin\\Student.exe",        L"伽卡他卡" },
+		// 但具体规则优先级更高：联想传奇目录下的 Student.exe 还是联想传奇。
+		{ L"Student.exe",  L"C:\\Program Files\\Parasaga\\cyberclass\\student\\Student.exe", L"联想传奇" },
+		// 诊断脚本采到的进程名（红蜘蛛 / 联想传奇 / 伽卡他卡）。
 		{ L"REDAgent.exe", L"C:\\Program Files (x86)\\3000soft\\Red Spider\\REDAgent.exe", L"红蜘蛛" },
 		{ L"REDAgent.exe", L"C:\\3000SOFT\\RED SPIDER\\REDAgent.exe",            L"红蜘蛛" },
-		// 联想传奇：双进程结构，PsGhost 与 Student 都要认。
+		{ L"RSagent.exe",  L"C:\\3000soft\\Red Spider\\RSagent.exe",              L"红蜘蛛" },
+		{ L"RSagent.exe",  L"C:\\Users\\Public\\tools\\RSagent.exe",             L"红蜘蛛" },
+		{ L"SpiderServer.exe", L"C:\\Users\\Public\\tools\\SpiderServer.exe",    L"红蜘蛛" },
 		{ L"PsGhost.exe",  L"C:\\Program Files\\Parasaga\\cyberclass\\student\\PsGhost.exe",  L"联想传奇" },
-		{ L"Student.exe",  L"C:\\Program Files\\Parasaga\\cyberclass\\student\\Student.exe", L"联想传奇" },
-		// Smonitor.exe 是表里唯一「只认名字」的规则，名字本身够独特。
+		{ L"SECService.exe", L"C:\\Program Files\\Parasaga\\cyberclass\\student\\SECService.exe", L"联想传奇" },
+		{ L"Teacher.exe",  L"C:\\Program Files\\Parasaga\\cyberclass\\student\\Teacher.exe",  L"联想传奇" },
 		{ L"Smonitor.exe", L"D:\\任意目录\\Smonitor.exe",                        L"伽卡他卡" },
+		{ L"GakaTakaService.exe", L"C:\\Users\\Public\\tools\\GakaTakaService.exe", L"伽卡他卡" },
+		{ L"gktksvc.exe",  L"C:\\Users\\Public\\tools\\gktksvc.exe",             L"伽卡他卡" },
+		// WeeBack：装在 ...\ading\eClass Client，多进程都要认。
+		{ L"mppgclient-ec.exe", L"C:\\Program Files (x86)\\ading\\eClass Client\\mppgclient-ec.exe", L"WeeBack" },
+		{ L"MPPGSVRC-EC.EXE", L"C:\\Program Files (x86)\\ading\\eClass Client\\mppgsvrc-ec.exe", L"WeeBack" },
+		{ L"mppgclient-ec.exe", L"C:\\Users\\Public\\tools\\mppgclient-ec.exe", L"WeeBack" },
+		{ L"mppgsvrc-ec.exe",  L"C:\\Users\\Public\\tools\\mppgsvrc-ec.exe",  L"WeeBack" },
+		{ L"scrsender.exe", L"C:\\Program Files (x86)\\ading\\eClass Client\\scrsender.exe", L"WeeBack" },
+		{ L"lock_screen.exe", L"C:\\Program Files (x86)\\ading\\eClass Client\\lock_screen.exe", L"WeeBack" },
+		{ L"TimerExitWindows.exe", L"C:\\Program Files (x86)\\ading\\eClass Client\\TimerExitWindows.exe", L"WeeBack" },
+		{ L"dyws_agent.exe", L"C:\\Program Files (x86)\\ading\\eClass Client\\dyws_agent.exe", L"WeeBack" },
+		// 通用名不靠名字兜底，装到无关目录不接管。
+		{ L"scrsender.exe", L"C:\\Program Files\\Other\\scrsender.exe", nullptr },
+		{ L"lock_screen.exe", L"C:\\Program Files\\Other\\lock_screen.exe", nullptr },
+		{ L"TimerExitWindows.exe", L"C:\\Program Files\\Other\\TimerExitWindows.exe", nullptr },
 		// 极域不在产品表里，走自己那条线。
 		{ L"StudentMain.exe", L"C:\\Program Files\\JiYu\\StudentMain.exe",      nullptr },
 		{ L"notepad.exe",  L"C:\\Windows\\notepad.exe",                         nullptr },
@@ -109,11 +131,24 @@ void TestTableShape()
 
 		for (int g = 0; g < product.guardCount; ++g)
 			Expect(product.guards[g].exe && product.guards[g].exe[0], L"guard exe is empty");
+
+		// 冷识别（安装态）特征：每款都必须有关键词和启动 exe，启动 exe 得在规则表里。
+		Expect(product.cold != nullptr, L"product has no cold hint");
+		if (product.cold) {
+			Expect(product.cold->keywordCount > 0, L"cold hint has no keywords");
+			Expect(product.cold->launchExe && product.cold->launchExe[0], L"cold launchExe is empty");
+			bool launchKnown = false;
+			for (int r = 0; r < product.ruleCount && product.cold->launchExe; ++r)
+				if (product.rules[r].exe && _wcsicmp(product.rules[r].exe, product.cold->launchExe) == 0)
+					launchKnown = true;
+			Expect(launchKnown, L"cold launchExe is not in product rules");
+		}
 	}
 }
 
-// 「只认名字」的规则（路径特征与伴生文件都为空）必须全表唯一。
-// 否则同一个 exe 会被先登记的产品截走，后面那家的规则永远轮不到。
+// 「只认名字」的规则在表里只能出现一次（同一个 exe 不能又是 A 家的兜底、又是
+// B 家的兜底）。同一个 exe 在别家有带路径/伴生条件的规则是允许的：EduCompatMatch
+// 先走具体规则，具体规则分不走才落到兜底。
 void TestNameOnlyRulesAreUnique()
 {
 	for (int i = 0; i < kEduProductCount; ++i)
@@ -127,7 +162,10 @@ void TestNameOnlyRulesAreUnique()
 			for (int k = 0; k < kEduProductCount; ++k) {
 				if (k == i) continue;
 				for (int r2 = 0; r2 < kEduProducts[k].ruleCount; ++r2) {
-					if (kEduProducts[k].rules[r2].exe && _wcsicmp(kEduProducts[k].rules[r2].exe, rule.exe) == 0)
+					const EduProcessRule& other = kEduProducts[k].rules[r2];
+					const bool otherNameOnly = (!other.pathHint || !*other.pathHint) &&
+						(!other.companion || !*other.companion);
+					if (otherNameOnly && other.exe && _wcsicmp(other.exe, rule.exe) == 0)
 						Expect(false, L"name-only rule also exists in another product");
 				}
 			}
@@ -162,6 +200,24 @@ void TestAssistantKillRules()
 	Expect(AssistantNameRules::IsKnownGuardName(L"ZMSERV.EXE"), L"fixed guard name must be case-insensitive");
 }
 
+// WeeBack 的冷识别特征：卸载登记（DisplayName / Publisher / 安装目录）与服务名。
+void TestWeebackCold()
+{
+	const EduProduct* product = nullptr;
+	for (int i = 0; i < kEduProductCount; ++i)
+		if (wcscmp(kEduProducts[i].name, L"WeeBack") == 0) product = &kEduProducts[i];
+	Expect(product != nullptr, L"WeeBack product missing");
+	if (!product || !product->cold) return;
+	const EduColdHint* cold = product->cold;
+
+	Expect(EduColdKeywordMatch(L"WeeBack电子教室管理系统软件V10.0", cold), L"WeeBack display name not matched");
+	Expect(EduColdKeywordMatch(L"北京阿钉网络科技有限公司", cold), L"WeeBack publisher not matched");
+	Expect(EduColdKeywordMatch(L"C:\\Program Files (x86)\\ading\\eClass Client\\mppgclient-ec.exe", cold), L"WeeBack install path not matched");
+	Expect(EduColdServiceMatch(L" eClass Client Service", cold), L"WeeBack service name with leading space not matched");
+	Expect(EduColdServiceMatch(L"eClass Client Service", cold), L"WeeBack service name without leading space not matched");
+	Expect(!EduColdServiceMatch(L"VeyonService", cold), L"WeeBack cold match hit VeyonService");
+}
+
 } // namespace
 
 int main()
@@ -170,6 +226,7 @@ int main()
 	TestTableShape();
 	TestNameOnlyRulesAreUnique();
 	TestAssistantKillRules();
+	TestWeebackCold();
 	if (failures == 0) {
 		std::wprintf(L"\nall pairs passed\n");
 		return 0;

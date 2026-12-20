@@ -12,6 +12,8 @@
 #include <gdiplus.h>
 #include <array>
 #include <atomic>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -35,6 +37,39 @@ struct UpdateProbeContext {
 	JUpdaterManifestInfo manifest = {};
 };
 
+// 教师端启动上下文。释放内嵌的 JiYuTeacherGui.exe / msvcp140.dll（可能要和磁盘
+// 上那份逐字节比 2 MB）以及 CreateProcess 都可能被磁盘、杀软拖到几百毫秒以上，
+// 一律在后台线程做，结果整包交回 UI 线程；界面在等的时候照常重绘、响应输入。
+// 线程只写这个结构，不碰 MainWindow；PostMessage 失败（窗口已销毁）时由线程
+// 自己收尾进程并 delete。
+struct TeacherLaunchContext {
+	HWND window = nullptr;
+	bool created = false;
+	DWORD error = 0;
+	DWORD processId = 0;
+	HANDLE process = nullptr;
+	std::wstring executable;
+	// 教师端根本没释放出来时给用户看的原因（JTAppTeacherGuiFailureDirect）。
+	std::wstring failure;
+	bool hasFileInfo = false;
+	unsigned long long fileSize = 0;
+	DWORD writtenHigh = 0;
+	DWORD writtenLow = 0;
+};
+
+// 教师端崩溃后从 Application 事件日志里取崩溃模块的那次读取。日志可能有
+// 几十 MB，老 API 一次 64 KB 往回翻，绝不能放在 UI 线程的 200 ms 轮询里。
+// 后台线程写完后把 done 置成 true 就不再碰这个结构；UI 线程看到 done 才读。
+struct TeacherCrashProbeResult {
+	std::atomic<bool> done{ false };
+	bool found = false;
+	std::wstring module;
+	std::wstring moduleVersion;
+	std::wstring code;
+	std::wstring offset;
+	std::wstring modulePath;
+};
+
 class MainWindow : public TrainerWorkerCallback
 {
 public:
@@ -48,7 +83,7 @@ public:
 
 	void OnUpdateStudentMainInfo(bool running, LPCWSTR fullPath, DWORD pid, bool byuser) override;
 	void OnUpdateState(TrainerStatus status, LPCWSTR textMain, LPCWSTR textMore) override;
-	void OnUpdateEduHosts(int count, LPCWSTR summary) override;
+	void OnUpdateEduHosts(int count, LPCWSTR summary, LPCWSTR installed) override;
 	void OnResolveBlackScreenWindow() override;
 	void OnBeforeSendStartConf() override;
 	HWND GetMainHWND() override { return _hWnd; }
@@ -56,8 +91,16 @@ public:
 	void OnAllowGbTop() override;
 	void OnShowHelp() override;
 	void OnShutdownBlocked(LPCWSTR api) override;
+	void OnCustomInjectResult(DWORD pid, bool unload, bool ok, LPCWSTR status) override;
 
 private:
+	// 后台线程（worker）调过来的回调只能进这里排队，由 UI 线程执行。
+	// 所有界面更新统一经由它切回 UI 线程，worker 线程不碰 HWND/GDI。
+	void RunOnUi(std::function<void()> fn);
+	void DrainUiTasks();
+	DWORD uiThreadId = 0;
+	std::mutex uiTaskMutex;
+	std::deque<std::function<void()>> uiTasks;
 	struct TeacherBackend;
 	// 顺序即侧栏顺序，也即 Page 的整数值（导航用 static_cast<int>(page) 反查）。
 	// 「使用帮助」页已删除，位置由「进程注入」接替 —— Injection 放在第 6 位，
@@ -174,6 +217,9 @@ private:
 	ULONGLONG teacherCrashDeadline = 0;
 	DWORD teacherCrashExitCode = 0;
 	ULONGLONG teacherCrashElapsed = 0;
+	// 启动/关闭/崩溃探针的跨 tick 状态（teacherLaunchInProgress、teacherStopRequested、
+	// teacherStopDeadline、teacherCrashProbe）放在 MainWindow.cpp 的文件级静态里：
+	// MainWindow.h 被 App.cpp 等多个编译单元包含，不能为这几个字段改类布局。
 	HWND teacherRefreshButton = nullptr;
 	HWND teacherViewButton = nullptr;
 	HWND teacherChatInput = nullptr;
@@ -211,8 +257,10 @@ private:
 	RECT eduCompatToggleRect{};
 	bool eduCompatAutoInject = true;
 	// 其他电子教室宿主的现状，由 OnUpdateEduHosts 推过来，概览页和注入页共用。
+	// eduInstalledSummary 是冷识别到的「已安装但没在运行」，例如「红蜘蛛、Veyon」。
 	int eduHostCount = 0;
 	std::wstring eduHostSummary;
+	std::wstring eduInstalledSummary;
 
 	// 进程选择弹窗：和更新弹窗共用一套窗口内自绘模态卡片，不再弹原生对话框。
 	// 原生 STATIC/EDIT/BUTTON 是直角灰底 + 系统标题栏，和这套圆角玻璃界面两套皮。
@@ -242,8 +290,19 @@ private:
 		int rowCount = 0;
 		int hoverRow = -1;
 		std::wstring status;
+		// 后台注入/卸载进行中：逐个把结果回填，全部回来后统一弹总结。
+		bool busy = false;
+		bool jobUnload = false;
+		struct JobItem { DWORD pid = 0; std::wstring name; };
+		std::vector<JobItem> jobItems;
+		size_t jobNext = 0;
+		int jobSucceeded = 0;
+		std::vector<std::wstring> jobFailed;
+		std::wstring jobLastStatus;
 	};
 	ProcessPickerState processPicker;
+	void StartNextProcessPickerJob();
+	void FinishProcessPickerJob();
 	RECT processPickerCardRect{};
 	RECT processPickerListRect{};
 	RECT processPickerSearchRect{};
@@ -644,7 +703,10 @@ private:
 	void CreateNetworkControls();
 	void LayoutNetworkControls();
 	void LaunchEmbeddedTeacherGui();
+	void FinishEmbeddedTeacherLaunch(TeacherLaunchContext& context);
 	void StopEmbeddedTeacherGui();
+	void ShutdownEmbeddedTeacherGui();
+	void ResetTeacherProcessState();
 	void PollEmbeddedTeacherGui();
 	void ResolveTeacherCrashReport();
 	bool AttachEmbeddedTeacherGui();

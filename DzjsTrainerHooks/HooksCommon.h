@@ -248,6 +248,8 @@ extern fnShowWindowAsync faShowWindowAsync;
 // shell 可用性那一半（任务栏/开始菜单被 EnableWindow(FALSE)）。见 GuardWindow.cpp
 // 的 hkEnableWindow：只挡「关」，放行「开」。
 extern fnEnableWindow faEnableWindow;
+// 宿主窗口的鼠标捕获请求（Veyon LockWidget 的 grabMouse）。见 hkSetCapture。
+extern fnSetCapture faSetCapture;
 // 光标与输入封锁（GuardInput.cpp）。allowControl 关着的时候一律不生效。
 extern fnShowCursor faShowCursor;
 extern fnClipCursor faClipCursor;
@@ -261,7 +263,9 @@ extern fnNtUserSetCursorPos faNtUserSetCursorPos;
 extern fnNtUserBlockInput faNtUserBlockInput;
 extern fnNtUserSetCursor faNtUserSetCursor;
 extern fnExitWindowsEx faExitWindowsEx;
-// 关机拦截的另外七条路（advapi32 / ntdll）。解析失败时对应钩子不装。
+// 关机拦截的另外几条路（advapi32 / ntdll）。解析失败时对应钩子不装。
+extern fnInitiateShutdownW faInitiateShutdownW;
+extern fnInitiateShutdownA faInitiateShutdownA;
 extern fnInitiateSystemShutdownExW faInitiateSystemShutdownExW;
 extern fnInitiateSystemShutdownExA faInitiateSystemShutdownExA;
 extern fnInitiateSystemShutdownW faInitiateSystemShutdownW;
@@ -335,9 +339,13 @@ extern BOOL hk65;
 // hk68：EnableWindow。shell 表面「藏 + 禁用」的后半条，见 hkEnableWindow。
 // 66/67 是窗口化时按需装的 DIB 贴图钩（不在注册表里），这里往后取号。
 extern BOOL hk68;
+// hk69：SetCapture。窗口化之后不再让宿主把鼠标捕获抓回自己手里。
+extern BOOL hk69;
 // hk66/hk67：SetDIBitsToDevice / StretchDIBits。只在强制窗口化时按需装，
 // 用来把「不建内存 DC、直接把解码好的像素糊到窗口上」的产品也缩下来。
 extern BOOL hk66, hk67;
+// hk70/hk71：InitiateShutdownW/A。Veyon 电源控制走这条，不是老的 InitiateSystemShutdownEx*。
+extern BOOL hk70, hk71;
 
 extern volatile LONG inputHookLogCount;
 extern volatile LONG captureHelperProcessLogCount;

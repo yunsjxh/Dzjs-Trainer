@@ -71,7 +71,7 @@ BOOL GenerateCrashInfo(PEXCEPTION_POINTERS pExInfo, LPCWSTR info_file_name, LPCW
 		fwprintf_s(fp, L"\r\n我们生成了关于描述这个错误的错误报告(不包含您的个人信息)：");
 		fwprintf_s(fp, L"\r\n=== 文件内容 =====================================");
 		fwprintf_s(fp, L"\r\n[错误转储文件] %s", file_name);
-		fwprintf_s(fp, L"\r\n[程序运行日志] %s\\logs\\DzjsTrainer-YYYY-MM-DD.log", dir);
+		fwprintf_s(fp, L"\r\n[程序运行日志] %s\\DzjsTrainer-YYYY-MM-DD.log", dir);
 		fwprintf_s(fp, L"\r\n=== %hs =================================", CURRENT_VERSION);
 		fflush(fp);
 		fclose(fp);
@@ -89,7 +89,18 @@ LONG GenerateMiniDump(PEXCEPTION_POINTERS pExInfo)
 {
 	TCHAR dmp_path[MAX_PATH] = {};
 	if (currentApp && currentApp->GetCurrentDir() && currentApp->GetCurrentDir()[0] != L'\0') {
-		wcsncpy_s(dmp_path, currentApp->GetCurrentDir(), _TRUNCATE);
+		// 崩溃转储、错误报告和运行日志统一放在程序目录的 logs 下，
+		// 反馈上报扫一个目录就够了。
+		const TCHAR* appDir = currentApp->GetCurrentDir();
+		TCHAR logDir[MAX_PATH] = {};
+		if (_snwprintf_s(logDir, _countof(logDir), _TRUNCATE, L"%s\\logs", appDir) > 0) {
+			CreateDirectoryW(logDir, NULL);
+			const DWORD attr = GetFileAttributesW(logDir);
+			if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0)
+				wcsncpy_s(dmp_path, logDir, _TRUNCATE);
+		}
+		if (dmp_path[0] == L'\0')
+			wcsncpy_s(dmp_path, appDir, _TRUNCATE);
 	}
 	else if (GetTempPathW(_countof(dmp_path), dmp_path) == 0) {
 		wcscpy_s(dmp_path, L".");

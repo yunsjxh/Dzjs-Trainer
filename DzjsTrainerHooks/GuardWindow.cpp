@@ -62,6 +62,11 @@ struct VEduTrackedWindow {
 	// 客户区里的子窗口会被这一下整条盖掉。改成一个属于我们的顶层小窗，
 	// 以广播窗口为 owner —— owned 窗口恒在 owner 之上，宿主怎么画都盖不住。
 	HWND  capBar;
+	// 这个窗口被我们窗口化之后有没有真正拿到过前台。启动那一下宿主（Veyon 的
+	// LockWidget）靠 raiseWindow/SetForegroundWindow 把演示窗口激活；拿不到前台
+	// 的话 setFocus 和 grabMouse 都落空，窗口看着在、却不在焦点上。首次激活必须
+	// 放行；激活过一次之后宿主再来抢前台才挡（用户已经点了别的窗口）。
+	bool  everFront;
 };
 
 // 有渲染子窗口在册时才值得为每次 BitBlt 查一次 WindowFromDC。
@@ -140,6 +145,7 @@ static bool VEduToggleTopmost(HWND hWnd);
 static void VEduRequestClose(HWND hWnd);
 static HWND VEduCaptionOf(HWND parent);
 static void VEduGuardCaught(const wchar_t* where, EXCEPTION_POINTERS* info);
+static void VEduNoteFront(HWND hWnd);
 static int  VEduCaptionHeight(HWND hWnd);
 // 量画面本身的尺寸（客户区里铺满的那个渲染子窗口）。比例只能按它算。
 static bool VEduMeasureSource(HWND hWnd, int& sw, int& sh);
@@ -295,6 +301,7 @@ static void VEduTrackWindow(HWND hWnd, int cx, int cy, int srcW = 0, int srcH = 
 		g_eduTracked[slot].pinW = 0;
 		g_eduTracked[slot].pinH = 0;
 		g_eduTracked[slot].pinHits = 0;
+		g_eduTracked[slot].everFront = false;
 		// 新窗口，缩放从正常档开始：上一个窗口留下的降档不该算到它头上。
 		InterlockedExchange(&g_eduScaleOff, 0);
 		orphanBar = g_eduTracked[slot].capBar;
@@ -318,6 +325,9 @@ static void VEduTrackWindow(HWND hWnd, int cx, int cy, int srcW = 0, int srcH = 
 		}
 	}
 	g_eduTracked[slot].tick = GetTickCount64();
+	// 进门时它已经是前台（巡查补救那条路：宿主先摆好、先激活，我们后缩）：
+	// 记成「已经激活过」，后面宿主再抢前台就该挡。
+	if (GetForegroundWindow() == hWnd) g_eduTracked[slot].everFront = true;
 	// 在册窗口数：Bitmap 那条热路径靠它判「值不值得继续查」。
 	int live = 0;
 	for (int i = 0; i < _countof(g_eduTracked); ++i)
@@ -2736,6 +2746,82 @@ static void VEduRemoveKidProxy(HWND kid)
 	pRemoveWindowSubclass(kid, VEduKidSubclassProc, kEduKidSubclassId);
 }
 
+static HWND g_eduBackdrop;
+// 前台是不是落在「本进程的隐藏窗口」上：假桌面 / 消息中心 / 不可见窗口。
+static bool VEduHiddenForeground(HWND fg)
+{
+	if (!fg) return false;
+	DWORD pid = 0;
+	GetWindowThreadProcessId(fg, &pid);
+	if (pid != GetCurrentProcessId()) return false;
+	if (fg == fakeDesktopWindow || fg == hWndMsgCenter || fg == g_eduBackdrop) return true;
+	return !IsWindowVisible(fg);
+}
+
+// 在本进程里挑一个能接前台的可见顶层窗口：优先 prefer（刚改样式的那个），
+// 否则取面积最大的（锁屏/广播窗口）。壳窗口（WS_CHILD、有 owner 的工具窗）跳过。
+struct VEduFgPick { HWND best; LONGLONG area; };
+static BOOL CALLBACK VEduFgPickProc(HWND w, LPARAM lp)
+{
+	VEduFgPick* p = reinterpret_cast<VEduFgPick*>(lp);
+	if (!IsWindowVisible(w) || IsIconic(w)) return TRUE;
+	if (w == fakeDesktopWindow || w == hWndMsgCenter || w == g_eduBackdrop) return TRUE;
+	DWORD pid = 0;
+	GetWindowThreadProcessId(w, &pid);
+	if (pid != GetCurrentProcessId()) return TRUE;
+	if (GetWindow(w, GW_OWNER)) return TRUE;
+	if (GetWindowLongW(w, GWL_STYLE) & WS_CHILD) return TRUE;
+	RECT rc = {};
+	if (!GetWindowRect(w, &rc)) return TRUE;
+	const LONGLONG area = static_cast<LONGLONG>(rc.right - rc.left) * (rc.bottom - rc.top);
+	if (area > p->area) { p->area = area; p->best = w; }
+	return TRUE;
+}
+
+// 前台落到本进程的隐藏窗口时把前台还给「本进程自己可见的那个窗口」——也就是刚被
+// 窗口化、用户正在用的锁屏/广播窗口；没有可见候选才退回桌面 shell。
+//
+// 锁屏/广播窗口被窗口化，VEduEnsureResizable 往它身上写 style/exstyle（THICKFRAME、
+// APPWINDOW）的那一刻，前台会从它身上掉下来；win32k 找不到合适继承者时会把同进程
+// 里上一个激活过的窗口顶成前台 —— 也就是 worker 的隐藏假桌面 #32770（屏幕外、
+// vis=0）。前台从此挂在一个看不见的空对话框上：键盘输入全进黑洞，点哪个窗口都
+// 拿不到焦点。实测：LockWidget 前台 → 0.84s 后窗口化改样式 → 前台变
+// fakeDesktopWindow（fgseq 采样与 worker 日志 shrink 同一时刻）。
+// 注意别把前台直接丢给 shell（那是上一次的错误修法）：shell 拿到前台之后锁屏
+// 窗口仍然没有焦点，用户看到的就是「有指针但点不了」。只在本进程没有可见窗口
+// 时才用 shell 兜底。
+static bool VEduFixHiddenForeground(const WCHAR* where, HWND prefer = NULL)
+{
+	if (!loaded || !forceWindowed) return false;
+	const HWND fg = GetForegroundWindow();
+	if (!fg || !VEduHiddenForeground(fg)) return false;
+	HWND target = NULL;
+	if (prefer && IsWindow(prefer) && IsWindowVisible(prefer) && !IsIconic(prefer) &&
+		prefer != fakeDesktopWindow && prefer != hWndMsgCenter && prefer != g_eduBackdrop &&
+		prefer != fg) {
+		DWORD pid = 0;
+		GetWindowThreadProcessId(prefer, &pid);
+		if (pid == GetCurrentProcessId()) target = prefer;
+	}
+	if (!target) {
+		VEduFgPick pick = { NULL, 0 };
+		EnumWindows(VEduFgPickProc, reinterpret_cast<LPARAM>(&pick));
+		target = pick.best;
+	}
+	if (!target || target == fg) target = GetShellWindow();
+	if (!target || target == fg) return false;
+	bool ok = false;
+	if (raSetForegroundWindow) ok = raSetForegroundWindow(target) != FALSE;
+	else ok = SetForegroundWindow(target) != FALSE;
+	static volatile LONG s_n = 0;
+	const LONG n = InterlockedIncrement(&s_n);
+	if (n <= 16 || (n % 60) == 0)
+		VDebugLog(L"fg rescued from hidden %p -> %p%s ok=%d (%s)",
+			fg, target, target == GetShellWindow() ? L"(shell)" : L"", ok ? 1 : 0,
+			where ? where : L"-");
+	return ok;
+}
+
 // 补上标题栏和可缩放的边框。全屏窗口多半是 WS_POPUP，没有边框的话即使改小了
 // 也没法拖 —— 等于把用户困在一个小窗口里。
 //
@@ -2800,6 +2886,9 @@ static void VEduEnsureResizable(HWND hWnd)
 	VDebugLog(L"window style hwnd=%p style=%08X->%08X ex=%08X->%08X",
 		hWnd, style, want, exStyle, exWant);
 	// 同上：标题条交给消息循环，不在调用栈上建。
+	// 改完 style 的同一刻前台就可能掉进隐藏假桌面（见 VEduFixHiddenForeground），
+	// 趁这里还在宿主线程上立刻把它救回 shell。
+	VEduFixHiddenForeground(L"resize", hWnd);
 	PostMessageW(hWnd, VEduFitChildMsg(), 0, 0);
 }
 
@@ -3669,6 +3758,11 @@ static bool VEduIsOwnWindow(HWND hWnd)
 static bool VEduIsTrainerWindow(HWND hWnd)
 {
 	if (!hWnd) return false;
+	// 钩子自己在宿主进程里建的对话框没有 DzjsTrainer 类名前缀：假桌面铺满整屏
+	// （尺寸=屏幕，位置在屏幕外），只按类名认不出来，会被当成广播窗口窗口化后挪到
+	// 屏幕中间，变成用户看到的「白色无内容广播窗口」；消息中心和背景板同理。
+	// 这三个按句柄直接排除，别让窗口化判据落到训练器自己的窗口上。
+	if (hWnd == fakeDesktopWindow || hWnd == hWndMsgCenter || hWnd == g_eduBackdrop) return true;
 	WCHAR cls[64] = {};
 	if (!GetClassNameW(hWnd, cls, _countof(cls))) return false;
 	static const wchar_t kPrefix[] = L"DzjsTrainer";
@@ -3840,7 +3934,6 @@ static bool VEduShouldBlockHide(HWND hWnd)
 // 的窗口，用 PaintDesktop 把当前壁纸画上去。它永远垫在桌面下面 —— 桌面正常的
 // 时候完全看不见，桌面没了的时候，用户看到的至少还是自己的壁纸。
 static const wchar_t* const kEduBackdropClass = L"DzjsTrainerEduBackdrop";
-static HWND g_eduBackdrop = NULL;
 static bool g_eduBackdropFailed = false;
 
 static LRESULT CALLBACK VEduBackdropProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -3953,13 +4046,18 @@ static void VEduEnsureBackdrop(HWND anchor)
 		}
 		if (!clsReady) { g_eduBackdropFailed = true; return; }
 		g_eduBackdrop = CreateWindowExW(
-			WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+			WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
 			kEduBackdropClass, L"", WS_POPUP, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
 		if (!g_eduBackdrop) {
 			g_eduBackdropFailed = true;
 			VDebugLog(L"backdrop create failed err=%lu", GetLastError());
 			return;
 		}
+		// 只有 WS_EX_TRANSPARENT 不够：跨进程点击不认 WM_NCHITTEST 返回的
+		// HTTRANSPARENT，这块铺满整屏的壁纸会把桌面上的点击全吃掉（「点哪儿都
+		// 没反应」）。加 WS_EX_LAYERED 之后系统在分层窗口上做命中测试，鼠标会
+		// 直接穿到下面的桌面/图标去。
+		SetLayeredWindowAttributes(g_eduBackdrop, 0, 255, LWA_ALPHA);
 	}
 	MONITORINFO mi = { sizeof(mi) };
 	HMONITOR mon = MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST);
@@ -4119,6 +4217,75 @@ static BOOL CALLBACK VEduOwnDumpProc(HWND hWnd, LPARAM lp)
 	return TRUE;
 }
 
+// ===== 放掉宿主窗口手里的鼠标捕获 ============================================
+// Veyon 的演示窗口是全屏时建的 LockWidget，构造函数里 grabMouse() 就是 SetCapture。
+// 我们把它改小之后 Qt 并不知道，不会 releaseMouse —— 于是那个小窗一直握着鼠标
+// 捕获。鼠标消息不按命中测试走，而是全送进握着捕获的窗口：点桌面、点任务栏、
+// 点别的窗口，全都落到演示窗口里（它 viewOnly 直接丢），屏幕上找不出任何挡着的
+// 东西，表现就是「完全没有焦点、点哪儿都没反应」。ReleaseCapture 只放调用线程
+// 自己的捕获，巡查线程和宿主 GUI 线程不是同一条，所以非本线程时借
+// AttachThreadInput 挂过去再放（实测这样能让目标线程的捕获归零）。
+static bool VEduReleaseCaptureOnThread(DWORD tid, HWND expect)
+{
+	if (!tid) return false;
+	if (tid == GetCurrentThreadId()) {
+		const HWND cap = GetCapture();
+		if (!cap) return false;
+		if (expect && cap != expect) return false;
+		return ReleaseCapture() != FALSE;
+	}
+	GUITHREADINFO gi = { sizeof(gi) };
+	if (!GetGUIThreadInfo(tid, &gi) || !gi.hwndCapture) return false;
+	const HWND cap = gi.hwndCapture;
+	if (expect && cap != expect) return false;
+	// 附加输入前本线程得有自己的消息队列，否则 AttachThreadInput 直接失败。
+	MSG msg;
+	PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);
+	if (!AttachThreadInput(GetCurrentThreadId(), tid, TRUE)) return false;
+	const BOOL ok = ReleaseCapture();
+	AttachThreadInput(GetCurrentThreadId(), tid, FALSE);
+	return ok != FALSE;
+}
+
+// 只放「被我们窗口化的那个顶层宿主窗口自己抓着的」捕获：捕获落在它的子窗口上
+// （用户正在拖我们装的标题条/拖动带）一律不碰，否则拖到一半捕获被抽走会断。
+static bool VEduDropHostCapture(HWND hWnd, const WCHAR* where)
+{
+	if (!loaded || !forceWindowed || !hWnd || !IsWindow(hWnd)) return false;
+	if (!VEduIsTracked(hWnd)) return false;
+	if (VEduFullScreenAllowed(hWnd)) return false;
+	if (g_eduCapDragValid || g_eduUserSizing) return false;
+	DWORD pid = 0;
+	const DWORD tid = GetWindowThreadProcessId(hWnd, &pid);
+	if (!tid) return false;
+	GUITHREADINFO gi = { sizeof(gi) };
+	HWND cap = NULL;
+	DWORD capTid = 0;
+	if (GetGUIThreadInfo(tid, &gi) && gi.hwndCapture) {
+		cap = gi.hwndCapture;
+		capTid = tid;
+	}
+	if (!cap) {
+		// 宿主也可能把窗口的输入挂到别的前台线程上，顺手看一眼那条线程。
+		const HWND fg = GetForegroundWindow();
+		const DWORD fgTid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+		if (fgTid && fgTid != tid) {
+			GUITHREADINFO fgi = { sizeof(fgi) };
+			if (GetGUIThreadInfo(fgTid, &fgi) && fgi.hwndCapture) {
+				cap = fgi.hwndCapture;
+				capTid = fgTid;
+			}
+		}
+	}
+	if (!cap || cap != hWnd) return false;
+	if (!VEduReleaseCaptureOnThread(capTid, cap)) return false;
+	static volatile LONG s_n = 0;
+	if (InterlockedIncrement(&s_n) <= 24)
+		VDebugLog(L"capture released (%s) hwnd=%p tid=%lu",
+			where ? where : L"-", hWnd, capTid);
+	return true;
+}
+
 static void VEduProbeInput()
 {
 	if (!loaded || !forceWindowed) return;
@@ -4194,6 +4361,7 @@ static void VEduProbeInput()
 static bool VEduForceWindowed(HWND hWnd, int& x, int& y, int& cx, int& cy)
 {
 	if (!forceWindowed || !hWnd) return false;
+	if (VEduIsTrainerWindow(hWnd)) return false;
 	if (!VEduIsOwnWindow(hWnd)) {
 		VEduNoteForeignFullScreen(hWnd, cx, cy);
 		return false;
@@ -4703,6 +4871,8 @@ void VEduSweepFullScreenWindows()
 	VEduProbeInput();
 	VEduSweepCtx ctx = {};
 	EnumWindows(VEduSweepProc, reinterpret_cast<LPARAM>(&ctx));
+	// 宿主之后还可能自己再改样式/再 show 一次把前台丢进隐藏窗口，每趟巡查兜底。
+	VEduFixHiddenForeground(L"sweep");
 }
 
 void VEduSampleTrackedWindows()
@@ -4716,8 +4886,12 @@ void VEduSampleTrackedWindows()
 	// 点不动，哪个模式下都不对，所以 shell 那条只按宿主身份判，不跟窗口化。
 	if (forceWindowed) {
 		VUnlockDisabledHidDevices();
+		VEnsureHidServiceRunning();
 	}
-	if (g_eduHost) VUnlockShellUsable();
+	if (g_eduHost) {
+		VUnlockShellUsable();
+		VEnsureHidServiceRunning();
+	}
 	g_eduUiThread = GetCurrentThreadId();
 	struct Snap { HWND hwnd; WCHAR cls[48]; int cx, cy; };
 	Snap snaps[_countof(g_eduTracked)] = {};
@@ -4779,6 +4953,11 @@ void VEduSampleTrackedWindows()
 		// 巡查兜底：窗口被某条绕过窗口过程的路撑大了，在这里拉回来。窗口过程
 		// 那条路已经在 WM_WINDOWPOSCHANGED 里当场摆回去了，这条只管它没走到的情形。
 		VEduRestorePinnedNow(hWnd);
+		// 宿主窗口（Veyon 演示窗口 = Qt LockWidget，grabMouse 就是 SetCapture）会在
+		// 窗口化之后仍握着鼠标捕获，鼠标消息全进它自己，外面点哪儿都没反应。
+		// 捕获不在时这里只是一次 GetGUIThreadInfo，放掉了才记一行日志。
+		VEduDropHostCapture(hWnd, L"sweep");
+		if (GetForegroundWindow() == hWnd) VEduNoteFront(hWnd);
 		VEduGeoLog(hWnd, snaps[i].cls);
 		// 背景层被宿主中途再藏一次也说不定，每趟巡查顺手补一下。
 		VEduRestoreBackdrop(hWnd);
@@ -4871,6 +5050,41 @@ void VEduSampleTrackedWindows()
 	}
 }
 
+// 首次激活放行：返回 true 表示这次 SetForegroundWindow 该真的执行（并顺手记下
+// 「它已经到过前台了」）；返回 false 表示这个窗口已经被激活过，宿主这是又来抢，
+// 丢掉。
+static bool VEduClaimFirstActivation(HWND hWnd)
+{
+	bool first = false;
+	AcquireSRWLockExclusive(&g_eduWinLock);
+	for (int i = 0; i < _countof(g_eduTracked); ++i) {
+		if (g_eduTracked[i].hwnd != hWnd) continue;
+		if (!g_eduTracked[i].everFront) {
+			g_eduTracked[i].everFront = true;
+			first = true;
+		}
+		break;
+	}
+	ReleaseSRWLockExclusive(&g_eduWinLock);
+	return first;
+}
+
+static void VEduNoteFront(HWND hWnd)
+{
+	if (!hWnd) return;
+	AcquireSRWLockExclusive(&g_eduWinLock);
+	bool touched = false;
+	for (int i = 0; i < _countof(g_eduTracked); ++i) {
+		if (g_eduTracked[i].hwnd != hWnd) continue;
+		if (!g_eduTracked[i].everFront) {
+			g_eduTracked[i].everFront = true;
+			touched = true;
+		}
+		break;
+	}
+	ReleaseSRWLockExclusive(&g_eduWinLock);
+}
+
 BOOL WINAPI hkSetForegroundWindow(HWND hWnd)
 {
 	HookEngine::DetourScope detourScope;
@@ -4880,11 +5094,21 @@ BOOL WINAPI hkSetForegroundWindow(HWND hWnd)
 	// 焦点」。广播窗口已经是普通窗口，没有理由继续霸占前台：这里回 TRUE
 	// （让宿主以为成功，别重试），实际不执行。
 	// 用户自己点窗口是系统行为，不经过这条 API，不受影响。
+	//
+	// 例外：这个窗口还没真正到过前台。Veyon 的 LockWidget 一建出来就靠
+	// raiseWindow 抢前台，拿不到的话 setFocus/grabMouse 全落空（窗口在、但
+	// 一直没有焦点）；第一次激活放行，之后才挡。
 	if (loaded && forceWindowed && VEduIsTracked(hWnd) && !VEduFullScreenAllowed(hWnd)) {
-		static volatile LONG s_n = 0;
-		if (InterlockedIncrement(&s_n) <= 8)
-			VRecordBlock(L"SetForegroundWindow", L"windowed target dropped");
-		return TRUE;
+		// 前台已经掉到隐藏窗口（或根本没人占）时不能丢：宿主（Veyon）这时拉的正是
+		// 把用户焦点拿回可见窗口的那一下，丢了窗口就永远「有指针但点不了」。
+		const bool fgLost = !GetForegroundWindow() || VEduHiddenForeground(GetForegroundWindow());
+		if (!fgLost && !VEduClaimFirstActivation(hWnd)) {
+			static volatile LONG s_n = 0;
+			if (InterlockedIncrement(&s_n) <= 8)
+				VRecordBlock(L"SetForegroundWindow", L"windowed target dropped");
+			return TRUE;
+		}
+		VRecordBlock(L"SetForegroundWindow", L"windowed target first raise allowed");
 	}
 	return raSetForegroundWindow(hWnd);
 }
@@ -5358,6 +5582,33 @@ BOOL WINAPI hkShowWindowAsync(HWND hWnd, int nCmdShow)
 // 「藏」那半早被 hkShowWindow 挡掉了，可挡完更难看：任务栏还在屏幕上、点上去毫无
 // 反应，开始菜单干脆打不开 —— 用户看到的就是「桌面像死了一样」。这条以前没人管。
 //
+// 窗口化之后不让宿主把自己的鼠标捕获抓回去。
+//
+// Veyon 的 LockWidget 构造里 grabMouse() 就是 SetCapture，全屏锁定时它需要这个捕获；
+// 可窗口化之后还握着，鼠标消息就不按命中测试走，全送进锁屏窗口（viewOnly 直接丢）：
+// 屏幕上的按钮悬停不高亮、点击没反应，用户看到的就是「鼠标在，但点不动」。
+// Qt 在收到鼠标按下等事件时会把捕获重新设回锁屏窗口，光靠巡查每 1.2 秒放一次
+// 来不及（而且 AttachThreadInput 偶尔还会失败）。在入口直接拒掉：返回 NULL，
+// Qt 不检查 SetCapture 的返回值。只拒被窗口化的宿主窗口（及其子窗口）自己发起的
+// 捕获，别的窗口（标题条、菜单、宿主其它窗口）原样转发。
+HWND WINAPI hkSetCapture(HWND hWnd)
+{
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkSetCapture");
+	if (!faSetCapture) return NULL;
+	if (loaded && forceWindowed && hWnd && IsWindow(hWnd)) {
+		const HWND root = GetAncestor(hWnd, GA_ROOT);
+		if (root && VEduIsTracked(root) && !VEduFullScreenAllowed(root)) {
+			static volatile LONG s_n = 0;
+			const LONG n = InterlockedIncrement(&s_n);
+			if (n <= 16 || (n % 256) == 0)
+				VDebugLog(L"BLOCK SetCapture windowed host hwnd=%p root=%p #%ld", hWnd, root, n);
+			return NULL;
+		}
+	}
+	return faSetCapture(hWnd);
+}
+
 // 挡「往 FALSE 关」这一半，等于让那两条调用整体失效，比事后轮询（最多晚 2 秒，
 // 宿主一退出就再没机会）干脆得多。EnableWindow(TRUE) 一律原样转发：热路径上不
 // 多花一次判断，宿主自己把窗口解禁也照旧生效。

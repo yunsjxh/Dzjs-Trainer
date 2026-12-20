@@ -132,6 +132,18 @@ const HookSpec kFullSet[] = {
 	// 却点不动、开始菜单打不开，看上去比直接藏还糟。挡掉「关」这一半，两条调用整体
 	// 就没作用了，也不用再靠 1.2 秒的巡查事后补救（宿主进程一退，巡查就没机会了）。
 	HOOK_IF_ORIGINAL(66, Window, "EnableWindow",         faEnableWindow,              hkEnableWindow,              hk68),
+	// ---- hk67：宿主鼠标捕获 --------------------------------------------------
+	// Veyon LockWidget 的 grabMouse() = SetCapture。窗口化之后这个捕获还留在
+	// 锁屏窗口上：鼠标消息不按命中测试走，别的窗口悬停不高亮、点按钮没反应，
+	// 表现就是「鼠标在、但点不动」。窗口化生效后直接拒掉宿主窗口的捕获请求。
+	HOOK_IF_ORIGINAL(67, Window, "SetCapture",           faSetCapture,                hkSetCapture,                hk69),
+	// ---- hk70/hk71：InitiateShutdown -----------------------------------------
+	// Veyon 的 WindowsCoreFunctions::powerDown()/reboot() 调的是 advapi32 的
+	// InitiateShutdown，不是老的 InitiateSystemShutdownEx*。参数带
+	// SHUTDOWN_FORCE_OTHERS|SHUTDOWN_FORCE_SELF，不会弹确认框也不听否决，
+	// 必须和上面七条一样在发起方进程里直接返回失败。
+	HOOK_IF_ORIGINAL(68, Process, "InitiateShutdownW",   faInitiateShutdownW,   hkInitiateShutdownW,   hk70),
+	HOOK_IF_ORIGINAL(69, Process, "InitiateShutdownA",   faInitiateShutdownA,   hkInitiateShutdownA,   hk71),
 };
 
 const size_t kFullSetCount = sizeof(kFullSet) / sizeof(kFullSet[0]);
@@ -152,7 +164,7 @@ bool CustomHostSkip(const HookSpec& s)
 	case 5:  case 6:  case 7:   // DeviceIoControl / CreateFileA/W（极域驱动通信）
 	case 19:                    // ExitWindowsEx（阻止远程关机）
 	case 46: case 47: case 48: case 49: case 50: case 51: case 52:
-	                            // 关机拦截（InitiateSystemShutdown* / Nt*）——
+	case 68: case 69:           // 关机拦截（InitiateSystemShutdown* / Nt* / InitiateShutdown*）——
 	                            // 用户明确注入的第三方进程不该被挡关机
 	case 22: case 24: case 30:  // CreateProcessW / WinExec / CreateProcessA 白名单
 	case 39: case 40:           // TerminateProcess / FilterConnectCommunicationPort

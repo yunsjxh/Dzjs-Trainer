@@ -246,6 +246,8 @@ int screenHeight = 0;
 namespace {
 constexpr wchar_t kUiAccessRestartArgument[] = L"--uiaccess-restarted";
 constexpr UINT WM_NATIVE_REFRESH = WM_APP + 41;
+// 后台 worker 线程的回调排队到 UI 线程执行（见 MainWindow::RunOnUi）。
+constexpr UINT WM_RUN_ON_UI = WM_APP + 70;
 constexpr UINT WM_BLOCKED_INJECTED_INPUT = WM_APP + 42;
 constexpr UINT WM_AV_SCAN_FINISHED = WM_APP + 43;
 // 更新探测在工作线程里完成后，用它把结果交回 UI 线程。
@@ -261,6 +263,16 @@ constexpr UINT WM_MY_FEEDBACK_DONE = WM_APP + 48;
 constexpr UINT WM_SPONSORS_DONE = WM_APP + 49;
 // 官网更新日志拉取线程收工后回到 UI 线程。
 constexpr UINT WM_CHANGELOG_DONE = WM_APP + 50;
+// 教师端启动线程（释放内嵌文件 + CreateProcess）把结果交回 UI 线程。
+constexpr UINT WM_TEACHER_LAUNCH_DONE = WM_APP + 51;
+
+// 教师端启动/关闭/崩溃探针的跨 tick 状态。放文件级静态而不是 MainWindow 成员：
+// MainWindow.h 被 App.cpp 等多个编译单元包含，改类布局会让旧 .obj 按旧偏移
+// 访问成员而崩；这几个状态只有主窗口自己在 200 ms 轮询和消息处理里碰。
+bool g_teacherLaunchInProgress = false;
+bool g_teacherStopRequested = false;
+ULONGLONG g_teacherStopDeadline = 0;
+TeacherCrashProbeResult* g_teacherCrashProbe = nullptr;
 
 struct UpdateDownloadContext {
 	HWND window = nullptr;
@@ -3754,6 +3766,109 @@ bool ReadTeacherCrashReport(const wchar_t* exeName, TeacherCrashReport& report)
 	return report.valid;
 }
 
+// 崩溃详情那次事件日志读取的后台线程。只写 probe，不碰界面；写完置 done
+// 之后不再碰它，UI 线程看到 done 才接管内容。
+DWORD WINAPI TeacherCrashProbeThread(LPVOID parameter)
+{
+	auto* probe = static_cast<TeacherCrashProbeResult*>(parameter);
+	if (!probe) return 0;
+	RevertToSelf();
+	TeacherCrashReport report;
+	if (ReadTeacherCrashReport(L"JiYuTeacherGui.exe", report)) {
+		probe->found = true;
+		probe->module = report.module;
+		probe->moduleVersion = report.moduleVersion;
+		probe->code = report.code;
+		probe->offset = report.offset;
+		probe->modulePath = report.modulePath;
+	}
+	probe->done.store(true, std::memory_order_release);
+	return 0;
+}
+
+// 教师端启动线程：校验/释放内嵌的 JiYuTeacherGui.exe 与 msvcp140.dll、再
+// CreateProcessW。全是可能被磁盘或杀软拖慢的同步 I/O，放在 UI 线程上页面
+// 就会白屏/无响应；这里只填 context，由 WM_TEACHER_LAUNCH_DONE 交回 UI 线程。
+DWORD WINAPI TeacherLaunchThread(LPVOID parameter)
+{
+	auto* context = static_cast<TeacherLaunchContext*>(parameter);
+	if (!context) return 0;
+	// 与更新探测同理：新线程会继承创建线程的模拟令牌，先撤掉。
+	RevertToSelf();
+
+	wchar_t modulePath[MAX_PATH] = {};
+	if (!GetModuleFileNameW(nullptr, modulePath, _countof(modulePath))) {
+		context->error = GetLastError();
+	} else {
+		std::wstring base = modulePath;
+		const size_t slash = base.find_last_of(L"\\/");
+		base = slash == std::wstring::npos ? L"." : base.substr(0, slash);
+
+		std::wstring executable;
+		// 先让内嵌资源过一遍：按内容比对补齐 TeacherEndpoint（含 msvcp140.dll），
+		// 旧的、缺的会在这里被覆盖。
+		const wchar_t* embedded = JTAppEnsureTeacherGuiDirect();
+		if (embedded && *embedded && GetFileAttributesW(embedded) != INVALID_FILE_ATTRIBUTES)
+			executable = embedded;
+		const std::wstring candidates[] = {
+			base + L"\\TeacherEndpoint\\JiYuTeacherGui.exe",
+			base + L"\\JiYuTeacherGui.exe"
+		};
+		for (const auto& candidate : candidates) {
+			if (!executable.empty()) break;
+			if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+				executable = candidate;
+				break;
+			}
+		}
+		if (executable.empty()) {
+			const wchar_t* why = JTAppTeacherGuiFailureDirect();
+			if (why && *why) context->failure = why;
+		} else {
+			context->executable = executable;
+			WIN32_FILE_ATTRIBUTE_DATA info{};
+			if (GetFileAttributesExW(executable.c_str(), GetFileExInfoStandard, &info)) {
+				context->hasFileInfo = true;
+				context->fileSize =
+					(static_cast<unsigned long long>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+				context->writtenHigh = info.ftLastWriteTime.dwHighDateTime;
+				context->writtenLow = info.ftLastWriteTime.dwLowDateTime;
+			}
+			std::wstring commandLine = L"\"" + executable + L"\"";
+			std::wstring workingDirectory = executable;
+			const size_t executableSlash = workingDirectory.find_last_of(L"\\/");
+			workingDirectory = executableSlash == std::wstring::npos ? base : workingDirectory.substr(0, executableSlash);
+			std::vector<wchar_t> command(commandLine.begin(), commandLine.end());
+			command.push_back(L'\0');
+			STARTUPINFOW startup{ sizeof(startup) };
+			startup.dwFlags = STARTF_USESHOWWINDOW;
+			startup.wShowWindow = SW_HIDE;
+			PROCESS_INFORMATION process{};
+			// 不再用 CREATE_NO_WINDOW：那样连控制台都不创建，嵌入失败后没有窗口能交给
+			// 用户。改成创建一个隐藏的控制台，嵌入成功就扫掉，失败就把它显示出来。
+			if (CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+				CREATE_NEW_PROCESS_GROUP, nullptr, workingDirectory.c_str(), &startup, &process)) {
+				CloseHandle(process.hThread);
+				context->created = true;
+				context->process = process.hProcess;
+				context->processId = process.dwProcessId;
+			} else {
+				context->error = GetLastError();
+			}
+		}
+	}
+
+	if (!PostMessageW(context->window, WM_TEACHER_LAUNCH_DONE, 0, reinterpret_cast<LPARAM>(context))) {
+		// 窗口已经销毁，没人来接管：把刚拉起来的孩子收掉，别留孤儿进程。
+		if (context->process) {
+			TerminateProcess(context->process, 0);
+			CloseHandle(context->process);
+		}
+		delete context;
+	}
+	return 0;
+}
+
 struct TeacherStandaloneSearch {
 	DWORD processId = 0;
 	HWND console = nullptr;
@@ -3842,6 +3957,7 @@ MainWindow::MainWindow()
 	// The window manager's CREATESTRUCT payload was observed corrupted in the failing
 	// build, while the constructor's this pointer is still valid at this point.
 	currentMainWindow = this;
+	uiThreadId = GetCurrentThreadId();
 	// 首帧就按系统色调画，避免先闪一下浅色再切过去。
 	darkMode = SystemPrefersDarkTheme();
 	screenWidth = GetSystemMetrics(SM_CXSCREEN);
@@ -3946,6 +4062,9 @@ void MainWindow::ApplyTheme(bool dark, bool fromSystem)
 
 MainWindow::~MainWindow()
 {
+	// worker 的周期扫描还在后台线程跑：先切断回调并等它把在手任务做完，
+	// 后面的成员析构和释放才不会撞上正在进来的回调。
+	if (currentWorker) currentWorker->SetUpdateInfoCallback(nullptr);
 	if (currentLogger) {
 		// App::ExitClear and background workers can log after the UI loop exits.
 		// Detach before any member is torn down so no callback reaches this object.
@@ -3954,7 +4073,14 @@ MainWindow::~MainWindow()
 		currentLogger->LogInfo(L"UI teardown started; logger restored to file output");
 	}
 	StopAvProcessScan();
-	StopEmbeddedTeacherGui();
+	// 退出路径：轮询定时器马上失效，教师端在这里做有界的收尾（最多等 150 ms）。
+	ShutdownEmbeddedTeacherGui();
+	// 崩溃探针若是后台线程已读完的，顺手释放；还在跑的那份留给进程退出回收，
+	// 不能在它写的时候 delete。
+	if (g_teacherCrashProbe) {
+		if (g_teacherCrashProbe->done.load(std::memory_order_acquire)) delete g_teacherCrashProbe;
+		g_teacherCrashProbe = nullptr;
+	}
 	StopTeacherService();
 	if (controlSurfaceBrush) DeleteObject(controlSurfaceBrush);
 	if (advancedFieldBrush) DeleteObject(advancedFieldBrush);
@@ -4516,6 +4642,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 	case WM_HOTKEY: self->OnWmHotKey(wParam); return 0;
 	case WM_USER: self->OnWmUser(wParam, lParam); return 0;
 	case WM_NATIVE_REFRESH: InvalidateRect(hwnd, nullptr, FALSE); return 0;
+	case WM_RUN_ON_UI: self->DrainUiTasks(); return 0;
 	case WM_AV_SCAN_FINISHED: self->FinishAvProcessScan(); return 0;
 	case WM_UPDATE_DOWNLOAD_STATE:
 		self->OnUpdateDownloadState(wParam, lParam);
@@ -4529,6 +4656,15 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		UpdateProbeContext* context = reinterpret_cast<UpdateProbeContext*>(lParam);
 		if (context) {
 			self->FinishUpdateProbe(*context);
+			delete context;
+		}
+		return 0;
+	}
+	case WM_TEACHER_LAUNCH_DONE: {
+		// 教师端启动线程把结果投回来了。上下文由本线程负责释放。
+		TeacherLaunchContext* context = reinterpret_cast<TeacherLaunchContext*>(lParam);
+		if (context) {
+			self->FinishEmbeddedTeacherLaunch(*context);
 			delete context;
 		}
 		return 0;
@@ -5073,9 +5209,14 @@ void MainWindow::PaintOverview(Graphics& g, int width, int height, int offsetY)
 	// 进程在跑、还没轮到接管（守护进程刚把它拉起来，或者自动接管被关掉）。
 	// 工作线程在这时候把产品名放进 summary，count 仍是 0。
 	const bool eduPending = !studentRunning && eduHostCount == 0 && !eduHostSummary.empty();
+	// 装了但没起：冷识别到的「已安装未运行」。和「待接管」分开，措辞不能写成
+	// 进程在运行。
+	const bool eduInstalledOnly = !studentRunning && eduHostCount == 0 && !eduPending
+		&& !eduInstalledSummary.empty();
 	WCHAR eduBadge[32] = {};
 	if (eduOnly) swprintf_s(eduBadge, L"\u5176\u4ed6\u6559\u5ba4 %d \u4e2a", eduHostCount);
-	Text(g, studentRunning ? L"\u5df2\u8fde\u63a5" : (eduOnly ? L"\u5df2\u63a5\u7ba1" : (eduPending ? L"\u5f85\u63a5\u7ba1" : L"\u5f85\u68c0\u6d4b")),
+	Text(g, studentRunning ? L"\u5df2\u8fde\u63a5" : (eduOnly ? L"\u5df2\u63a5\u7ba1"
+			: (eduPending ? L"\u5f85\u63a5\u7ba1" : (eduInstalledOnly ? L"\u5df2\u5b89\u88c5" : L"\u5f85\u68c0\u6d4b"))),
 		badgeX + 8, badgeY + 56, 104, 26, 15, FontStyleBold, onPrimary, StringAlignmentCenter);
 	Text(g, studentRunning ? L"StudentMain" : (eduOnly ? eduBadge : (eduPending ? L"\u8fdb\u7a0b\u5728\u8fd0\u884c" : L"\u8fdb\u7a0b\u672a\u8fd0\u884c")),
 		badgeX + 8, badgeY + 84, 104, 18, 10, FontStyleRegular, onPrimary, StringAlignmentCenter);
@@ -5098,18 +5239,28 @@ void MainWindow::PaintOverview(Graphics& g, int width, int height, int offsetY)
 	Text(g, L"\u53d7\u63a7\u5bbf\u4e3b", contentX + cardW + gap + 18, metricsY + 15, cardW - 32, 18, 11, FontStyleRegular, C(darkMode, 91, 97, 94, 169, 179, 174));
 	const wchar_t* hostValue = studentRunning ? pidText
 		: (eduHostCount > 0 ? L"\u5176\u4ed6\u6559\u5ba4"
-			: (eduPending ? L"\u5f85\u63a5\u7ba1" : L"\u672a\u8fd0\u884c"));
+			: (eduPending ? L"\u5f85\u63a5\u7ba1"
+				: (eduInstalledOnly ? L"\u5df2\u5b89\u88c5" : L"\u672a\u8fd0\u884c")));
 	Text(g, hostValue, contentX + cardW + gap + 18, metricsY + 42, cardW - 32, 26, 16, FontStyleBold, C(darkMode, 24, 30, 27, 226, 233, 229));
 	if (eduHostCount > 0 || eduPending) {
 		Text(g, eduHostSummary.c_str(), contentX + cardW + gap + 18, metricsY + 70, cardW - 34, 16, 9,
 			FontStyleRegular, C(darkMode, 91, 97, 94, 169, 179, 174));
 	}
+	else if (eduInstalledOnly) {
+		const std::wstring installedLine = L"\u5df2\u5b89\u88c5\uff1a" + eduInstalledSummary;
+		Text(g, installedLine.c_str(), contentX + cardW + gap + 18, metricsY + 70, cardW - 34, 16, 9,
+			FontStyleRegular, C(darkMode, 91, 97, 94, 169, 179, 174));
+	}
 	// 只装了别家教室的机器上极域路径是空的，这张卡原来就那么空着。
-	// 有宿主接管时改报产品名，三张卡才都说得上话。
+	// 有宿主接管时改报产品名，三张卡才都说得上话。只装了没起也报冷识别结果。
 	const bool hasJiYuPath = !studentPath.empty() && studentPath != L"\u672a\u68c0\u6d4b\u5230";
-	const bool showProducts = !hasJiYuPath && (eduHostCount > 0 || eduPending);
-	Text(g, showProducts ? L"\u53d7\u63a7\u4ea7\u54c1" : L"\u68c0\u6d4b\u8def\u5f84", contentX + (cardW + gap) * 2 + 18, metricsY + 15, cardW - 32, 18, 11, FontStyleRegular, C(darkMode, 91, 97, 94, 169, 179, 174));
-	Text(g, showProducts ? eduHostSummary.c_str() : studentPath.c_str(), contentX + (cardW + gap) * 2 + 18, metricsY + 40, cardW - 34, 38, 11, FontStyleBold, C(darkMode, 24, 30, 27, 226, 233, 229));
+	const bool showProducts = !hasJiYuPath && (eduHostCount > 0 || eduPending || eduInstalledOnly);
+	const std::wstring productsText = !eduHostSummary.empty() ? eduHostSummary : eduInstalledSummary;
+	const wchar_t* productsLabel = showProducts
+		? (eduHostSummary.empty() ? L"\u5df2\u5b89\u88c5\u4ea7\u54c1" : L"\u53d7\u63a7\u4ea7\u54c1")
+		: L"\u68c0\u6d4b\u8def\u5f84";
+	Text(g, productsLabel, contentX + (cardW + gap) * 2 + 18, metricsY + 15, cardW - 32, 18, 11, FontStyleRegular, C(darkMode, 91, 97, 94, 169, 179, 174));
+	Text(g, showProducts ? productsText.c_str() : studentPath.c_str(), contentX + (cardW + gap) * 2 + 18, metricsY + 40, cardW - 34, 38, 11, FontStyleBold, C(darkMode, 24, 30, 27, 226, 233, 229));
 
 	const float actionsY = metricsY + 110;
 	const float actionGap = 12.0f;
@@ -5829,11 +5980,13 @@ void MainWindow::PaintInjection(Gdiplus::Graphics& g, int width, int height, int
 	bool eduOn = true;
 	int eduCount = 0;
 	std::wstring eduSummary;
+	std::wstring eduInstalled;
 	{
 		std::lock_guard<std::mutex> guard(stateMutex);
 		eduOn = eduCompatAutoInject;
 		eduCount = eduHostCount;
 		eduSummary = eduHostSummary;
+		eduInstalled = eduInstalledSummary;
 	}
 	SoftShadow(g, RectF(x, y, w, h), 12, darkMode);
 	FillRound(g, RectF(x, y, w, h), 12, C(darkMode, 255, 255, 255, 33, 40, 37));
@@ -5860,6 +6013,8 @@ void MainWindow::PaintInjection(Gdiplus::Graphics& g, int width, int height, int
 		else if (!eduSummary.empty())
 			detail = eduCount > 0 ? (L"\u5f53\u524d\u5df2\u63a5\u7ba1 " + eduSummary)
 				: (L"\u68c0\u6d4b\u5230 " + eduSummary + L" \u5728\u8fd0\u884c\uff0c\u7b49\u5f85\u63a5\u7ba1");
+		else if (!eduInstalled.empty())
+			detail = L"\u5df2\u5b89\u88c5\u672a\u8fd0\u884c\uff1a" + eduInstalled + L"\uff08\u83dc\u5355\u53ef\u542f\u52a8\uff09";
 		else
 			detail = L"\u8bc6\u522b\u5230 \u4f3d\u5361\u4ed6\u5361 / \u7ea2\u8718\u86db / \u8054\u60f3\u4f20\u5947 \u5b66\u751f\u7aef\u65f6\u81ea\u52a8\u6ce8\u5165\uff0c\u4e0d\u7528\u624b\u52a8\u9009";
 		Text(g, detail.c_str(), cardX + 16, cardY + 36, cardW - 100, 17, 10, FontStyleRegular, secondary);
@@ -5940,6 +6095,9 @@ void MainWindow::OpenProcessPicker(bool unload)
 
 void MainWindow::CloseProcessPicker()
 {
+	// 后台注入/卸载还没跑完：不让关。结果按弹窗条目逐个回来，中途关掉
+	// 后面的回调就没有落点了，用户也看不到哪些失败。
+	if (processPicker.busy) return;
 	if (processPickerSearchEdit) {
 		ShowWindow(processPickerSearchEdit, SW_HIDE);
 		if (GetFocus() == processPickerSearchEdit) SetFocus(_hWnd);
@@ -6396,35 +6554,73 @@ void MainWindow::CommitProcessPicker()
 		InvalidateRect(_hWnd, nullptr, FALSE);
 		return;
 	}
-	const bool unload = processPicker.mode == ProcessPickerMode::Unload;
-	int succeeded = 0;
-	std::vector<std::wstring> failed;
-	std::wstring lastStatus;
-	for (size_t i = 0; i < targets.size(); ++i) {
-		const ProcessPickerEntry& item = processPicker.entries[targets[i]];
-		// 每个目标都可能要等 64 位助手最多 40 秒，先把「正在处理 x/y」画出去。
-		WCHAR progress[96] = {};
-		swprintf_s(progress, unload ? L"\u6b63\u5728\u5378\u8f7d %d/%d\u2026" : L"\u6b63\u5728\u6ce8\u5165 %d/%d\u2026",
-			static_cast<int>(i + 1), static_cast<int>(targets.size()));
-		processPicker.status = progress;
-		InvalidateRect(_hWnd, nullptr, FALSE);
-		UpdateWindow(_hWnd);
-		// 用 PID 而不是名字：同名进程可能有多个实例，按名字会命中不确定的那个。
-		const std::wstring target = std::to_wstring(item.pid);
-		std::wstring status;
-		const bool ok = unload
-			? currentWorker->UninjectCustomProcess(target.c_str(), &status)
-			: currentWorker->InjectCustomProcess(target.c_str(), &status);
-		lastStatus = status.empty()
-			? (ok ? std::wstring(L"\u64cd\u4f5c\u5b8c\u6210") : std::wstring(L"\u64cd\u4f5c\u5931\u8d25")) : status;
-		if (ok) ++succeeded;
-		else failed.push_back(item.name);
+	if (processPicker.busy) return;
+	// 用 PID 而不是名字：同名进程可能有多个实例，按名字会命中不确定的那个。
+	// 目标快照在这里定下来，之后刷新列表不影响这一轮。
+	processPicker.busy = true;
+	processPicker.jobUnload = processPicker.mode == ProcessPickerMode::Unload;
+	processPicker.jobItems.clear();
+	for (size_t index : targets) {
+		if (index >= processPicker.entries.size()) continue;
+		ProcessPickerState::JobItem job;
+		job.pid = processPicker.entries[index].pid;
+		job.name = processPicker.entries[index].name;
+		processPicker.jobItems.push_back(std::move(job));
+	}
+	processPicker.jobNext = 0;
+	processPicker.jobSucceeded = 0;
+	processPicker.jobFailed.clear();
+	processPicker.jobLastStatus.clear();
+	StartNextProcessPickerJob();
+}
+
+void MainWindow::StartNextProcessPickerJob()
+{
+	if (!processPicker.busy) return;
+	if (!currentWorker || processPicker.jobNext >= processPicker.jobItems.size()) {
+		FinishProcessPickerJob();
+		return;
+	}
+	// 每个目标都可能要等 64 位助手最多 40 秒：只发请求给 worker 后台线程，
+	// UI 线程画完「正在处理 x/y」立刻回去泵消息，窗口不会因此卡成未响应。
+	WCHAR progress[96] = {};
+	swprintf_s(progress, processPicker.jobUnload ? L"\u6b63\u5728\u5378\u8f7d %d/%d\u2026" : L"\u6b63\u5728\u6ce8\u5165 %d/%d\u2026",
+		static_cast<int>(processPicker.jobNext + 1), static_cast<int>(processPicker.jobItems.size()));
+	processPicker.status = progress;
+	InvalidateRect(_hWnd, nullptr, FALSE);
+	currentWorker->RequestCustomInject(processPicker.jobItems[processPicker.jobNext].pid, processPicker.jobUnload);
+}
+
+void MainWindow::OnCustomInjectResult(DWORD pid, bool unload, bool ok, LPCWSTR status)
+{
+	const std::wstring statusCopy = status ? status : L"";
+	RunOnUi([this, pid, unload, ok, statusCopy] {
+		if (!processPicker.busy) return;
+		if (processPicker.jobNext >= processPicker.jobItems.size()) return;
+		const ProcessPickerState::JobItem& item = processPicker.jobItems[processPicker.jobNext];
+		if (item.pid != pid) return;
+		const std::wstring lastStatus = statusCopy.empty()
+			? (ok ? std::wstring(L"\u64cd\u4f5c\u5b8c\u6210") : std::wstring(L"\u64cd\u4f5c\u5931\u8d25")) : statusCopy;
+		processPicker.jobLastStatus = lastStatus;
+		if (ok) ++processPicker.jobSucceeded;
+		else processPicker.jobFailed.push_back(item.name);
 		if (currentLogger)
 			currentLogger->LogInfo(L"CustomInject ui unload=%d pid=%lu name=%s result=%d status=%s",
-				unload, item.pid, item.name.c_str(), ok, lastStatus.c_str());
-	}
-	customInjectList = currentWorker->GetCustomInjectedList();
-	const int total = static_cast<int>(targets.size());
+				unload, pid, item.name.c_str(), ok, lastStatus.c_str());
+		++processPicker.jobNext;
+		StartNextProcessPickerJob();
+	});
+}
+
+void MainWindow::FinishProcessPickerJob()
+{
+	processPicker.busy = false;
+	const bool unload = processPicker.jobUnload;
+	const int succeeded = processPicker.jobSucceeded;
+	const int total = static_cast<int>(processPicker.jobItems.size());
+	const std::vector<std::wstring> failed = processPicker.jobFailed;
+	const std::wstring lastStatus = processPicker.jobLastStatus;
+	customInjectList = currentWorker ? currentWorker->GetCustomInjectedList() : L"";
 	WCHAR summary[256] = {};
 	if (failed.empty()) {
 		swprintf_s(summary, unload ? L"\u5df2\u5378\u8f7d %d \u4e2a\u8fdb\u7a0b" : L"\u5df2\u6ce8\u5165 %d \u4e2a\u8fdb\u7a0b", total);
@@ -7722,6 +7918,9 @@ void MainWindow::OpenProtectDialog()
 		else if (!eduHostSummary.empty()) {
 			hostText = L"\u5f85\u63a5\u7ba1\uff08\u8fdb\u7a0b\u5728\u8fd0\u884c\uff09";
 		}
+		else if (!eduInstalledSummary.empty()) {
+			hostText = L"\u672a\u8fd0\u884c\uff08\u5df2\u5b89\u88c5 " + eduInstalledSummary + L"\uff09";
+		}
 		else {
 			hostText = L"\u672a\u8fd0\u884c";
 		}
@@ -7741,6 +7940,7 @@ void MainWindow::OpenProtectDialog()
 		addRow(L"\u603b\u4f53\u72b6\u6001", currentControlled ? L"\u5b8c\u6574\u9632\u62a4" : L"\u6b63\u5728\u76d1\u63a7");
 		addRow(L"\u53d7\u63a7\u5bbf\u4e3b", hostText);
 		if (!eduHostSummary.empty()) addRow(L"\u5df2\u63a5\u7ba1\u6559\u5ba4", eduHostSummary);
+		if (!eduInstalledSummary.empty()) addRow(L"\u5df2\u5b89\u88c5\u672a\u8fd0\u884c", eduInstalledSummary);
 		addRow(L"\u4e3b\u9a71\u52a8", driverText);
 		addRow(L"\u81ea\u6211\u4fdd\u62a4", advSelfProtect ? L"\u5df2\u5f00\u542f" : L"\u5df2\u5173\u95ed");
 		addRow(L"\u62e6\u622a\u7b56\u7565", blockText);
@@ -8001,6 +8201,95 @@ namespace
 		return true;
 	}
 
+	// 反馈包统一从 logs 目录收集：主程序运行日志、注入端 debug/crash 日志、
+	// 崩溃转储 .dmp 与错误报告 .txt 都在这一个文件夹里。服务端整包上限 8 MB，
+	// 这里留出余量；文本按单文件上限截尾部，转储文件必须完整带上，放不下就跳过
+	// —— 截断的 minidump 打不开。
+	constexpr unsigned long long kFeedbackLogBudget = 7ull * 1024 * 1024;
+	constexpr unsigned long long kFeedbackDumpLimit = 4ull * 1024 * 1024;
+
+	bool IsCrashDumpName(const std::wstring& name)
+	{
+		const size_t dot = name.find_last_of(L'.');
+		return dot != std::wstring::npos && _wcsicmp(name.c_str() + dot, L".dmp") == 0;
+	}
+
+	unsigned long long FeedbackLogFileLimit(const std::wstring& name,
+		const std::wstring& todayMainName)
+	{
+		if (_wcsicmp(name.c_str(), todayMainName.c_str()) == 0) return 1536ull * 1024;
+		if (IsCrashDumpName(name)) return kFeedbackDumpLimit;
+		if (name.find(L"Hooks-debug") != std::wstring::npos) return 384ull * 1024;
+		if (name.find(L"Hooks-crash") != std::wstring::npos) return 256ull * 1024;
+		if (name.find(L"CrashInfo") != std::wstring::npos) return 512ull * 1024;
+		return 512ull * 1024;
+	}
+
+	void AddLogFolderEntries(std::vector<FeedbackBundleEntry>& entries, const std::wstring& logDir,
+		const std::wstring& todayMainName, const std::wstring& tempDir)
+	{
+		struct LogFile {
+			std::wstring name;
+			unsigned long long size = 0;
+			FILETIME written{};
+			int rank = 5;
+		};
+		std::vector<LogFile> files;
+		WIN32_FIND_DATAW data{};
+		HANDLE find = FindFirstFileW((logDir + L"\\*").c_str(), &data);
+		if (find != INVALID_HANDLE_VALUE) {
+			do {
+				if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+				std::wstring name = data.cFileName;
+				if (name == L"." || name == L"..") continue;
+				const unsigned long long size =
+					(static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+				int rank = 5;
+				if (_wcsicmp(name.c_str(), todayMainName.c_str()) == 0) rank = 0;
+				else if (name.find(L"CrashInfo") != std::wstring::npos) rank = 1;
+				else if (name.find(L"Hooks-crash") != std::wstring::npos) rank = 2;
+				else if (name.find(L"Hooks-debug") != std::wstring::npos) rank = 3;
+				else if (IsCrashDumpName(name)) rank = 4;
+				LogFile file;
+				file.name = std::move(name);
+				file.size = size;
+				file.written = data.ftLastWriteTime;
+				file.rank = rank;
+				files.push_back(std::move(file));
+			} while (FindNextFileW(find, &data));
+			FindClose(find);
+		}
+		std::sort(files.begin(), files.end(), [](const LogFile& left, const LogFile& right) {
+			if (left.rank != right.rank) return left.rank < right.rank;
+			const LONG order = CompareFileTime(&left.written, &right.written);
+			if (order != 0) return order > 0;
+			return left.name > right.name;
+		});
+
+		unsigned long long remaining = kFeedbackLogBudget;
+		unsigned int serial = 1;
+		for (const LogFile& file : files) {
+			if (remaining == 0) break;
+			const std::wstring source = logDir + L"\\" + file.name;
+			const std::wstring zipName = L"logs/" + file.name;
+			if (IsCrashDumpName(file.name)) {
+				if (file.size > kFeedbackDumpLimit || file.size > remaining) continue;
+				if (AddLogEntry(entries, source, zipName, tempDir, kFeedbackDumpLimit, serial)) {
+					++serial;
+					remaining -= file.size;
+				}
+				continue;
+			}
+			unsigned long long limit = FeedbackLogFileLimit(file.name, todayMainName);
+			if (limit > remaining) limit = remaining;
+			if (limit == 0) break;
+			if (AddLogEntry(entries, source, zipName, tempDir, limit, serial)) {
+				++serial;
+				remaining -= file.size <= limit ? file.size : limit;
+			}
+		}
+	}
+
 	// 自己写一个 store-only 的 zip。仓库里的 XZip 没编进工程，而它那套
 	// info-zip 派生的代码只为「加几个文件」引进来不划算；这边只用到四种结构：
 	// 本地文件头、中央目录项、目录结束记录，外加一个 CRC-32。
@@ -8102,7 +8391,7 @@ namespace
 		bool ok = true;
 		for (const FeedbackBundleEntry& entry : entries) {
 			std::string bytes;
-			if (!ReadFileBytes(entry.source, 4u << 20, bytes)) continue;
+			if (!ReadFileBytes(entry.source, 8u << 20, bytes)) continue;
 			const std::string name = Utf8Of(entry.zipName);
 			if (name.empty() || name.size() > 200) continue;
 			const unsigned crc = Crc32(reinterpret_cast<const unsigned char*>(bytes.data()),
@@ -9153,7 +9442,7 @@ void MainWindow::PaintFeedbackDialog(Graphics& g, int width, int height)
 	DrawIcon(g, 2, cardX + 24.0f, cardY + 26.0f, fade(primary), 24);
 	Text(g, L"意见反馈", cardX + 58.0f, cardY + 24.0f, cardW - 82.0f, 28.0f, 20, FontStyleBold,
 		fade(onSurface));
-	TextSingleLine(g, L"写清问题和复现步骤，当天的日志与系统信息会一并附上",
+	TextSingleLine(g, L"写清问题和复现步骤，日志、崩溃报告与系统信息会一并附上",
 		cardX + 24.0f, cardY + 58.0f, cardW - 48.0f, 18.0f, 12, FontStyleRegular,
 		fade(onSurfaceVariant));
 	{
@@ -9184,7 +9473,7 @@ void MainWindow::PaintFeedbackDialog(Graphics& g, int width, int height)
 	field(geo.contactBox, GetFocus() == feedbackContactEdit);
 
 	// 写清"会上传什么"，比一句"我们重视你的隐私"有用。
-	TextSingleLine(g, L"附带内容：当天运行日志、系统版本与硬件信息、当前防护状态。不含个人文件。",
+	TextSingleLine(g, L"附带内容：运行日志、注入与崩溃报告、系统版本与硬件信息、当前防护状态。不含个人文件。",
 		cardX + 24.0f, cardY + 446.0f, cardW - 48.0f, 18.0f, 10, FontStyleRegular,
 		fade(onSurfaceVariant));
 
@@ -9384,13 +9673,8 @@ void MainWindow::SubmitFeedback()
 	job->tempDir = (tempRoot[0] ? std::wstring(tempRoot) : std::wstring()) + folder;
 	job->bundlePath = job->tempDir + L"\\bundle.zip";
 
-	// 主日志超过 1.5 MB 只带尾部。全天的正常记录没有排查价值，传上去只是
-	// 让上传更容易卡在超时上。
-	AddLogEntry(job->entries, logDir + L"\\" + logName, std::wstring(L"logs/") + logName,
-		job->tempDir, 1536ull * 1024, 1);
-	// 注入端的调试日志不在 logs 下，和 exe 同目录。
-	AddLogEntry(job->entries, currentDir + L"\\DzjsTrainerHooks-debug.log",
-		L"logs/DzjsTrainerHooks-debug.log", job->tempDir, 384ull * 1024, 2);
+	// 日志目录里的全部日志、注入端日志、崩溃转储与报告都带上，总预算 7 MB。
+	AddLogFolderEntries(job->entries, logDir, logName, job->tempDir);
 
 	std::wstring fileList;
 	for (const FeedbackBundleEntry& entry : job->entries) {
@@ -9614,6 +9898,9 @@ std::wstring MainWindow::BuildFeedbackSystemInfo()
 	}
 	else if (!eduHostSummary.empty()) {
 		hostText = L"待接管（进程在运行）";
+	}
+	else if (!eduInstalledSummary.empty()) {
+		hostText = L"未运行（已安装 " + eduInstalledSummary + L"）";
 	}
 	else {
 		hostText = L"未运行";
@@ -11842,9 +12129,21 @@ void MainWindow::LayoutEmbeddedTeacherGui()
 	if (!teacherChildWindow || !teacherHostWindow) return;
 	RECT client{};
 	GetClientRect(teacherHostWindow, &client);
-	SetWindowPos(teacherChildWindow, HWND_TOP, 0, 0,
-		std::max(1L, client.right - client.left), std::max(1L, client.bottom - client.top),
-		SWP_NOACTIVATE | SWP_SHOWWINDOW);
+	const int width = std::max(1L, client.right - client.left);
+	const int height = std::max(1L, client.bottom - client.top);
+	// 子窗口属于 JiYuTeacherGui 进程：对它的 SetWindowPos/ShowWindow 如果走同步
+	// 发送，教师端那一下不应答就会把我们的 UI 线程一起拖住。尺寸没变就不发，
+	// 要发也带 SWP_ASYNCWINDOWPOS 让系统改成投递。
+	POINT origin{ 0, 0 };
+	ClientToScreen(teacherHostWindow, &origin);
+	RECT current{};
+	const bool sameGeometry = GetWindowRect(teacherChildWindow, &current) &&
+		current.left == origin.x && current.top == origin.y &&
+		current.right - current.left == width && current.bottom - current.top == height;
+	if (!sameGeometry) {
+		SetWindowPos(teacherChildWindow, HWND_TOP, 0, 0, width, height,
+			SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+	}
 	// 宿主框默认是隐藏的（见 LayoutTeacherControls），嵌入成功后要显式打开，
 	// 且只在网络页打开，避免轮询把它在别的页面上又翻出来。
 	if (page == Page::Network) ShowWindow(teacherHostWindow, SW_SHOW);
@@ -11880,9 +12179,10 @@ bool MainWindow::AttachEmbeddedTeacherGui()
 		teacherChildWindow = nullptr;
 		return false;
 	}
+	// 同理：换完样式后的位置刷新和显示都投递出去，不等教师端线程应答。
 	SetWindowPos(teacherChildWindow, HWND_TOP, 0, 0, 0, 0,
-		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-	ShowWindow(teacherChildWindow, SW_SHOW);
+		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+	ShowWindowAsync(teacherChildWindow, SW_SHOW);
 	if (currentLogger) {
 		wchar_t className[64]{};
 		GetClassNameW(teacherChildWindow, className, _countof(className));
@@ -11908,82 +12208,80 @@ void MainWindow::LaunchEmbeddedTeacherGui()
 		StopEmbeddedTeacherGui();
 		return;
 	}
-	wchar_t modulePath[MAX_PATH]{};
-	GetModuleFileNameW(nullptr, modulePath, _countof(modulePath));
-	std::wstring base = modulePath;
-	const size_t slash = base.find_last_of(L"\\/");
-	base = slash == std::wstring::npos ? L"." : base.substr(0, slash);
-	std::vector<std::wstring> candidates = {
-		base + L"\\TeacherEndpoint\\JiYuTeacherGui.exe",
-		base + L"\\JiYuTeacherGui.exe"
-	};
-	std::wstring executable;
-	// 先让内嵌资源过一遍。原来这里先看磁盘、有就直接用，于是第一次释放出来的
-	// 那份会一直用到今天，exe 里带的更新版本永远落不了地。
-	const wchar_t* embedded = JTAppEnsureTeacherGuiDirect();
-	if (embedded && *embedded && GetFileAttributesW(embedded) != INVALID_FILE_ATTRIBUTES)
-		executable = embedded;
-	for (const auto& candidate : candidates) {
-		if (!executable.empty()) break;
-		if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
-			executable = candidate;
-			break;
-		}
+	// 启动线程还在路上：重复点击不排队，按钮上已经写着「正在启动教师端」。
+	if (g_teacherLaunchInProgress) return;
+
+	auto* context = new (std::nothrow) TeacherLaunchContext();
+	if (!context) {
+		AppendNetworkResult(L"启动教师端失败：内存不足");
+		return;
 	}
-	if (executable.empty()) {
-		const wchar_t* why = JTAppTeacherGuiFailureDirect();
-		std::wstring detail = L"教师端程序没有释放出来。\n\n";
-		detail += (why && *why) ? why : L"主程序里带着它，但程序目录、用户目录、临时目录都没写成功。";
-		MessageBoxW(_hWnd, detail.c_str(), L"网络工具", MB_OK | MB_ICONERROR);
+	context->window = _hWnd;
+	// 释放内嵌文件（比对 2 MB 资源 + 写盘）和 CreateProcess 都在后台线程里做；
+	// UI 线程这一下只负责把按钮切成「正在启动」并马上返回，页面照常响应。
+	g_teacherLaunchInProgress = true;
+	if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"正在启动教师端");
+	AppendNetworkResult(L"正在启动教师端…");
+	InvalidateRect(_hWnd, nullptr, FALSE);
+	HANDLE thread = CreateThread(nullptr, 0, TeacherLaunchThread, context, 0, nullptr);
+	if (thread) {
+		CloseHandle(thread);
+		return;
+	}
+	// 连线程都起不来（资源耗尽）：把状态原样退回去，别让按钮停在「正在启动」。
+	g_teacherLaunchInProgress = false;
+	if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"启动教师端");
+	AppendNetworkResult(L"启动教师端失败：无法创建后台线程");
+	delete context;
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+// 启动线程把结果投回 UI 线程（WM_TEACHER_LAUNCH_DONE）。这里只做接管进程、
+// 写日志、挂窗口，全是本进程内的轻量操作；等窗口出现交给 200 ms 轮询。
+void MainWindow::FinishEmbeddedTeacherLaunch(TeacherLaunchContext& context)
+{
+	g_teacherLaunchInProgress = false;
+	if (!context.created) {
+		if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"启动教师端");
+		if (!context.failure.empty()) {
+			const std::wstring detail = L"教师端程序没有释放出来。\n\n" + context.failure;
+			if (currentLogger) currentLogger->LogError2(L"启动教师端失败：%s", context.failure.c_str());
+			MessageBoxW(_hWnd, detail.c_str(), L"网络工具", MB_OK | MB_ICONERROR);
+		} else {
+			if (currentLogger)
+				currentLogger->LogError2(L"启动教师端失败 path=%s err=%lu",
+					context.executable.c_str(), context.error);
+			wchar_t detail[512]{};
+			swprintf_s(detail, L"启动教师端失败，请检查 TeacherEndpoint 文件和依赖库。\n\n%s\n错误码 %lu",
+				context.executable.c_str(), context.error);
+			MessageBoxW(_hWnd, detail, L"网络工具", MB_OK | MB_ICONERROR);
+		}
+		InvalidateRect(_hWnd, nullptr, FALSE);
 		return;
 	}
 	if (currentLogger) {
-		currentLogger->LogInfo(L"启动教师端 path=%s", executable.c_str());
-		// 顺带记下这份文件的尺寸和写时间。上一次「界面还是老样子」查到最后是
-		// 测试机跑的根本不是新构建，而日志里只有路径，看不出来。
-		WIN32_FILE_ATTRIBUTE_DATA info{};
-		if (GetFileAttributesExW(executable.c_str(), GetFileExInfoStandard, &info)) {
-			const unsigned long long size =
-				(static_cast<unsigned long long>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+		currentLogger->LogInfo(L"启动教师端 path=%s", context.executable.c_str());
+		if (context.hasFileInfo) {
 			currentLogger->LogInfo(L"教师端文件 size=%llu written=%08lX%08lX",
-				size, info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime);
+				context.fileSize, context.writtenHigh, context.writtenLow);
 		}
+		currentLogger->LogInfo(L"教师端进程已启动 pid=%lu waitexpect=10000ms", context.processId);
 	}
-	std::wstring commandLine = L"\"" + executable + L"\"";
-	std::wstring workingDirectory = executable;
-	const size_t executableSlash = workingDirectory.find_last_of(L"\\/");
-	workingDirectory = executableSlash == std::wstring::npos ? base : workingDirectory.substr(0, executableSlash);
-	std::vector<wchar_t> command(commandLine.begin(), commandLine.end());
-	command.push_back(L'\0');
-	STARTUPINFOW startup{ sizeof(startup) };
-	startup.dwFlags = STARTF_USESHOWWINDOW;
-	startup.wShowWindow = SW_HIDE;
-	PROCESS_INFORMATION process{};
-	// 不再用 CREATE_NO_WINDOW：那样连控制台都不创建，嵌入失败后没有窗口能交给
-	// 用户。改成创建一个隐藏的控制台，嵌入成功就扫掉，失败就把它显示出来。
-	if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-		CREATE_NEW_PROCESS_GROUP, nullptr, workingDirectory.c_str(), &startup, &process)) {
-		const DWORD error = GetLastError();
-		if (currentLogger)
-			currentLogger->LogError2(L"启动教师端失败 path=%s err=%lu", executable.c_str(), error);
-		wchar_t detail[512]{};
-		swprintf_s(detail, L"启动教师端失败，请检查 TeacherEndpoint 文件和依赖库。\n\n%s\n错误码 %lu",
-			executable.c_str(), error);
-		MessageBoxW(_hWnd, detail, L"网络工具", MB_OK | MB_ICONERROR);
-		return;
-	}
-	CloseHandle(process.hThread);
-	if (currentLogger)
-		currentLogger->LogInfo(L"教师端进程已启动 pid=%lu waitexpect=10000ms", process.dwProcessId);
-	teacherProcess = process.hProcess;
-	teacherProcessId = process.dwProcessId;
+	teacherProcess = context.process;
+	context.process = nullptr;
+	teacherProcessId = context.processId;
 	teacherLaunchPending = true;
 	teacherLaunchDeadline = GetTickCount64() + 10000;
 	teacherWindowDumpAt = 0;
 	teacherLaunchTick = GetTickCount64();
 	teacherCrashExplained = false;
-	SetWindowTextW(teacherLaunchButton, L"\u53d6\u6d88\u542f\u52a8");
-	WaitForInputIdle(teacherProcess, 100);
+	g_teacherStopRequested = false;
+	g_teacherStopDeadline = 0;
+	if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"取消启动");
+	AppendNetworkResult(L"教师端进程已启动，正在等待窗口…");
+	InvalidateRect(_hWnd, nullptr, FALSE);
+	// 不在这里 WaitForInputIdle：新进程还在加载 DLL 时干等只会把 UI 拖住，
+	// 窗口由 PollEmbeddedTeacherGui 在后续定时器 tick 里接回来。
 	AttachEmbeddedTeacherGui();
 }
 
@@ -12025,9 +12323,38 @@ void MainWindow::EnterStandaloneTeacherGui()
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
+// 清掉「当前这个教师端进程」在界面上的全部状态。调用方负责决定还要不要
+// 写日志/提示；这里只复位字段和按钮文字。
+void MainWindow::ResetTeacherProcessState()
+{
+	if (teacherProcess) {
+		CloseHandle(teacherProcess);
+		teacherProcess = nullptr;
+	}
+	teacherProcessId = 0;
+	teacherChildWindow = nullptr;
+	teacherLaunchPending = false;
+	teacherStandalone = false;
+	teacherLaunchDeadline = 0;
+	teacherWindowDumpAt = 0;
+	g_teacherStopRequested = false;
+	g_teacherStopDeadline = 0;
+	if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"启动教师端");
+}
+
+// UI 线程的「关闭教师端/取消启动」：只投递 WM_CLOSE，绝不等进程。
+// 教师端自己退掉由 PollEmbeddedTeacherGui 下一个 tick 收尾；超过
+// g_teacherStopDeadline 还没退就在轮询里 TerminateProcess，界面全程可响应。
 void MainWindow::StopEmbeddedTeacherGui()
 {
-	if (teacherChildWindow && IsWindow(teacherChildWindow)) PostMessageW(teacherChildWindow, WM_CLOSE, 0, 0);
+	if (!teacherProcess) {
+		if (teacherLaunchButton && !g_teacherLaunchInProgress)
+			SetWindowTextW(teacherLaunchButton, L"启动教师端");
+		return;
+	}
+	if (g_teacherStopRequested) return;
+	if (teacherChildWindow && IsWindow(teacherChildWindow))
+		PostMessageW(teacherChildWindow, WM_CLOSE, 0, 0);
 	if (teacherStandalone && teacherProcessId) {
 		// 独立运行的是它自己的窗口，先让它自己收尾，关不掉再结束进程。
 		TeacherStandaloneSearch search{ teacherProcessId, nullptr, nullptr };
@@ -12035,22 +12362,34 @@ void MainWindow::StopEmbeddedTeacherGui()
 		HWND target = search.console ? search.console : search.other;
 		if (target) PostMessageW(target, WM_CLOSE, 0, 0);
 	}
-	if (teacherProcess) {
-		if (WaitForSingleObject(teacherProcess, 1200) == WAIT_TIMEOUT)
-			TerminateProcess(teacherProcess, 0);
-		WaitForSingleObject(teacherProcess, 1000);
-		CloseHandle(teacherProcess);
+	g_teacherStopRequested = true;
+	g_teacherStopDeadline = GetTickCount64() + 1200;
+	if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"正在关闭教师端");
+	// 还没挂上任何窗口（刚拉起、FLTK 窗口还没出来）：没有对象能收 WM_CLOSE，
+	// 直接结束，省掉 1.2 秒空等。
+	if (!(teacherChildWindow && IsWindow(teacherChildWindow)) && !teacherStandalone) {
+		TerminateProcess(teacherProcess, 0);
 	}
-	teacherProcess = nullptr;
-	teacherProcessId = 0;
-	teacherChildWindow = nullptr;
-	teacherLaunchPending = false;
-	teacherStandalone = false;
-	teacherLaunchDeadline = 0;
-	// 用户主动关掉的时候不该再补一条崩溃说明，虽然理论上走不到（崩了就没进程了）。
-	teacherCrashPending = false;
-	if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"启动教师端");
 	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+// 退出程序/析构时用：轮询定时器马上就没了，这里把进程收干净。只做有界
+// 的短等（150 ms），不等它无限期挂着。
+void MainWindow::ShutdownEmbeddedTeacherGui()
+{
+	if (!teacherProcess) return;
+	if (teacherChildWindow && IsWindow(teacherChildWindow))
+		PostMessageW(teacherChildWindow, WM_CLOSE, 0, 0);
+	if (teacherStandalone && teacherProcessId) {
+		TeacherStandaloneSearch search{ teacherProcessId, nullptr, nullptr };
+		EnumWindows(FindStandaloneTeacherWindow, reinterpret_cast<LPARAM>(&search));
+		HWND target = search.console ? search.console : search.other;
+		if (target) PostMessageW(target, WM_CLOSE, 0, 0);
+	}
+	if (WaitForSingleObject(teacherProcess, 150) == WAIT_TIMEOUT)
+		TerminateProcess(teacherProcess, 0);
+	ResetTeacherProcessState();
+	teacherCrashPending = false;
 }
 
 void MainWindow::PollEmbeddedTeacherGui()
@@ -12070,9 +12409,21 @@ void MainWindow::PollEmbeddedTeacherGui()
 			? nowTick - teacherLaunchTick : 0;
 		const bool launchPhase = teacherLaunchPending;
 		const bool crashed = (exitCode & 0xC0000000u) == 0xC0000000u;
+		const bool stopRequested = g_teacherStopRequested;
+		const DWORD exitedPid = teacherProcessId;
+		ResetTeacherProcessState();
+		if (stopRequested) {
+			// 用户点的关闭/取消：安静收尾，不当崩溃报，也不补崩溃说明。
+			teacherCrashPending = false;
+			if (currentLogger)
+				currentLogger->LogInfo(L"教师端已关闭 pid=%lu exitCode=0x%08X", exitedPid, exitCode);
+			AppendNetworkResult(L"教师端已关闭");
+			InvalidateRect(_hWnd, nullptr, FALSE);
+			return;
+		}
 		if (currentLogger)
 			currentLogger->LogWarn(L"教师端已退出 pid=%lu exitCode=0x%08X alive=%llums launchPhase=%d",
-				teacherProcessId, exitCode, elapsed, launchPhase ? 1 : 0);
+				exitedPid, exitCode, elapsed, launchPhase ? 1 : 0);
 		if (crashed && launchPhase) {
 			// 事件日志由 WER 服务在进程死掉之后才写，通常几百毫秒，慢的时候
 			// 两三秒。这里不傻等，挂起后由 200 ms 一次的轮询补读。
@@ -12080,16 +12431,12 @@ void MainWindow::PollEmbeddedTeacherGui()
 			teacherCrashDeadline = nowTick + 8000;
 			teacherCrashExitCode = exitCode;
 			teacherCrashElapsed = elapsed;
+			// 上一次崩溃遗留的探针（理论上不会有），有就丢掉重新读。
+			if (g_teacherCrashProbe) {
+				delete g_teacherCrashProbe;
+				g_teacherCrashProbe = nullptr;
+			}
 		}
-		CloseHandle(teacherProcess);
-		teacherProcess = nullptr;
-		teacherProcessId = 0;
-		teacherChildWindow = nullptr;
-		teacherLaunchPending = false;
-		teacherStandalone = false;
-		teacherLaunchDeadline = 0;
-		teacherWindowDumpAt = 0;
-		if (teacherLaunchButton) SetWindowTextW(teacherLaunchButton, L"启动教师端");
 
 		std::wstring detail = L"教师端已退出（退出码 0x";
 		{
@@ -12103,6 +12450,20 @@ void MainWindow::PollEmbeddedTeacherGui()
 			AppendNetworkResult(L"正在从系统事件日志里取崩溃位置…");
 		}
 		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	if (g_teacherStopRequested) {
+		// 已经投递 WM_CLOSE，等它自己退；窗口关不掉/进程不理会才在 deadline 强杀。
+		if (GetTickCount64() >= g_teacherStopDeadline) {
+			const DWORD exitedPid = teacherProcessId;
+			TerminateProcess(teacherProcess, 0);
+			ResetTeacherProcessState();
+			teacherCrashPending = false;
+			if (currentLogger)
+				currentLogger->LogWarn(L"教师端关闭超时，已强制结束 pid=%lu", exitedPid);
+			AppendNetworkResult(L"教师端已关闭");
+			InvalidateRect(_hWnd, nullptr, FALSE);
+		}
 		return;
 	}
 	// The endpoint can create its console after the FLTK window. Sweep on every
@@ -12145,14 +12506,56 @@ void MainWindow::PollEmbeddedTeacherGui()
 	else LayoutEmbeddedTeacherGui();
 }
 
-// 崩溃退出的收尾。进程刚死那一刻事件日志多半还没写进去，所以这里每个轮询周期
-// 读一次，读到就收工；八秒还读不到按「没有记录」收尾，界面不能一直挂着。
+// 崩溃退出的收尾。进程刚死那一刻事件日志多半还没写进去，所以 WER 落盘要
+// 几百毫秒到两三秒才看得到；读取本身（OpenEventLog/ReadEventLog 往回翻）
+// 放到后台线程做，UI 线程每个轮询周期只看 done 标志，绝不在这里等日志。
 void MainWindow::ResolveTeacherCrashReport()
 {
 	if (!teacherCrashPending) return;
+	const ULONGLONG now = GetTickCount64();
+	bool finished = false;
+	bool found = false;
+
+	if (!g_teacherCrashProbe) {
+		auto* probe = new (std::nothrow) TeacherCrashProbeResult();
+		if (probe) {
+			probe->done.store(false, std::memory_order_relaxed);
+			HANDLE thread = CreateThread(nullptr, 0, TeacherCrashProbeThread, probe, 0, nullptr);
+			if (thread) {
+				CloseHandle(thread);
+				g_teacherCrashProbe = probe;
+				// 线程在路上：等下个 tick 再看，UI 不会被这次读取拖住。
+				return;
+			}
+			delete probe;
+		}
+		// 线程/内存都起不来：按「读不到」立刻收尾，界面不能一直挂着。
+		finished = true;
+	} else if (g_teacherCrashProbe->done.load(std::memory_order_acquire)) {
+		finished = true;
+		found = g_teacherCrashProbe->found;
+	} else if (now >= teacherCrashDeadline) {
+		// 八秒还没读完（事件日志异常巨大等）：按「没有记录」收尾。线程还在
+		// 写这个结构，不能 delete —— 故意留着，进程退出自然回收。
+		finished = true;
+		g_teacherCrashProbe = nullptr;
+	}
+	if (!finished) return;
+
 	TeacherCrashReport crash;
-	const bool found = ReadTeacherCrashReport(L"JiYuTeacherGui.exe", crash);
-	if (!found && GetTickCount64() < teacherCrashDeadline) return;
+	const TeacherCrashProbeResult* probe = g_teacherCrashProbe;
+	if (found && probe) {
+		crash.valid = true;
+		crash.module = probe->module;
+		crash.moduleVersion = probe->moduleVersion;
+		crash.code = probe->code;
+		crash.offset = probe->offset;
+		crash.modulePath = probe->modulePath;
+	}
+	if (probe) {
+		if (probe->done.load(std::memory_order_acquire)) delete g_teacherCrashProbe;
+		g_teacherCrashProbe = nullptr;
+	}
 
 	teacherCrashPending = false;
 	if (currentLogger) {
@@ -12922,8 +13325,43 @@ bool MainWindow::ChooseTemporaryVideoMedia(bool image)
 	return true;
 }
 
+// worker 在后台线程上跑完之后，所有碰窗口/GDI 的事都从这里排回 UI 线程。
+// 已经在 UI 线程上就直接执行，行为和同步调用一致。
+void MainWindow::RunOnUi(std::function<void()> fn)
+{
+	if (!fn) return;
+	if (uiThreadId == 0 || GetCurrentThreadId() == uiThreadId) {
+		fn();
+		return;
+	}
+	if (!_hWnd) return;
+	{
+		std::lock_guard<std::mutex> guard(uiTaskMutex);
+		uiTasks.push_back(std::move(fn));
+	}
+	PostMessageW(_hWnd, WM_RUN_ON_UI, 0, 0);
+}
+
+void MainWindow::DrainUiTasks()
+{
+	std::deque<std::function<void()>> local;
+	{
+		std::lock_guard<std::mutex> guard(uiTaskMutex);
+		local.swap(uiTasks);
+	}
+	for (auto& fn : local)
+		if (fn) fn();
+}
+
 void MainWindow::ShowFastTip(LPCWSTR text)
 {
+	// 桌面提示可能由后台线程触发（worker 的命令结果），统一切回 UI 线程，
+	// 免得在非窗口线程上动动画定时器和重绘。
+	if (uiThreadId != 0 && GetCurrentThreadId() != uiThreadId) {
+		const std::wstring copy = text ? text : L"";
+		RunOnUi([this, copy] { ShowFastTip(copy.c_str()); });
+		return;
+	}
 	{
 		std::lock_guard<std::mutex> guard(stateMutex);
 		toastText = StripMarkup(text);
@@ -12948,12 +13386,13 @@ void MainWindow::OnUpdateStudentMainInfo(bool running, LPCWSTR fullPath, DWORD p
 	PostMessageW(_hWnd, WM_NATIVE_REFRESH, 0, 0);
 }
 
-void MainWindow::OnUpdateEduHosts(int count, LPCWSTR summary)
+void MainWindow::OnUpdateEduHosts(int count, LPCWSTR summary, LPCWSTR installed)
 {
 	{
 		std::lock_guard<std::mutex> guard(stateMutex);
 		eduHostCount = count;
 		eduHostSummary = summary ? summary : L"";
+		eduInstalledSummary = installed ? installed : L"";
 	}
 	PostMessageW(_hWnd, WM_NATIVE_REFRESH, 0, 0);
 }
@@ -12967,28 +13406,42 @@ void MainWindow::OnUpdateState(TrainerStatus status, LPCWSTR textMain, LPCWSTR t
 		statusTitle = textMain ? textMain : L"未知状态";
 		statusDetail = StripMarkup(textMore);
 	}
-	if (status == TrainerStatusControlled || status == TrainerStatusControlledAndUnLocked)
-		ApplyTemporaryVideoProtection();
+	if (status == TrainerStatusControlled || status == TrainerStatusControlledAndUnLocked) {
+		// 这个回调现在来自 worker 线程：里面的 ini 写入、发消息都挪回 UI 线程。
+		if (uiThreadId != 0 && GetCurrentThreadId() != uiThreadId)
+			RunOnUi([this] { ApplyTemporaryVideoProtection(); });
+		else
+			ApplyTemporaryVideoProtection();
+	}
 	PostMessageW(_hWnd, WM_NATIVE_REFRESH, 0, 0);
 }
 
 void MainWindow::OnResolveBlackScreenWindow() { ShowFastTip(L"\u5df2\u5173\u95ed\u6781\u57df\u9ed1\u5c4f\u7a97\u53e3"); }
-void MainWindow::OnBeforeSendStartConf() { SetTimer(_hWnd, TIMER_RERUN, 1500, nullptr); }
+void MainWindow::OnBeforeSendStartConf()
+{
+	RunOnUi([this] { if (_hWnd) SetTimer(_hWnd, TIMER_RERUN, 1500, nullptr); });
+}
 void MainWindow::OnSimpleMessageCallback(LPCWSTR text) { ShowFastTip(text); }
-void MainWindow::OnAllowGbTop() { setAllowGbTop = true; SaveSettings(); }
-void MainWindow::OnShowHelp() { ShowHelp(); }
+void MainWindow::OnAllowGbTop()
+{
+	RunOnUi([this] { setAllowGbTop = true; SaveSettings(); });
+}
+void MainWindow::OnShowHelp() { RunOnUi([this] { ShowHelp(); }); }
 
 void MainWindow::OnShutdownBlocked(LPCWSTR api)
 {
 	(void)api;   // 具体拦在哪个函数上已经进日志了，界面上不区分子类名
-	// 这条来自注入的教室进程（Hooks 里 blockShutdown 那一组）。窗口缩在托盘时
-	// 先露出来 —— 否则提示画在一个看不见的窗口上，等于没提示。已经在屏幕上
-	// 就不抢焦点：用户可能正开着别的窗口，被弹一下已经很打扰了。
-	if (!IsWindowVisible(_hWnd)) {
-		ShowWindow(_hWnd, SW_SHOW);
-		SetForegroundWindow(_hWnd);
-	}
-	ShowFastTip(L"\u5df2\u62e6\u622a\u7535\u5b50\u6559\u5ba4\u7684\u5173\u673a / \u91cd\u542f\u8bf7\u6c42\uff1b\u8981\u5173\u673a\u8bf7\u7528 \u7535\u6e90\u63a7\u5236");
+	RunOnUi([this] {
+		// 这条来自注入的教室进程（Hooks 里 blockShutdown 那一组）。窗口缩在托盘时
+		// 先露出来 —— 否则提示画在一个看不见的窗口上，等于没提示。已经在屏幕上
+		// 就不抢焦点：用户可能正开着别的窗口，被弹一下已经很打扰了。
+		if (!_hWnd) return;
+		if (!IsWindowVisible(_hWnd)) {
+			ShowWindow(_hWnd, SW_SHOW);
+			SetForegroundWindow(_hWnd);
+		}
+		ShowFastTip(L"\u5df2\u62e6\u622a\u7535\u5b50\u6559\u5ba4\u7684\u5173\u673a / \u91cd\u542f\u8bf7\u6c42\uff1b\u8981\u5173\u673a\u8bf7\u7528 \u7535\u6e90\u63a7\u5236");
+	});
 }
 
 void MainWindow::LoadSettings()
@@ -13225,98 +13678,40 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 		}
 		break;
 	case CMD_END_JIYU:
+		// 「结束/启动」都是慢操作（杀进程、等退出、清扫上游、盯梢），一律排到
+		// worker 后台线程：界面线程只发请求，结果和提示由 worker 回调推回来。
 		if (currentWorker) {
-			// PID 为 0 时 Kill() 只记一行日志就返回 false，界面照着这条回
-			// 「结束失败」——可它本来就没在跑，不是失败。分开说。
-			//
-			// 抑制期间 PID 被压在 0（进程还在被反复收），这时再点结束就是重复
-			// 一遍已经生效的动作，不必报错，也不用再处理一次。
-			if (currentWorker->GetStudentMainPid() <= 4) {
-				if (!currentWorker->IsEduStopped(kJiYuProductName))
-					ShowFastTip(L"\u6ca1\u6709\u68c0\u6d4b\u5230\u6b63\u5728\u8fd0\u884c\u7684\u6781\u57df\u7535\u5b50\u6559\u5ba4");
-				break;
-			}
-			const bool killed = currentWorker->Kill();
-			// 抑制只在真的结束了之后才设。没杀掉还压着自动接管，界面就会一直写
-			// 「未运行」，进程其实还在跑 —— 那是比「点了没用」更糟的结果。
-			// 极域带驱动自保，这一步失败是常事，得留一个能再点一次的状态。
-			if (killed) currentWorker->SetEduStopped(kJiYuProductName, true);
-			ShowFastTip(killed ? L"\u5df2\u7ed3\u675f\u6781\u57df\u7535\u5b50\u6559\u5ba4\uff0c\u4e0d\u4f1a\u518d\u81ea\u52a8\u63a5\u7ba1"
-				: L"\u7ed3\u675f\u6781\u57df\u7535\u5b50\u6559\u5ba4\u5931\u8d25\uff0c\u8be6\u89c1\u65e5\u5fd7");
+			ShowFastTip(L"正在结束极域电子教室…");
+			currentWorker->RequestEndEdu(kJiYuProductName);
 		}
 		break;
 	case CMD_START_JIYU:
 		if (currentWorker) {
-			// 抑制中的 PID 不能当作「已经在跑」：它是被服务拉起来、正等着被收掉
-			// 的那个。这时点启动等于解抑制，交给下一轮扫描重新接管。
-			const bool stopped = currentWorker->IsEduStopped(kJiYuProductName);
-			if (!stopped && currentWorker->GetStudentMainPid() > 4) {
-				ShowFastTip(L"\u6781\u57df\u7535\u5b50\u6559\u5ba4\u5df2\u7ecf\u5728\u8fd0\u884c");
-				break;
-			}
-			currentWorker->SetEduStopped(kJiYuProductName, false);
-			// 已经在跑（抑制期间被拉起来的那个）就不用再拉一个：解抑制即可，
-			// 下一轮扫描会把它注进去。
-			if (currentWorker->GetStudentMainPid() > 4) {
-				ShowFastTip(L"\u5df2\u6062\u590d\u81ea\u52a8\u63a5\u7ba1\uff0c\u7a0d\u540e\u4f1a\u91cd\u65b0\u8fde\u63a5");
-				break;
-			}
-			const bool started = currentWorker->Rerun();
-			// Rerun 只负责把进程拉起来，接管要等下一轮扫描。
-			ShowFastTip(started ? L"\u5df2\u542f\u52a8\uff0c\u7a0d\u540e\u4f1a\u81ea\u52a8\u63a5\u7ba1"
-				: L"\u65e0\u6cd5\u542f\u52a8\u7535\u5b50\u6559\u5ba4\uff0c\u8be6\u89c1\u65e5\u5fd7");
+			ShowFastTip(L"正在启动极域电子教室…");
+			currentWorker->RequestStartEdu(kJiYuProductName);
 		}
 		break;
-	case CMD_END_ALL: {
-		if (!currentWorker) break;
-		bool any = false;
-		bool lingering = false;
-		// 极域也用 PID 判，别用 studentRunning：界面状态是推送式的，可能还停在
-		// 「没在跑」，那这一下就漏掉了唯一真在跑的那个。
-		if (currentWorker->GetStudentMainPid() > 4 && currentWorker->Kill()) any = true;
-		if (currentWorker->KillEduHosts(nullptr) > 0) any = true;
-		// 「还有没有活着的」按进程现查，别看注入记录：记录要等下一轮扫描才清。
-		// 极域那边看 PID 就够了，Kill 成功后会当场清 0。
-		if (currentWorker->GetStudentMainPid() > 4) lingering = true;
-		for (int i = 0; i < kEduProductCount && !lingering; ++i)
-			if (currentWorker->IsEduProductRunning(kEduProducts[i].name)) lingering = true;
-		// 「全部结束」也按真结束处理，但只在真的都结束了之后：还有宿主活着就
-		// 压住自动接管，界面会一直写「未运行」而进程还在。
-		if (!lingering) currentWorker->SetEduStopped(nullptr, true);
-		if (lingering) ShowFastTip(L"\u5df2\u7ed3\u675f\u7535\u5b50\u6559\u5ba4\uff0c\u5269\u4e0b\u7684\u5bbf\u4e3b\u9646\u7eed\u6536\u5c3e");
-		else ShowFastTip(any ? L"\u5df2\u7ed3\u675f\u7535\u5b50\u6559\u5ba4\uff0c\u4e0d\u4f1a\u518d\u81ea\u52a8\u63a5\u7ba1"
-			: L"\u6ca1\u6709\u53ef\u4ee5\u7ed3\u675f\u7684\u7535\u5b50\u6559\u5ba4");
-		break; }
+	case CMD_END_ALL:
+		if (currentWorker) {
+			ShowFastTip(L"正在结束全部电子教室…");
+			currentWorker->RequestEndEdu(nullptr);
+		}
+		break;
 	default:
 		if (command >= CMD_END_EDU_BASE && command < CMD_END_EDU_BASE + kEduProductCount) {
 			const wchar_t* product = kEduProducts[command - CMD_END_EDU_BASE].name;
-			const int killed = currentWorker ? currentWorker->KillEduHosts(product) : 0;
-			// 同极域：压住自动接管只在真结束之后设。返回的 killed 是「这一轮清掉
-			// 的进程数」，包含同目录、上游那些连带项；宿主本身可能没死。
-			const bool alive = currentWorker && currentWorker->IsEduProductRunning(product);
-			if (currentWorker && !alive) currentWorker->SetEduStopped(product, true);
-			std::wstring tip;
-			if (alive) tip = L"\u7ed3\u675f" + std::wstring(product) + L"\u5931\u8d25\uff0c\u8fdb\u7a0b\u8fd8\u5728\uff0c\u8be6\u89c1\u65e5\u5fd7";
-			else if (killed > 0) tip = L"\u5df2\u7ed3\u675f" + std::wstring(product) + L"\uff0c\u4e0d\u4f1a\u518d\u81ea\u52a8\u63a5\u7ba1";
-			else tip = L"\u5df2\u7ed3\u675f" + std::wstring(product);
-			ShowFastTip(tip.c_str());
+			if (currentWorker) {
+				ShowFastTip((L"正在结束" + std::wstring(product) + L"…").c_str());
+				currentWorker->RequestEndEdu(product);
+			}
 			break;
 		}
 		if (command >= CMD_START_EDU_BASE && command < CMD_START_EDU_BASE + kEduProductCount) {
 			const wchar_t* product = kEduProducts[command - CMD_START_EDU_BASE].name;
-			// 先解抑制再启动：抑制期间进程被反复收掉，CanStartEduHost 会因为
-			// 「还在跑」返回 false，那条判据是给「没跑也没接管」用的。
-			//
-			// 抑制中进程还在的话，StartEduHost 会说「已经在运行」什么也不做。
-			// 这种情况下用户要的本来也只是「别管它了」，提示别写成「无法启动」。
-			const bool alreadyRunning = currentWorker && currentWorker->IsEduProductRunning(product);
-			if (currentWorker) currentWorker->SetEduStopped(product, false);
-			const bool started = currentWorker && currentWorker->StartEduHost(product);
-			std::wstring tip;
-			if (started) tip = L"\u5df2\u542f\u52a8" + std::wstring(product) + L"\uff0c\u7a0d\u540e\u4f1a\u81ea\u52a8\u63a5\u7ba1";
-			else if (alreadyRunning) tip = L"\u5df2\u6062\u590d\u81ea\u52a8\u63a5\u7ba1" + std::wstring(product);
-			else tip = L"\u65e0\u6cd5\u542f\u52a8" + std::wstring(product);
-			ShowFastTip(tip.c_str());
+			if (currentWorker) {
+				ShowFastTip((L"正在启动" + std::wstring(product) + L"…").c_str());
+				currentWorker->RequestStartEdu(product);
+			}
 			break;
 		}
 		if (command >= IDC_NET_DETECT_PORT && command <= IDC_NET_SCAN)
@@ -13482,7 +13877,7 @@ void MainWindow::OnWmDestroy()
 {
 	if (currentLogger) currentLogger->LogInfo(L"Main window destroy started");
 	StopAvProcessScan();
-	StopEmbeddedTeacherGui();
+	ShutdownEmbeddedTeacherGui();
 	StopTeacherService();
 	RemoveInputOriginHooks();
 	SaveSettingsOnQuit();

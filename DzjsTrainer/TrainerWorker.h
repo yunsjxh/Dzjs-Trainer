@@ -5,6 +5,12 @@
 #include <map>
 #include <set>
 #include <vector>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include "SysHlp.h"
 
 // EduProducts.h 那张产品表里的元素类型，只有 .cpp 需要完整定义。
@@ -39,7 +45,8 @@ public:
 	virtual void OnUpdateState(TrainerStatus status, LPCWSTR textMain, LPCWSTR textMore) {}
 	// 其他电子教室宿主（自动适配注入的那些进程）有增减时回调。
 	// count 是当前受控的宿主进程数，summary 形如「红蜘蛛 ×1、联想传奇 ×2」。
-	virtual void OnUpdateEduHosts(int count, LPCWSTR summary) {}
+	// installed 是冷识别到的「已安装但没在运行」产品（如「红蜘蛛、Veyon」）。
+	virtual void OnUpdateEduHosts(int count, LPCWSTR summary, LPCWSTR installed) {}
 	virtual void OnResolveBlackScreenWindow() {}
 	virtual void OnSimpleMessageCallback(LPCWSTR text) {}
 	virtual void OnBeforeSendStartConf() {}
@@ -49,6 +56,8 @@ public:
 	// （ExitWindowsEx / shutdown.exe / InitiateSystemShutdownExW …），只用于日志。
 	virtual void OnShutdownBlocked(LPCWSTR api) {}
 	virtual void OnSwitchLockStatus(bool locked) {}
+	// 进程选择器逐个注入/卸载的完成通知。可能来自后台线程，界面侧自行切回 UI 线程。
+	virtual void OnCustomInjectResult(DWORD pid, bool unload, bool ok, LPCWSTR status) {}
 	virtual HWND GetMainHWND() { return NULL; }
 };
 class TrainerWorker
@@ -109,6 +118,11 @@ public:
 	virtual bool IsEduProductRunning(LPCWSTR product) { return false; }
 	// 某款教室现在能不能拉起来：记得它的学生端路径，或者它的服务/守护进程还在。
 	virtual bool CanStartEduHost(LPCWSTR product) { return false; }
+	// 冷识别（安装态）：进程没启动时按目录/卸载登记/服务认出产品装在哪。
+	// 返回定位到的宿主 exe 全路径；没找到（或产品不在表里）返回空串。
+	virtual std::wstring GetEduInstalledPath(LPCWSTR product) { return L""; }
+	// 已安装但没有在运行的教室汇总（如「红蜘蛛、Veyon」）；都没装时为空。
+	virtual std::wstring GetEduInstalledSummary() { return L""; }
 	// 「启动」某款教室（product 为空表示全部），返回是否真的发起了启动动作。
 	virtual bool StartEduHost(LPCWSTR product) { return false; }
 	// 用户在「电子教室操作」里点了结束/启动。stopped 为 true 时，worker 停止
@@ -126,6 +140,13 @@ public:
 	// 让已注入的电子教室宿主重读 ini。界面上改了显示相关开关（信息流保护、
 	// 允许监看）之后调用，否则要等宿主重启或者下一次保存设置才生效。
 	virtual void SyncCustomHosts() {}
+	// 异步命令：立即返回，实际动作排到后台工作线程执行。product 为空表示全部
+	// 电子教室（含极域），kJiYuProductName 表示只动极域，其余按产品名。
+	// 结果通过状态刷新和 OnSimpleMessageCallback 提示呈现，界面线程不再跑阻塞操作。
+	virtual void RequestEndEdu(LPCWSTR product) {}
+	virtual void RequestStartEdu(LPCWSTR product) {}
+	// 进程选择器：把指定 PID 的注入/卸载排到后台，完成后回调 OnCustomInjectResult。
+	virtual void RequestCustomInject(DWORD pid, bool unload) {}
 };
 
 #ifdef JTEXPORT
@@ -149,21 +170,21 @@ public:
 	void Start();
 	void Stop();
 	void StopInternal();
-	bool Running() { return _Running; }
+	bool Running() { return _Running.load(); }
 	void* RunOperation(TrainerWorkerOp op);
 
 	void SetUpdateInfoCallback(TrainerWorkerCallback *callback);
 	void HandleMessageFromVirus(LPCWSTR buf);
 	void SendMessageToVirus(LPCWSTR buf);
 	bool AppointStudentMainLocation(LPCWSTR fullPath);
-	DWORD GetStudentMainPid() { return _StudentMainPid; }
+	DWORD GetStudentMainPid() override { return _StudentMainPid.load(); }
 
 	bool InjectCustomProcess(LPCWSTR target, std::wstring* status) override;
 	bool UninjectCustomProcess(LPCWSTR target, std::wstring* status) override;
 	std::wstring GetCustomInjectedList() override;
 	bool IsCustomInjected(DWORD pid) override;
 	void SetEduCompatAutoInject(bool enabled) override;
-	bool GetEduCompatAutoInject() override { return _EduCompatEnabled; }
+	bool GetEduCompatAutoInject() override { return _EduCompatEnabled.load(); }
 	int GetEduHostCount() override;
 	int GetEduHostCountOf(LPCWSTR product) override;
 	std::wstring GetEduHostSummary() override;
@@ -171,14 +192,56 @@ public:
 	// 界面不能一派「未运行」。
 	std::wstring GetEduPendingSummary();
 	int KillEduHosts(LPCWSTR product) override;
-	bool IsStudentMainLocated() override { return _StudentMainFileLocated; }
+	bool IsStudentMainLocated() override { return _StudentMainFileLocated.load(); }
 	bool IsStudentMainRunningNow() override;
 	bool IsEduProductRunning(LPCWSTR product) override;
 	bool CanStartEduHost(LPCWSTR product) override;
 	bool StartEduHost(LPCWSTR product) override;
+	std::wstring GetEduInstalledPath(LPCWSTR product) override;
+	std::wstring GetEduInstalledSummary() override;
+	// 冷识别（安装态）扫描：卸载登记 / 服务 / 常见安装根目录，结果缓存到
+	// _EduInstalledPaths。周期 60 秒，启动时立刻扫一次。
+	void RunEduInstalledScan();
 	void SetEduStopped(LPCWSTR product, bool stopped) override;
 	bool IsEduStopped(LPCWSTR product) override;
 	void SyncCustomHosts() override;
+
+	// 异步命令（见基类说明）。
+	void RequestEndEdu(LPCWSTR product) override;
+	void RequestStartEdu(LPCWSTR product) override;
+	void RequestCustomInject(DWORD pid, bool unload) override;
+
+	// 后台线程：持有 worker 的全部可变状态。界面上能读到的只有它发布的快照，
+	// 这样 UI 线程永远不用等后台的慢调用（注入、扫进程、等远程线程），也就不会
+	// 被标成「未响应」。
+	void Dispatch(std::function<void()> task);
+	void EnsureBgThread();
+	void WorkerLoop();
+	void PublishSnapshot();
+	bool OnBgThread() const;
+
+	// 只跑在后台线程（或启动前的调用方）上的实时版本：内部读写活的成员。
+	bool InjectCustomProcessLive(LPCWSTR target, std::wstring* status);
+	bool UninjectCustomProcessLive(LPCWSTR target, std::wstring* status);
+	std::wstring GetCustomInjectedListLive() const;
+	int GetEduHostCountLive();
+	int GetEduHostCountOfLive(LPCWSTR product);
+	std::wstring GetEduHostSummaryLive();
+	std::wstring GetEduInstalledPathLive(LPCWSTR product);
+	std::wstring GetEduInstalledSummaryLive();
+	bool IsEduProductRunningLive(LPCWSTR product);
+	bool CanStartEduHostLive(LPCWSTR product);
+	bool IsEduStoppedLive(LPCWSTR product);
+	int KillEduHostsLive(LPCWSTR product);
+	bool StartEduHostLive(LPCWSTR product);
+	void SetEduStoppedLive(LPCWSTR product, bool stopped);
+	void SetEduCompatAutoInjectLive(bool enabled);
+	void InitSettingsLive();
+	void SyncCustomHostsLive();
+	bool KillLive(bool autoWork);
+	bool RerunLive(bool autoWork);
+	void SendMessageToVirusLive(LPCWSTR buf);
+	void ReportUiMessage(LPCWSTR text);
 
 	// 扫描 EduProducts.h 里登记的学生端进程，命中就按通用宿主注入。
 	// 一台机器可以同时装几套电子教室，一轮扫描会把命中的目标全部注进去。
@@ -206,14 +269,14 @@ public:
 private:
 
 	TrainerWorkerCallback *_Callback = nullptr;
-	bool _Running = false;
+	std::atomic<bool> _Running{ false };
 	HDESK hDesktop = NULL;
 
 	bool _VirusInstalled = false;
-	DWORD _StudentMainPid = 0;
+	std::atomic<DWORD> _StudentMainPid{ 0 };
 	DWORD _MasterHelperPid = 0;
 	std::wstring _StudentMainPath;
-	bool _StudentMainFileLocated = false;
+	std::atomic<bool> _StudentMainFileLocated{ false };
 	bool _StudentMainFileLocatedByProcess = false;
 	bool _StudentMainControlled = false;
 	bool _StudentMainRunningLock = false;
@@ -238,6 +301,11 @@ private:
 	// 产品名 → 学生端 exe 路径。进程被结束（记录随之删掉）之后还要靠它恢复，
 	// 所以单独存一份，生命周期跟着进程走。
 	std::map<std::wstring, std::wstring> _EduLaunchPaths;
+	// 冷识别结果：产品名 → 已安装的宿主 exe 全路径（进程没起来也认得出来）。
+	// 每 60 秒重扫一次；重扫前先校验旧路径还在，删掉的安装会被移出。
+	std::map<std::wstring, std::wstring> _EduInstalledPaths;
+	ULONGLONG _LastEduInstalledScan = 0;
+	std::wstring _EduInstalledSummary;
 	// 被我们挂起过的守护进程。NtSuspendProcess 是计数式的：同一个进程挂两次，
 	// 之后一次 NtResumeProcess 救不回来。「结束」在一次操作里会走两遍守护
 	// （停服务、清扫上游），靠这张表保证一个 PID 只挂一次。
@@ -245,7 +313,7 @@ private:
 
 	// 电子教室自动适配（见 EduProducts.h）。扫描本身有 10 秒间隔，失败目标
 	// 再压 10 分钟，避免「2 秒一次的重扫」把注入失败刷满日志。
-	bool _EduCompatEnabled = true;
+	std::atomic<bool> _EduCompatEnabled{ true };
 	ULONGLONG _LastEduCompatScan = 0;
 	// 「启动」之后的一小段窗口：守护进程拉起学生端要十几秒，这期间把扫描从
 	// 10 秒收紧到 2 秒，进程一出现就接管，界面不用等下一轮才改口。
@@ -265,6 +333,12 @@ private:
 	ULONGLONG _EduKillWatchDeadline = 0;             // 安静这么久就收工
 	ULONGLONG _EduKillWatchHardDeadline = 0;         // 再能拉也不超过这个点
 	int _EduKillWatchRounds = 0;
+	// 盯梢里按进程名记「连续收不掉几次」。SYSTEM/PPL 的守护（mppgsvrc-ec-guard
+	// 之类）每轮都是访问拒绝，不设上限就会每 2 秒在界面线程上重试一遍、刷满日志。
+	std::map<std::wstring, int> _EduKillWatchFailStreak;
+	// pid→服务名整表枚举不便宜，盯梢里缓存 15 秒，别每轮都拉一次。
+	std::map<DWORD, std::wstring> _EduKillWatchServiceMap;
+	ULONGLONG _EduKillWatchServiceMapAt = 0;
 	// 用户点了「结束」之后不再自动接管的目标。极域单独一个开关（它不在产品
 	// 表里），其他教室按产品名记。启动对应产品、或者重启程序时清掉。
 	//
@@ -277,6 +351,38 @@ private:
 	// 64 位注入助手的等待上限。手动注入时用户知道自己在等，给足 40 秒；
 	// 自动扫描是后台行为，卡住的是界面线程，所以压到几秒就放弃、下一轮再试。
 	DWORD _Injector64TimeoutMs = 40000;
+	// 32 位注入和远程卸载旧钩子也在界面线程上等。手动操作给 5 秒；自动扫描
+	// 期间由 RunEduCompatInject 收紧到 1.5 秒，卡死的宿主不能把窗口钉住。
+	DWORD _InjectDllTimeoutMs = 5000;
+	DWORD _StaleUnloadTimeoutMs = 5000;
+
+	// ---- 后台工作线程与界面快照 ----
+	// 全部可变状态归后台线程独占；界面线程只读 PublishSnapshot() 发布的副本。
+	// 界面上的重活（周期扫描、注入、结束教室、发消息）经 Dispatch() 排队到
+	// 后台线程串行执行，UI 线程永远不等待后台，所以不会被判「未响应」。
+	std::thread _bgThread;
+	std::mutex _bgMutex;
+	std::condition_variable _bgCv;
+	std::deque<std::function<void()>> _bgTasks;
+	bool _bgStop = false;
+	std::atomic<bool> _bgThreadAlive{ false };
+	std::atomic<DWORD> _bgThreadId{ 0 };
+	std::atomic<bool> _bgActive{ false };
+	ULONGLONG _bgNextReset = 0;
+	ULONGLONG _bgNextCk = 0;
+	// 界面读用的快照（_snapMutex 保护；只做拷贝/读取，不在锁里做任何系统调用）。
+	struct SharedSnapshot {
+		std::wstring customInjectedList;
+		std::wstring eduHostSummary;
+		std::map<std::wstring, int> eduHostCounts;          // 产品名 → 受控宿主数
+		std::map<std::wstring, std::wstring> eduInstalledPaths;
+		std::map<std::wstring, std::wstring> eduLaunchPaths;
+		std::set<std::wstring> userStopProducts;
+		bool userStopJiYu = false;
+		std::vector<CustomInjectedProcess> customInjected;
+	};
+	mutable std::mutex _snapMutex;
+	SharedSnapshot _snap;
 	bool ResolveCustomTarget(LPCWSTR target, DWORD* outPid, std::wstring* outName, std::wstring* status);
 	bool IsSelfCustomTarget(DWORD pid, LPCWSTR name, std::wstring* status);
 	bool DetectTargetBitness(DWORD pid, bool* outIs64, std::wstring* status);

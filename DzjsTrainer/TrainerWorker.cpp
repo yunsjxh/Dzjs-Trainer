@@ -15,6 +15,8 @@
 #include "RegHlp.h"
 #include "EduProducts.h"
 #include <TlHelp32.h>
+#include <sddl.h>
+#include <chrono>
 
 extern JTApp *currentApp;
 extern LoggerInternal * currentLogger;
@@ -37,6 +39,24 @@ static std::wstring ModuleNameOf(LPCWSTR path);
 // 定义在下面（进程扫描那一块），RunResetPid 里判断「结束是否真的生效」要用。
 static bool IsProcessGone(DWORD pid);
 
+// 普通方式打不开或结束不了（别的账户、DACL 拒绝、受保护的守护进程）时，
+// 统一交内核驱动兜底：JKRK 驱动按 PID 直接 ZwTerminateProcess，不看目标 ACL。
+static bool ForceKillByDriver(DWORD pid)
+{
+	if (pid <= 4) return false;
+	if (!XDriverLoaded()) {
+		currentLogger->LogWarn(L"进程 [%lu] 普通方式结束失败，且内核驱动未加载", pid);
+		return false;
+	}
+	NTSTATUS status = STATUS_UNSUCCESSFUL;
+	if (KForceKill(pid, &status)) {
+		currentLogger->LogInfo(L"进程 [%lu] 已由驱动强制结束", pid);
+		return true;
+	}
+	currentLogger->LogError2(L"驱动强制结束进程 [%lu] 失败：0x%08X", pid, status);
+	return false;
+}
+
 // 「用户结束了它，就别再让它回来」用的杀手。不写日志：这条路径每两秒跑一次，
 // 遇到服务或守护反复拉起目标时会刷屏，压制过程看界面状态和那条限流的
 // 「被重新拉起」日志就够了。
@@ -51,11 +71,8 @@ static bool KillQuietly(DWORD pid)
 	const NTSTATUS status = MTerminateProcessNt(0, process);
 	CloseHandle(process);
 	if (NT_SUCCESS(status)) return true;
-	if (status == STATUS_ACCESS_DENIED) {
-		NTSTATUS ignored = 0;
-		return XDriverLoaded() && KForceKill(pid, &ignored) != FALSE;
-	}
-	return false;
+	NTSTATUS ignored = 0;
+	return XDriverLoaded() && KForceKill(pid, &ignored) != FALSE;
 }
 
 TrainerWorkerInternal::TrainerWorkerInternal()
@@ -72,14 +89,31 @@ TrainerWorkerInternal::TrainerWorkerInternal()
 }
 TrainerWorkerInternal::~TrainerWorkerInternal()
 {
+	_Callback = nullptr;
+	_Running.store(false);
+	if (_bgThread.joinable()) {
+		// 让线程把排在它前面的任务跑完，再执行最后这次卸载，然后退出。
+		Dispatch([this] {
+			_bgActive.store(false);
+			UnloadAllCustomInjected();
+		});
+		{
+			std::lock_guard<std::mutex> lock(_bgMutex);
+			_bgStop = true;
+		}
+		_bgCv.notify_all();
+		_bgThread.join();
+	}
+	else {
+		StopInternal();
+	}
+
 	if (hDesktop) {
 		CloseDesktop(hDesktop);
 		hDesktop = NULL;
 	}
 
 	UnhookWindowsHookEx(hMsgBoxHook);
-
-	StopInternal();
 	ClearProcess();
 
 	currentTrainerWorker = nullptr;
@@ -87,102 +121,220 @@ TrainerWorkerInternal::~TrainerWorkerInternal()
 
 void TrainerWorkerInternal::Init()
 {
-	hDesktop = OpenDesktop(L"Default", 0, FALSE, DESKTOP_ENUMERATE);
-	UpdateScreenSize();
+	EnsureBgThread();
+	Dispatch([this] {
+		hDesktop = OpenDesktop(L"Default", 0, FALSE, DESKTOP_ENUMERATE);
+		UpdateScreenSize();
 
-	if (LocateStudentMainLocation()) currentLogger->Log(L"已定位极域电子教室位置： %s", _StudentMainPath.c_str());
-	else currentLogger->LogWarn(L"无法定位极域电子教室位置");
+		if (LocateStudentMainLocation()) currentLogger->Log(L"已定位极域电子教室位置： %s", _StudentMainPath.c_str());
+		else currentLogger->LogWarn(L"无法定位极域电子教室位置");
 
-	UpdateState();
-	UpdateStudentMainInfo(false);
+		UpdateState();
+		UpdateStudentMainInfo(false);
+		// 进程还没启动时也能认出已安装的其他电子教室（冷识别）。
+		RunEduInstalledScan();
 
-	InitSettings();
+		InitSettingsLive();
+		PublishSnapshot();
+	});
 }
 void TrainerWorkerInternal::InitSettings()
+{
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this] {
+			InitSettings();
+			PublishSnapshot();
+		});
+		return;
+	}
+	InitSettingsLive();
+}
+void TrainerWorkerInternal::InitSettingsLive()
 {
 	SettingHlp*settings = currentApp->GetSettings();
 	setAutoIncludeFullWindow = settings->GetSettingBool(L"AutoIncludeFullWindow");
 	setCkInterval = currentApp->GetSettings()->GetSettingInt(L"CKInterval", 3100);
 	setAllowGbTop = settings->GetSettingBool(L"AllowGbTop", true);
 	if (setCkInterval < 1000 || setCkInterval > 10000) setCkInterval = 3000;
+	// 改了心跳间隔就按新值排下一拍，不用等旧间隔走完。
+	if (_bgActive.load()) _bgNextCk = 0;
 
 	if (_StudentMainControlled) {
-		SendMessageToVirus(L"hk:reset");
+		SendMessageToVirusLive(L"hk:reset");
 		// 视频流保护仅由当前 GUI 会话下发，重新初始化时必须保持关闭，
 		// 不能从历史 INI 恢复。
 		bool allowMonitor = settings->GetSettingBool(L"AllowMonitor", true);
 		FAST_STR_BINDER(monStr, L"hk:setmonitor:%d", 32, allowMonitor ? 1 : 0);
-		SendMessageToVirus(monStr);
-		SendMessageToVirus(L"hk:setvideo:0");
-		SendMessageToVirus(L"hk:setvideomode:image");
+		SendMessageToVirusLive(monStr);
+		SendMessageToVirusLive(L"hk:setvideo:0");
+		SendMessageToVirusLive(L"hk:setvideomode:image");
 	}
 
 	// 第三方电子教室宿主没有极域的握手机制，上面那几条 hk: 命令到不了它们，
 	// 它们在注入时只读过一次 ini。补一条 reset：对端会重读 ini、按新的
 	// AllowMonitor / EnableVideoModify 补装钩子，界面上刚改的开关才真的生效。
-	SyncCustomHosts();
+	SyncCustomHostsLive();
 }
 void TrainerWorkerInternal::UpdateScreenSize()
 {
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this] { UpdateScreenSize(); });
+		return;
+	}
 	screenWidth = GetSystemMetrics(SM_CXSCREEN);
 	screenHeight = GetSystemMetrics(SM_CYSCREEN);
 }
 
 void TrainerWorkerInternal::Start()
 {
-	if (!_Running) 
+	if (!_Running.exchange(true))
 	{
-		_Running = true;
-
-		//Settings
-		
-		SetTimer(hWndMain, TIMER_CK, setCkInterval, TimerProc);
-		SetTimer(hWndMain, TIMER_RESET_PID, 2000, TimerProc);
-
-		// 诊断：UI 线程卡住时，主日志会停在最后一条，看不出卡在哪个调用里。
-		// 另起一条线程每 3 秒 ping 一次窗口，超时就记一行 —— 至少能确定是
-		// UI 线程死了、还是只有日志不动。正式版要删。
-		currentLogger->LogInfo(L"[diag] ui thread=%lu hwnd=%p", GetCurrentThreadId(), hWndMain);
-		CreateThread(NULL, 0, [](LPVOID parameter) -> DWORD {
-			TrainerWorkerInternal* worker = static_cast<TrainerWorkerInternal*>(parameter);
-			for (;;) {
-				Sleep(3000);
-				DWORD_PTR response = 0;
-				SetLastError(ERROR_SUCCESS);
-				if (!SendMessageTimeoutW(worker->hWndMain, WM_NULL, 0, 0,
-						SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &response)) {
-					currentLogger->LogWarn(L"[diag] ui unresponsive hwnd=%p error=%lu",
-						worker->hWndMain, GetLastError());
-				}
-			}
-			return 0;
-		}, this, 0, NULL);
-
+		EnsureBgThread();
 		// 其他电子教室产品的自动适配，默认开。自动往第三方进程里装钩子毕竟
 		// 是个有副作用的事，留一个 ini 开关给不想用的人关掉。
 		if (currentApp && currentApp->GetSettings())
-			_EduCompatEnabled = currentApp->GetSettings()->GetSettingBool(L"EduCompatAutoInject", true);
-		currentLogger->LogInfo(L"EduCompat autoInject=%d products=%d", _EduCompatEnabled ? 1 : 0, kEduProductCount);
+			_EduCompatEnabled.store(currentApp->GetSettings()->GetSettingBool(L"EduCompatAutoInject", true));
+		currentLogger->LogInfo(L"EduCompat autoInject=%d products=%d", _EduCompatEnabled.load() ? 1 : 0, kEduProductCount);
 
-		UpdateState();
-
+		Dispatch([this] {
+			const ULONGLONG now = GetTickCount64();
+			_bgActive.store(true);
+			_bgNextReset = now + 2000;
+			_bgNextCk = now + (setCkInterval > 0 ? setCkInterval : 3100);
+			UpdateState();
+			PublishSnapshot();
+		});
 	}
 }
 void TrainerWorkerInternal::Stop()
 {
-	if (_Running) {
-		StopInternal();
-		UpdateState();
+	if (_Running.exchange(false)) {
+		Dispatch([this] {
+			StopInternal();
+			UpdateState();
+			PublishSnapshot();
+		});
 	}
 }
 void TrainerWorkerInternal::StopInternal() {
-	if (_Running) {
-		_Running = false;
-		KillTimer(hWndMain, TIMER_CK);
-		KillTimer(hWndMain, TIMER_RESET_PID);
-	}
-	// 退出时把用户显式注入的进程全部卸载，避免残留钩子。
+	_Running.store(false);
+	_bgActive.store(false);
+	// 停止控制时把用户显式注入的进程全部卸载，避免残留钩子。
 	UnloadAllCustomInjected();
+}
+
+// ---- 后台线程 / 调度 / 快照 ----
+
+bool TrainerWorkerInternal::OnBgThread() const
+{
+	const DWORD id = _bgThreadId.load();
+	return id != 0 && GetCurrentThreadId() == id;
+}
+
+void TrainerWorkerInternal::EnsureBgThread()
+{
+	if (_bgThread.joinable()) return;
+	// 线程起来并登记好 id 之前别返回：紧接着的 Dispatch() 要靠线程存活判断
+	// 是排队还是就地执行，抢跑会让第一条任务误跑在调用方（UI）线程上。
+	std::mutex gate;
+	std::condition_variable gateCv;
+	bool ready = false;
+	_bgThread = std::thread([this, &gate, &gateCv, &ready] {
+		{
+			std::lock_guard<std::mutex> lock(gate);
+			_bgThreadId.store(GetCurrentThreadId());
+			_bgThreadAlive.store(true);
+			ready = true;
+		}
+		gateCv.notify_all();
+		WorkerLoop();
+	});
+	std::unique_lock<std::mutex> lock(gate);
+	gateCv.wait(lock, [&ready] { return ready; });
+}
+
+void TrainerWorkerInternal::Dispatch(std::function<void()> task)
+{
+	if (!task) return;
+	// 启动前（CLI 自定义注入、卸载等）还没有后台线程，就地同步跑。
+	// 已经在线程上（后台任务的内部调用）也直接跑，避免自己排自己。
+	if (!_bgThreadAlive.load() || OnBgThread()) {
+		task();
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(_bgMutex);
+		_bgTasks.push_back(std::move(task));
+	}
+	_bgCv.notify_all();
+}
+
+void TrainerWorkerInternal::WorkerLoop()
+{
+	for (;;) {
+		std::function<void()> task;
+		{
+			std::unique_lock<std::mutex> lock(_bgMutex);
+			for (;;) {
+				if (!_bgTasks.empty()) {
+					task = std::move(_bgTasks.front());
+					_bgTasks.pop_front();
+					break;
+				}
+				if (_bgStop) break;
+				ULONGLONG waitMs = 0xFFFFFFFFu;
+				if (_bgActive.load()) {
+					const ULONGLONG now = GetTickCount64();
+					const ULONGLONG due = _bgNextReset < _bgNextCk ? _bgNextReset : _bgNextCk;
+					waitMs = due > now ? due - now : 0;
+				}
+				if (waitMs == 0) break;  // 有周期任务到点了，马上跑
+				_bgCv.wait_for(lock, std::chrono::milliseconds(waitMs < 0xFFFFFFFFu ? waitMs : 60000),
+					[this] { return _bgStop || !_bgTasks.empty(); });
+			}
+		}
+		if (task) {
+			task();
+			PublishSnapshot();
+			continue;
+		}
+		if (_bgStop) break;
+
+		// 周期扫描：两秒一次 PID 重置（含电子教室自动接管和盯梢），CKInterval 一次窗口检查。
+		ULONGLONG now = GetTickCount64();
+		if (_bgActive.load() && now >= _bgNextReset) {
+			_bgNextReset = now + 2000;
+			if (_Running.load()) RunResetPid();
+			PublishSnapshot();
+		}
+		now = GetTickCount64();
+		if (_bgActive.load() && now >= _bgNextCk) {
+			_bgNextCk = now + (setCkInterval > 0 ? setCkInterval : 3100);
+			if (_Running.load()) RunCk();
+			PublishSnapshot();
+		}
+	}
+	_bgThreadAlive.store(false);
+	_bgThreadId.store(0);
+}
+
+void TrainerWorkerInternal::PublishSnapshot()
+{
+	SharedSnapshot snap;
+	snap.customInjectedList = GetCustomInjectedListLive();
+	snap.eduHostSummary = GetEduHostSummaryLive();
+	for (int i = 0; i < kEduProductCount; ++i) {
+		const wchar_t* name = kEduProducts[i].name;
+		const int count = GetEduHostCountOfLive(name);
+		if (count > 0) snap.eduHostCounts[name] = count;
+	}
+	snap.eduInstalledPaths = _EduInstalledPaths;
+	snap.eduLaunchPaths = _EduLaunchPaths;
+	snap.userStopProducts = _UserStopProducts;
+	snap.userStopJiYu = _UserStopJiYu;
+	snap.customInjected.assign(_CustomInjected.begin(), _CustomInjected.end());
+	std::lock_guard<std::mutex> lock(_snapMutex);
+	_snap = std::move(snap);
 }
 
 void TrainerWorkerInternal::SetUpdateInfoCallback(TrainerWorkerCallback *callback)
@@ -190,11 +342,39 @@ void TrainerWorkerInternal::SetUpdateInfoCallback(TrainerWorkerCallback *callbac
 	if (callback) {
 		_Callback = callback;
 		hWndMain = callback->GetMainHWND();
+		return;
 	}
+	// 界面对象要销毁：同步等后台线程把已经排队的任务跑完再清掉回调指针，
+	// 否则后台线程还可能回调一个已经释放的 MainWindow。
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		std::mutex gate;
+		std::condition_variable gateCv;
+		bool done = false;
+		Dispatch([this, &gate, &gateCv, &done] {
+			_Callback = nullptr;
+			{
+				std::lock_guard<std::mutex> lock(gate);
+				done = true;
+			}
+			gateCv.notify_all();
+		});
+		std::unique_lock<std::mutex> lock(gate);
+		gateCv.wait(lock, [&done] { return done; });
+		return;
+	}
+	_Callback = nullptr;
 }
 
 void TrainerWorkerInternal::HandleMessageFromVirus(LPCWSTR buf)
 {
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		const std::wstring copy = buf ? buf : L"";
+		Dispatch([this, copy] {
+			HandleMessageFromVirus(copy.c_str());
+			PublishSnapshot();
+		});
+		return;
+	}
 	wstring act(buf);
 	vector<wstring> arr;
 	SplitString(act, arr, L":");
@@ -315,6 +495,16 @@ constexpr ULONGLONG kVirusUnreachableReportMs = 60000;
 
 void TrainerWorkerInternal::SendMessageToVirus(LPCWSTR buf)
 {
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		const std::wstring copy = buf ? buf : L"";
+		Dispatch([this, copy] { SendMessageToVirusLive(copy.c_str()); });
+		return;
+	}
+	SendMessageToVirusLive(buf);
+}
+
+void TrainerWorkerInternal::SendMessageToVirusLive(LPCWSTR buf)
+{
 	MsgCenterSendResult result = MsgCenterSendToVirus(buf, hWndMain);
 	if (result.delivered) {
 		// 只要送出过一条，说明对面活了，下次失败重新记。
@@ -348,6 +538,18 @@ void TrainerWorkerInternal::SendMessageToVirus(LPCWSTR buf)
 }
 
 bool TrainerWorkerInternal::Kill(bool autoWork)
+{
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this, autoWork] {
+			KillLive(autoWork);
+			PublishSnapshot();
+		});
+		return false;
+	}
+	return KillLive(autoWork);
+}
+
+bool TrainerWorkerInternal::KillLive(bool autoWork)
 {
 	if (_StudentMainPid <= 4) {
 		currentLogger->LogError(L"未找到极域主进程");
@@ -438,6 +640,18 @@ bool TrainerWorkerInternal::KillStAuto()
 }
 bool TrainerWorkerInternal::Rerun(bool autoWork)
 {
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this, autoWork] {
+			RerunLive(autoWork);
+			PublishSnapshot();
+		});
+		return false;
+	}
+	return RerunLive(autoWork);
+}
+
+bool TrainerWorkerInternal::RerunLive(bool autoWork)
+{
 	if (!_StudentMainFileLocated) {
 		currentLogger->LogWarn(L"未找到极域电子教室");
 		if (!autoWork && _Callback)
@@ -448,6 +662,16 @@ bool TrainerWorkerInternal::Rerun(bool autoWork)
 }
 void* TrainerWorkerInternal::RunOperation(TrainerWorkerOp op) 
 {
+	// 界面线程上的「重跑」（快速发给极域的两条路径）排到后台，别让两条
+	// 500ms 超时的窗口消息卡住帧。卸载相关的操作只从 App 生命周期里调用，
+	// 保持同步，免得和后面删除文件抢时间。
+	if (op == TrainerWorkerOp1 && _bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this] {
+			RunOperation(TrainerWorkerOp1);
+			PublishSnapshot();
+		});
+		return nullptr;
+	}
 	switch (op)
 	{
 	case TrainerWorkerOpVirusBoom: {
@@ -690,19 +914,26 @@ bool TrainerWorkerInternal::FindProcess(LPCWSTR processName, DWORD * outPid)
 }
 bool TrainerWorkerInternal::KillProcess(DWORD pid, bool force)
 {
+	if (pid <= 4) return false;
 	const std::wstring mode = currentApp->GetSettings()->GetSettingStr(L"KillProcess", L"NtTerminateProcess");
 	if (mode == L"TerminateProcess") {
 		HANDLE process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
 		if (!process) {
-			currentLogger->LogError2(L"TerminateProcess 打开进程 [%d] 失败", pid);
+			const DWORD openError = GetLastError();
+			currentLogger->LogError2(L"TerminateProcess 打开进程 [%d] 失败 error=%lu", pid, openError);
+			if (force && !IsProcessGone(pid)) return ForceKillByDriver(pid);
 			return false;
 		}
 		const BOOL terminated = ::TerminateProcess(process, 0);
 		const DWORD error = terminated ? ERROR_SUCCESS : GetLastError();
 		CloseHandle(process);
-		if (terminated) currentLogger->Log(L"TerminateProcess 结束进程 [%d] 成功", pid);
-		else currentLogger->LogError2(L"TerminateProcess 结束进程 [%d] 失败", pid);
-		return terminated != FALSE;
+		if (terminated) {
+			currentLogger->Log(L"TerminateProcess 结束进程 [%d] 成功", pid);
+			return true;
+		}
+		currentLogger->LogError2(L"TerminateProcess 结束进程 [%d] 失败 error=%lu", pid, error);
+		if (force && !IsProcessGone(pid)) return ForceKillByDriver(pid);
+		return false;
 	}
 	if (mode == L"KernelMode") {
 		if (!XDriverLoaded()) {
@@ -718,58 +949,38 @@ bool TrainerWorkerInternal::KillProcess(DWORD pid, bool force)
 		return false;
 	}
 
-	HANDLE hProcess;
+	HANDLE hProcess = nullptr;
 	// 这个函数也用来结束别的进程（例如注入的电子教室宿主），不能拿 _StudentMainPid
 	// 顶替入参 —— 那样点「结束」会去杀极域，而目标进程安然无恙。
 	NTSTATUS status = MOpenProcessNt(pid, &hProcess);
-	if (!NT_SUCCESS(status)) {
+	if (!NT_SUCCESS(status) || hProcess == nullptr) {
 		if (status == STATUS_INVALID_CID || status == STATUS_INVALID_HANDLE) {
 			currentLogger->LogError2(L"找不到进程 [%d] ", pid);
 			return true;
 		}
-		else {
-			currentLogger->LogError2(L"打开进程 [%d] 错误：0x%08X，请手动结束", pid);
-			return false;
-		}
+		currentLogger->LogError2(L"打开进程 [%d] 错误：0x%08X", pid, status);
+		if (force && !IsProcessGone(pid)) return ForceKillByDriver(pid);
+		return false;
 	}
 	status = MTerminateProcessNt(0, hProcess);
+	CloseHandle(hProcess);
 	if (NT_SUCCESS(status)) {
 		currentLogger->Log(L"进程 [%d] 结束成功", pid);
-		CloseHandle(hProcess);
-		return TRUE;
+		return true;
 	}
-	else {
-		if (status == STATUS_ACCESS_DENIED) {
-			if (force) goto FORCEKILL;
-			else currentLogger->LogError2(L"结束进程 [%d] 错误：拒绝访问。可尝试使用驱动结束", pid);
-			CloseHandle(hProcess);
-		}
-		else if (status != STATUS_INVALID_CID && status != STATUS_INVALID_HANDLE) {
-			currentLogger->LogError2(L"结束进程 [%d] 错误：0x%08X，请手动结束", pid);
-			CloseHandle(hProcess);
-			return false;
-		}
-		else if (status == STATUS_INVALID_CID || status == STATUS_INVALID_HANDLE) {
-			currentLogger->LogError2(L"找不到进程 [%d] ", pid);
-			CloseHandle(hProcess);
-			return true;
-		}
+	if (status == STATUS_INVALID_CID || status == STATUS_INVALID_HANDLE) {
+		currentLogger->LogError2(L"找不到进程 [%d] ", pid);
+		return true;
 	}
-FORCEKILL:
-	if (XDriverLoaded())
-	{
-		if (KForceKill(pid, &status)) {
-			currentLogger->Log(L"进程 [%d] 强制结束成功", pid);
-			CloseHandle(hProcess);
-			return true;
-		}
-		else {
-			currentLogger->LogError2(L"驱动强制结束进程 [%d] 错误：0x%08X", pid);
-		}
+	if (!force) {
+		if (status == STATUS_ACCESS_DENIED)
+			currentLogger->LogError2(L"结束进程 [%d] 错误：拒绝访问。可尝试使用驱动结束", pid);
+		else
+			currentLogger->LogError2(L"结束进程 [%d] 错误：0x%08X，请手动结束", pid, status);
+		return false;
 	}
-	else currentLogger->Log(L"驱动未加载，无法强制结束进程");
-	CloseHandle(hProcess);
-	return false;
+	if (IsProcessGone(pid)) return true;
+	return ForceKillByDriver(pid);
 }
 bool TrainerWorkerInternal::ReadTopDomanPassword(BOOL forceKnock)
 {
@@ -846,36 +1057,471 @@ bool TrainerWorkerInternal::AppointStudentMainLocation(LPCWSTR fullPath) {
 	}
 	return false;
 }
+// 极域的位置判据不绑版本号：只认厂商关键词（目录名 / 厂商注册表键 / 卸载登记）。
+// 旧实现写死 "e-Learning Class V6.0" 一个卸载键和 6 条带 V6.0 的路径，
+// 换个版本、换个语言、绿色安装就找不到。
+static bool IsJiYuVendorText(const wchar_t* text)
+{
+	if (text == nullptr || text[0] == L'\0') return false;
+	static const wchar_t* const kKeys[] = {
+		L"e-learning", L"mythware", L"topdomain", L"极域", L"课堂管理",
+	};
+	for (const wchar_t* key : kKeys)
+		if (EduPathContainsNoCase(text, key)) return true;
+	return false;
+}
+
+static bool IsStudentMainFile(const std::wstring& path)
+{
+	if (path.empty()) return false;
+	const size_t slash = path.find_last_of(L"\\/");
+	if (slash == std::wstring::npos || slash + 1 >= path.size()) return false;
+	if (_wcsicmp(path.c_str() + slash + 1, L"StudentMain.exe") != 0) return false;
+	return Path::Exists(path.c_str());
+}
+
+// 在 dir 及其下 depth 层子目录里找 StudentMain.exe。极域常见布局是
+// <ProgramFiles>\Mythware\e-Learning Class\StudentMain.exe（两层）。
+static bool ProbeStudentMainUnder(const std::wstring& dir, int depth, std::wstring* out)
+{
+	if (out == nullptr || dir.empty()) return false;
+	if (IsStudentMainFile(dir)) { *out = dir; return true; }
+	const std::wstring direct = dir + L"\\StudentMain.exe";
+	if (IsStudentMainFile(direct)) { *out = direct; return true; }
+	if (depth <= 0) return false;
+
+	WIN32_FIND_DATAW data{};
+	HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &data);
+	if (find == INVALID_HANDLE_VALUE) return false;
+	bool found = false;
+	do {
+		if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+		if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+		if (ProbeStudentMainUnder(dir + L"\\" + data.cFileName, depth - 1, out)) { found = true; break; }
+	} while (FindNextFileW(find, &data));
+	FindClose(find);
+	return found;
+}
+
+// 把 DisplayIcon / UninstallString / InstallLocation 里的值清成路径：
+// 去掉引号和 ",0" 这类图标索引/参数尾巴。
+static std::wstring CleanRegistryPath(const wchar_t* raw)
+{
+	if (raw == nullptr) return L"";
+	std::wstring text(raw);
+	while (!text.empty() && (text.front() == L' ' || text.front() == L'\t')) text.erase(text.begin());
+	while (!text.empty() && (text.back() == L' ' || text.back() == L'\t')) text.pop_back();
+	if (!text.empty() && text.front() == L'"') {
+		const size_t end = text.find(L'"', 1);
+		if (end != std::wstring::npos) text.resize(end);
+		else text.erase(0, 1);
+	}
+	else {
+		// 没引号的常见写法：C:\...\x.exe,0 或 C:\...\x.exe /S
+		const size_t stop = text.find_first_of(L",\r\n\t");
+		if (stop != std::wstring::npos) text.resize(stop);
+		// 路径里可能有空格（Program Files），只在 .exe 之后才截到空格
+		const size_t exe = text.find(L".exe");
+		if (exe != std::wstring::npos && exe + 4 < text.size() && text[exe + 4] == L' ')
+			text.resize(exe + 4);
+	}
+	while (!text.empty() && (text.back() == L' ' || text.back() == L'"')) text.pop_back();
+	return text;
+}
+
+static std::wstring ReadRegStringValue(HKEY key, LPCWSTR name)
+{
+	DWORD type = 0, bytes = 0;
+	if (RegQueryValueExW(key, name, nullptr, &type, nullptr, &bytes) != ERROR_SUCCESS) return L"";
+	if ((type != REG_SZ && type != REG_EXPAND_SZ) || bytes < sizeof(wchar_t)) return L"";
+	std::vector<wchar_t> buffer(bytes / sizeof(wchar_t) + 2, L'\0');
+	DWORD size = bytes;
+	if (RegQueryValueExW(key, name, nullptr, &type,
+		reinterpret_cast<LPBYTE>(buffer.data()), &size) != ERROR_SUCCESS) return L"";
+	if (type == REG_EXPAND_SZ) {
+		WCHAR expanded[MAX_PATH * 2] = {};
+		const DWORD n = ExpandEnvironmentStringsW(buffer.data(), expanded, _countof(expanded));
+		if (n > 0 && n <= _countof(expanded)) return expanded;
+	}
+	return buffer.data();
+}
+
+// 某个注册表字符串值指向 StudentMain.exe 或含它的目录（所在目录 / 上一级）。
+static bool ResolveStudentMainFromRegistryText(const std::wstring& raw, std::wstring* out)
+{
+	const std::wstring path = CleanRegistryPath(raw.c_str());
+	if (path.empty()) return false;
+	if (IsStudentMainFile(path)) { *out = path; return true; }
+	if (ProbeStudentMainUnder(path, 0, out)) return true;
+	const size_t slash = path.find_last_of(L"\\/");
+	if (slash != std::wstring::npos && slash > 2) {
+		const std::wstring dir = path.substr(0, slash);
+		if (ProbeStudentMainUnder(dir, 0, out)) return true;
+		const size_t up = dir.find_last_of(L"\\/");
+		if (up != std::wstring::npos && up > 2 && ProbeStudentMainUnder(dir.substr(0, up), 0, out)) return true;
+	}
+	return false;
+}
+
+// 遍历三个视图的卸载登记（HKLM 64/32 位 + HKCU），按子键名 / DisplayName /
+// Publisher 的厂商关键词认极域，再从 DisplayIcon / InstallLocation /
+// UninstallString 里解析出 StudentMain.exe。不写死任何版本号。
+static bool ResolveStudentMainFromUninstall(std::wstring* out)
+{
+	struct View { HKEY root; REGSAM view; };
+	const View views[] = {
+		{ HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY },
+		{ HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY },
+		{ HKEY_CURRENT_USER,  KEY_READ | KEY_WOW64_64KEY },
+		{ HKEY_CURRENT_USER,  KEY_READ | KEY_WOW64_32KEY },
+	};
+	const wchar_t* const kUninstallPath = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+	for (const View& view : views) {
+		HKEY root = nullptr;
+		if (RegOpenKeyExW(view.root, kUninstallPath, 0, KEY_ENUMERATE_SUB_KEYS | view.view, &root) != ERROR_SUCCESS)
+			continue;
+		for (DWORD index = 0; ; ++index) {
+			WCHAR subName[256] = {};
+			DWORD subLen = _countof(subName);
+			if (RegEnumKeyExW(root, index, subName, &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+				break;
+			HKEY item = nullptr;
+			if (RegOpenKeyExW(root, subName, 0, view.view, &item) != ERROR_SUCCESS)
+				continue;
+			const std::wstring displayName = ReadRegStringValue(item, L"DisplayName");
+			const std::wstring publisher = ReadRegStringValue(item, L"Publisher");
+			const std::wstring displayIcon = ReadRegStringValue(item, L"DisplayIcon");
+			const std::wstring installLocation = ReadRegStringValue(item, L"InstallLocation");
+			const std::wstring uninstall = ReadRegStringValue(item, L"UninstallString");
+			const bool isJiYu = IsJiYuVendorText(subName) || IsJiYuVendorText(displayName.c_str())
+				|| IsJiYuVendorText(publisher.c_str());
+			if (isJiYu && (ResolveStudentMainFromRegistryText(displayIcon, out)
+				|| ResolveStudentMainFromRegistryText(installLocation, out)
+				|| ResolveStudentMainFromRegistryText(uninstall, out))) {
+				RegCloseKey(item);
+				RegCloseKey(root);
+				return true;
+			}
+			RegCloseKey(item);
+		}
+		RegCloseKey(root);
+	}
+	return false;
+}
+
+// 扫常见安装根的一级子目录，只进厂商关键词目录（Mythware / e-Learning Class /
+// 极域…），最多两层。绿色安装、没写卸载登记的都靠这条。
+static bool ResolveStudentMainFromVendorDirs(std::wstring* out)
+{
+	std::wstring roots[3];
+	WCHAR buffer[MAX_PATH] = {};
+	if (GetEnvironmentVariableW(L"ProgramFiles", buffer, _countof(buffer))) roots[0] = buffer;
+	if (GetEnvironmentVariableW(L"ProgramFiles(x86)", buffer, _countof(buffer))) roots[1] = buffer;
+	if (GetEnvironmentVariableW(L"SystemDrive", buffer, _countof(buffer))) roots[2] = std::wstring(buffer) + L"\\";
+	else roots[2] = L"C:\\";
+
+	for (const std::wstring& root : roots) {
+		if (root.empty()) continue;
+		const std::wstring base = root.back() == L'\\' ? root : root + L"\\";
+		WIN32_FIND_DATAW data{};
+		HANDLE find = FindFirstFileW((base + L"*").c_str(), &data);
+		if (find == INVALID_HANDLE_VALUE) continue;
+		bool found = false;
+		do {
+			if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+			if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+			if (!IsJiYuVendorText(data.cFileName)) continue;
+			if (ProbeStudentMainUnder(base + data.cFileName, 2, out)) { found = true; break; }
+		} while (FindNextFileW(find, &data));
+		FindClose(find);
+		if (found) return true;
+	}
+	return false;
+}
+
+// ===== 冷识别：进程没启动时按安装痕迹认出电子教室装在哪 =====
+//
+// 三条来源，全部用 EduProducts.h 的厂商关键词（不写版本号）：
+//   1) 卸载登记：子键 / DisplayName / Publisher 含关键词 → 解析 DisplayIcon /
+//      InstallLocation / UninstallString 里的宿主 exe；
+//   2) 服务：已知服务名，或 ImagePath 含关键词 → 从 ImagePath 反推宿主 exe；
+//   3) 常见安装根（Program Files / Program Files (x86) / 本地应用数据 / 所有
+//      固定盘根）的一级目录名含关键词 → 进目录最多两层找宿主 exe。
+// 命中的目录还必须在里面找到该产品的 exe（EduCompatMatch 归到这家）才算数；
+// 只有目录名/注册表键、找不到 exe 的不记 —— 启动不了，记了也没用。
+
+static bool IsEduHostExeFile(const EduProduct& product, const std::wstring& path)
+{
+	if (path.empty()) return false;
+	const DWORD attr = GetFileAttributesW(path.c_str());
+	if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return false;
+	const size_t slash = path.find_last_of(L"\\/");
+	if (slash == std::wstring::npos || slash + 1 >= path.size()) return false;
+	const wchar_t* name = path.c_str() + slash + 1;
+	bool nameOk = false;
+	for (int r = 0; r < product.ruleCount; ++r) {
+		if (product.rules[r].exe && _wcsicmp(name, product.rules[r].exe) == 0) { nameOk = true; break; }
+	}
+	if (!nameOk) return false;
+	const wchar_t* matched = EduCompatMatch(name, path.c_str());
+	return matched != nullptr && _wcsicmp(matched, product.name) == 0;
+}
+
+// 在 dir（及 depth 层子目录）里找该产品的宿主 exe。launchExe 优先，其余按规则表
+// 里的 exe 顺序。浅层即停：Veyon\bin、Parasaga\cyberclass\student 都是两层。
+static bool ProbeEduHostExeUnder(const EduProduct& product, const std::wstring& dir, int depth, std::wstring* out)
+{
+	if (out == nullptr || dir.empty()) return false;
+	std::wstring base = dir;
+	while (base.size() > 3 && (base.back() == L'\\' || base.back() == L'/')) base.pop_back();
+	if (base.empty()) return false;
+
+	std::vector<const wchar_t*> order;
+	order.reserve(24);
+	if (product.cold && product.cold->launchExe) order.push_back(product.cold->launchExe);
+	for (int r = 0; r < product.ruleCount; ++r) {
+		const wchar_t* exe = product.rules[r].exe;
+		if (!exe || !*exe) continue;
+		bool dup = false;
+		for (const wchar_t* existing : order)
+			if (_wcsicmp(existing, exe) == 0) { dup = true; break; }
+		if (!dup) order.push_back(exe);
+	}
+	for (const wchar_t* exe : order) {
+		const std::wstring probe = base + L"\\" + exe;
+		if (IsEduHostExeFile(product, probe)) { *out = probe; return true; }
+	}
+	if (depth <= 0) return false;
+
+	WIN32_FIND_DATAW data = {};
+	HANDLE find = FindFirstFileW((base + L"\\*").c_str(), &data);
+	if (find == INVALID_HANDLE_VALUE) return false;
+	bool found = false;
+	do {
+		if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+		if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+		if (ProbeEduHostExeUnder(product, base + L"\\" + data.cFileName, depth - 1, out)) {
+			found = true;
+			break;
+		}
+	} while (FindNextFileW(find, &data));
+	FindClose(find);
+	return found;
+}
+
+// 注册表里的路径值（DisplayIcon / InstallLocation / UninstallString）解析出宿主 exe。
+static bool ResolveEduExeFromRegistryText(const EduProduct& product, const std::wstring& raw, std::wstring* out)
+{
+	const std::wstring path = CleanRegistryPath(raw.c_str());
+	if (path.empty()) return false;
+	if (IsEduHostExeFile(product, path)) {
+		// 值是宿主 exe 时优先挑同目录的 launchExe：服务程序/守护当入口
+		// 不一定能直接拉起来（VeyonService 服务 exe、SECService 等）。
+		const size_t slash = path.find_last_of(L"\\/");
+		if (slash != std::wstring::npos && slash > 2) {
+			std::wstring preferred;
+			if (ProbeEduHostExeUnder(product, path.substr(0, slash), 1, &preferred)) {
+				*out = preferred;
+				return true;
+			}
+		}
+		*out = path;
+		return true;
+	}
+	if (ProbeEduHostExeUnder(product, path, 1, out)) return true;
+	const size_t slash = path.find_last_of(L"\\/");
+	if (slash == std::wstring::npos || slash <= 2) return false;
+	const std::wstring dir = path.substr(0, slash);
+	if (ProbeEduHostExeUnder(product, dir, 1, out)) return true;
+	const size_t up = dir.find_last_of(L"\\/");
+	if (up == std::wstring::npos || up <= 2) return false;
+	return ProbeEduHostExeUnder(product, dir.substr(0, up), 2, out);
+}
+
+static void ScanEduInstalledFromUninstall(std::map<std::wstring, std::wstring>* found)
+{
+	struct View { HKEY root; REGSAM view; };
+	const View views[] = {
+		{ HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_64KEY },
+		{ HKEY_LOCAL_MACHINE, KEY_READ | KEY_WOW64_32KEY },
+		{ HKEY_CURRENT_USER,  KEY_READ | KEY_WOW64_64KEY },
+		{ HKEY_CURRENT_USER,  KEY_READ | KEY_WOW64_32KEY },
+	};
+	const wchar_t* const kUninstallPath = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+	for (const View& view : views) {
+		HKEY root = nullptr;
+		if (RegOpenKeyExW(view.root, kUninstallPath, 0, KEY_ENUMERATE_SUB_KEYS | view.view, &root) != ERROR_SUCCESS)
+			continue;
+		for (DWORD index = 0; ; ++index) {
+			WCHAR subName[256] = {};
+			DWORD subLen = _countof(subName);
+			if (RegEnumKeyExW(root, index, subName, &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+				break;
+			if ((int)found->size() >= kEduProductCount) break;
+			HKEY item = nullptr;
+			if (RegOpenKeyExW(root, subName, 0, view.view, &item) != ERROR_SUCCESS) continue;
+			const std::wstring displayName = ReadRegStringValue(item, L"DisplayName");
+			const std::wstring publisher = ReadRegStringValue(item, L"Publisher");
+			const std::wstring displayIcon = ReadRegStringValue(item, L"DisplayIcon");
+			const std::wstring installLocation = ReadRegStringValue(item, L"InstallLocation");
+			const std::wstring uninstall = ReadRegStringValue(item, L"UninstallString");
+			for (int i = 0; i < kEduProductCount; ++i) {
+				const EduProduct& product = kEduProducts[i];
+				if (product.cold == nullptr) continue;
+				if (found->find(product.name) != found->end()) continue;
+				const bool hit = EduColdKeywordMatch(subName, product.cold)
+					|| EduColdKeywordMatch(displayName.c_str(), product.cold)
+					|| EduColdKeywordMatch(publisher.c_str(), product.cold);
+				if (!hit) continue;
+				std::wstring exe;
+				if (ResolveEduExeFromRegistryText(product, displayIcon, &exe)
+					|| ResolveEduExeFromRegistryText(product, installLocation, &exe)
+					|| ResolveEduExeFromRegistryText(product, uninstall, &exe)) {
+					(*found)[product.name] = exe;
+				}
+			}
+			RegCloseKey(item);
+		}
+		RegCloseKey(root);
+	}
+}
+
+static void ScanEduInstalledFromServices(std::map<std::wstring, std::wstring>* found)
+{
+	HKEY root = nullptr;
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services", 0,
+		KEY_ENUMERATE_SUB_KEYS | KEY_READ | KEY_WOW64_64KEY, &root) != ERROR_SUCCESS)
+		return;
+	for (DWORD index = 0; ; ++index) {
+		WCHAR subName[256] = {};
+		DWORD subLen = _countof(subName);
+		if (RegEnumKeyExW(root, index, subName, &subLen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS)
+			break;
+		if ((int)found->size() >= kEduProductCount) break;
+		bool nameHit = false;
+		for (int i = 0; i < kEduProductCount && !nameHit; ++i)
+			if (kEduProducts[i].cold && EduColdServiceMatch(subName, kEduProducts[i].cold)) nameHit = true;
+
+		HKEY item = nullptr;
+		if (RegOpenKeyExW(root, subName, 0, KEY_READ | KEY_WOW64_64KEY, &item) != ERROR_SUCCESS) continue;
+		const std::wstring imagePath = ReadRegStringValue(item, L"ImagePath");
+		RegCloseKey(item);
+		if (imagePath.empty()) continue;
+
+		const std::wstring cleaned = CleanRegistryPath(imagePath.c_str());
+		if (cleaned.empty()) continue;
+		for (int i = 0; i < kEduProductCount; ++i) {
+			const EduProduct& product = kEduProducts[i];
+			if (product.cold == nullptr) continue;
+			if (found->find(product.name) != found->end()) continue;
+			if (!nameHit && !EduColdKeywordMatch(imagePath.c_str(), product.cold)
+				&& !EduColdKeywordMatch(cleaned.c_str(), product.cold)) continue;
+			if (nameHit && !EduColdServiceMatch(subName, product.cold)) continue;
+			// 先从服务的目录里找宿主 exe（launchExe 优先）：服务 exe 本身
+			// （veyon-service / SECService）在服务外直接拉起未必能用。
+			const size_t slash = cleaned.find_last_of(L"\\/");
+			if (slash != std::wstring::npos && slash > 2) {
+				std::wstring exe;
+				if (ProbeEduHostExeUnder(product, cleaned.substr(0, slash), 2, &exe)) {
+					(*found)[product.name] = exe;
+					continue;
+				}
+			}
+			if (IsEduHostExeFile(product, cleaned)) (*found)[product.name] = cleaned;
+		}
+	}
+	RegCloseKey(root);
+}
+
+static void ScanEduInstalledFromDirs(std::map<std::wstring, std::wstring>* found)
+{
+	std::vector<std::wstring> roots;
+	WCHAR buffer[MAX_PATH] = {};
+	if (GetEnvironmentVariableW(L"ProgramFiles", buffer, _countof(buffer))) roots.push_back(buffer);
+	if (GetEnvironmentVariableW(L"ProgramFiles(x86)", buffer, _countof(buffer))) roots.push_back(buffer);
+	if (GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, _countof(buffer))) {
+		roots.push_back(buffer);
+		roots.push_back(std::wstring(buffer) + L"\\Programs");
+	}
+	const DWORD drives = GetLogicalDrives();
+	for (int i = 0; i < 26; ++i) {
+		if ((drives & (1u << i)) == 0) continue;
+		WCHAR root[4] = { static_cast<WCHAR>(L'A' + i), L':', L'\\', L'\0' };
+		if (GetDriveTypeW(root) == DRIVE_FIXED) roots.push_back(root);
+	}
+
+	for (const std::wstring& root : roots) {
+		if (root.empty()) continue;
+		if ((int)found->size() >= kEduProductCount) break;
+		const std::wstring base = root.back() == L'\\' ? root : root + L"\\";
+		WIN32_FIND_DATAW data = {};
+		HANDLE find = FindFirstFileW((base + L"*").c_str(), &data);
+		if (find == INVALID_HANDLE_VALUE) continue;
+		do {
+			if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+			if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+			for (int i = 0; i < kEduProductCount; ++i) {
+				const EduProduct& product = kEduProducts[i];
+				if (product.cold == nullptr) continue;
+				if (found->find(product.name) != found->end()) continue;
+				if (!EduColdKeywordMatch(data.cFileName, product.cold)) continue;
+				std::wstring exe;
+				if (ProbeEduHostExeUnder(product, base + data.cFileName, 2, &exe))
+					(*found)[product.name] = exe;
+			}
+			if ((int)found->size() >= kEduProductCount) break;
+		} while (FindNextFileW(find, &data));
+		FindClose(find);
+	}
+}
+
 bool TrainerWorkerInternal::LocateStudentMainLocation()
 {
-	//注册表查找 极域 路径
-	WCHAR Data[MAX_PATH];
+	// 1) 卸载登记：通杀版本 / 语言 / 位数（旧实现只认 e-Learning Class V6.0）
+	std::wstring found;
+	if (ResolveStudentMainFromUninstall(&found)) {
+		_StudentMainPath = found;
+		_StudentMainFileLocated = true;
+		_StudentMainFileLocatedByProcess = false;
+		return true;
+	}
+
+	// 2) 兼容旧的固定卸载键（快速路径，失败不刷告警）
+	WCHAR Data[MAX_PATH] = {};
 	if (MRegReadKeyString64And32(HKEY_LOCAL_MACHINE,
 		L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\e-Learning Class V6.0",
-		L"SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\e-Learning Class V6.0", 
+		L"SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\e-Learning Class V6.0",
 		L"DisplayIcon", Data, MAX_PATH)) {
-
 		if (Path::Exists(Data)) {
 			_StudentMainPath = Data;
 			_StudentMainFileLocated = true;
+			_StudentMainFileLocatedByProcess = false;
 			return true;
 		}
-		else currentLogger->Log(L"读取注册表 [DisplayIcon] 获得了一个无效的极域电子教室路径 : %s", Data);
+		currentLogger->Log(L"读取注册表 [DisplayIcon] 获得了一个无效的极域电子教室路径 : %s", Data);
 	}
-	else currentLogger->LogWarn2(L"MRegReadKeyString64And32 Failed : %s (%d)", PRINT_LAST_ERROR_STR);
 
-	//读取用户指定的路径
-	wstring appointStudentMainPath  = currentApp->GetSettings()->GetSettingStr(L"StudentMainPath", L"", MAX_PATH);
+	// 3) 用户手动指定的路径
+	wstring appointStudentMainPath = currentApp->GetSettings()->GetSettingStr(L"StudentMainPath", L"", MAX_PATH);
 	if (!StrEmepty(appointStudentMainPath.c_str()) && Path::Exists(appointStudentMainPath)) {
 		wstring fileName = Path::GetFileName(appointStudentMainPath);
 		if (StrEqual(fileName.c_str(), L"StudentMain.exe")) {
 			_StudentMainPath = appointStudentMainPath;
 			_StudentMainFileLocated = true;
+			_StudentMainFileLocatedByProcess = false;
 			return true;
 		}
 	}
 
-	//直接尝试查找
+	// 4) 厂商目录扫描（Program Files / Program Files (x86) / 系统盘根）
+	if (ResolveStudentMainFromVendorDirs(&found)) {
+		_StudentMainPath = found;
+		_StudentMainFileLocated = true;
+		_StudentMainFileLocatedByProcess = false;
+		return true;
+	}
+
+	// 5) 旧硬编码候选，保底保留
 	LPCWSTR mabeInHere[6] = {
 		L"c:\\Program Files\\Mythware\\极域课堂管理系统软件V6.0 2016 豪华版\\StudentMain.exe",
 		L"C:\\Program Files\\Mythware\\e-Learning Class\\StudentMain.exe",
@@ -893,6 +1539,7 @@ bool TrainerWorkerInternal::LocateStudentMainLocation()
 		}
 	}
 
+	currentLogger->LogWarn2(L"未在卸载登记 / 厂商目录中找到极域电子教室 (StudentMain.exe)");
 	return false;
 }
 bool TrainerWorkerInternal::LocateStudentMain(DWORD *outFirstPid)
@@ -907,21 +1554,28 @@ bool TrainerWorkerInternal::LocateStudentMain(DWORD *outFirstPid)
 
 				HANDLE hProcess;
 				if (NT_SUCCESS(MOpenProcessNt((DWORD)p->ProcessId, &hProcess))) {
-					WCHAR buffer[MAX_PATH];
+					WCHAR buffer[MAX_PATH] = {};
 					if (MGetProcessFullPathEx(hProcess, buffer)) {
-						//检查exe相同目录下是否存在 LibTDMaster.dll 不存在则排除
-						PathRemoveFileSpec(buffer);
-						wcscat_s(buffer, L"\\LibTDMaster.dll");
-						if (!PathFileExists(buffer)) {
+						// 判据：同目录有 LibTDMaster.dll，或者目录名带极域特征
+						// （有的版本/绿色安装没有那个 dll）。不认的排除掉。
+						const std::wstring exePath(buffer);
+						const size_t slash = exePath.find_last_of(L"\\/");
+						const std::wstring dir = (slash != std::wstring::npos && slash > 2)
+							? exePath.substr(0, slash) : std::wstring();
+						const std::wstring dllCheck = dir + L"\\LibTDMaster.dll";
+						const bool plausible = !dir.empty() &&
+							(PathFileExistsW(dllCheck.c_str()) || IsJiYuVendorText(dir.c_str()));
+						if (!plausible) {
 							AddFilterdPid((DWORD)p->ProcessId);
 							currentLogger->Log(L"奇怪的 StudentMain.exe [%d]", (DWORD)p->ProcessId);
 							continue;
 						}
 
-						//Exe 确定位置
+						//Exe 确定位置（★ 存的是 exe 路径，不是上面探过的 dll / 目录）
 						if (!_StudentMainFileLocated) {
-							currentLogger->Log(L"通过进程 StudentMain.exe [%d] 定位到位置： %s", (DWORD)p->ProcessId, _StudentMainPath);
-							_StudentMainPath = buffer;
+							currentLogger->Log(L"通过进程 StudentMain.exe [%d] 定位到位置： %s",
+								(DWORD)p->ProcessId, exePath.c_str());
+							_StudentMainPath = exePath;
 							_StudentMainFileLocated = true;
 							_StudentMainFileLocatedByProcess = true;
 						}
@@ -1011,8 +1665,8 @@ void TrainerWorkerInternal::UpdateState()
 		// 其他电子教室（伽卡他卡 / 红蜘蛛 / 联想传奇）只在这张表里有记录。
 		// 标题原来一律写「极域电子教室 ……」：只装别家教室的机器会一直显示
 		// 「极域未运行」，而钩子其实早就装进宿主进程了。这里两边合起来报。
-		const int eduHosts = GetEduHostCount();
-		const std::wstring eduSummary = eduHosts > 0 ? GetEduHostSummary() : std::wstring();
+		const int eduHosts = GetEduHostCountLive();
+		const std::wstring eduSummary = eduHosts > 0 ? GetEduHostSummaryLive() : std::wstring();
 		_StatusTextMore.clear();
 
 		if (_StudentMainPid > 4) {
@@ -1152,7 +1806,8 @@ bool TrainerWorkerInternal::InjectDll(DWORD pid, LPCWSTR dllPath)
 		return FALSE;
 	}
 	currentLogger->LogInfo(L"[diag] remote process opened pid=%lu", pid);
-	const dll_injector::Result result = dll_injector::InjectDll(hRemoteProcess, dllPath);
+	const dll_injector::Result result =
+		dll_injector::InjectDll(hRemoteProcess, dllPath, _InjectDllTimeoutMs);
 	CloseHandle(hRemoteProcess);
 	currentLogger->LogInfo(L"[diag] loader returned pid=%lu success=%d", pid, result.success);
 	currentLogger->LogInfo(L"Injection result pid=%lu path=%s success=%d error=%lu remoteModule=0x%08X",
@@ -1427,7 +2082,7 @@ static HMODULE RemoteModuleBase(DWORD pid, LPCWSTR moduleName)
 // 本身没被释放不算失败 —— 还有别的引用挂着时 FreeLibrary 只是减计数，钩子已经
 // 停了就不会有两套 detour，旧模块占着几百 KB 而已，下一次重启自然消失。
 static bool RemoteUnloadStaleHooks(DWORD pid, HMODULE remoteBase, LPCWSTR moduleName,
-	std::wstring* reason)
+	std::wstring* reason, DWORD timeoutMs)
 {
 	if (reason) reason->clear();
 	const auto fail = [reason](const std::wstring& text) {
@@ -1461,10 +2116,12 @@ static bool RemoteUnloadStaleHooks(DWORD pid, HMODULE remoteBase, LPCWSTR module
 		swprintf_s(text, L"创建远程线程失败，错误 %lu", error);
 		return fail(text);
 	}
-	if (WaitForSingleObject(thread, 45000) != WAIT_OBJECT_0) {
+	if (WaitForSingleObject(thread, timeoutMs) != WAIT_OBJECT_0) {
 		CloseHandle(thread);
 		CloseHandle(process);
-		return fail(L"VUnloadAll 45 秒未返回，钩子可能还在执行");
+		WCHAR text[96] = {};
+		swprintf_s(text, L"VUnloadAll 等了 %lu 毫秒未返回，钩子可能还在执行", timeoutMs);
+		return fail(text);
 	}
 	DWORD code = 0;
 	const BOOL gotCode = GetExitCodeThread(thread, &code);
@@ -1490,12 +2147,13 @@ static bool RemoteUnloadStaleHooks(DWORD pid, HMODULE remoteBase, LPCWSTR module
 		CloseHandle(process2);
 		return true;
 	}
-	const DWORD waited = WaitForSingleObject(freeThread, 15000);
+	const DWORD waited = WaitForSingleObject(freeThread, timeoutMs);
 	CloseHandle(freeThread);
 	CloseHandle(process2);
 	if (waited != WAIT_OBJECT_0) return true;
 	// 再确认一眼：还在就记一笔，不算失败。
-	for (int attempt = 0; attempt < 10; ++attempt) {
+	const int checks = timeoutMs >= 1000 ? 10 : static_cast<int>(timeoutMs / 100);
+	for (int attempt = 0; attempt < checks; ++attempt) {
 		if (!RemoteModuleBase(pid, moduleName)) return true;
 		Sleep(100);
 	}
@@ -1540,7 +2198,8 @@ bool TrainerWorkerInternal::ClearStaleHookModule(DWORD pid, LPCWSTR dllPath)
 		if (otherHookName.empty()) return true;
 		// 另一个名字的钩子：上一次落盘用的随机名，构建必然不是这一次的。
 		std::wstring why;
-		if (RemoteUnloadStaleHooks(pid, otherHookBase, otherHookName.c_str(), &why)) {
+		if (RemoteUnloadStaleHooks(pid, otherHookBase, otherHookName.c_str(), &why,
+				_StaleUnloadTimeoutMs)) {
 			currentLogger->LogInfo(L"已摘掉宿主里另一份旧钩子 pid=%lu module=%s，继续注入 %s",
 				pid, otherHookName.c_str(), moduleName);
 			return true;
@@ -1569,7 +2228,7 @@ bool TrainerWorkerInternal::ClearStaleHookModule(DWORD pid, LPCWSTR dllPath)
 	// 去调旧模块，等于往别的指令里跳，宿主当场崩 —— 那时候只好让用户重启进程，
 	// 表现就是「换了 exe、重启了主程序，行为一点没变」。
 	std::wstring why;
-	if (RemoteUnloadStaleHooks(pid, staleBase, moduleName, &why)) {
+	if (RemoteUnloadStaleHooks(pid, staleBase, moduleName, &why, _StaleUnloadTimeoutMs)) {
 		currentLogger->LogInfo(L"宿主里的旧版钩子已卸载 pid=%lu module=%s stamp=0x%08X/0x%08X，"
 			L"继续注入新构建", pid, moduleName, remoteStamp, diskStamp);
 		return true;
@@ -1765,6 +2424,23 @@ static bool QueryProcessImagePath(DWORD pid, std::wstring* outPath);
 
 bool TrainerWorkerInternal::InjectCustomProcess(LPCWSTR target, std::wstring* status)
 {
+	const std::wstring copy = target ? target : L"";
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this, copy] {
+			std::wstring ignored;
+			InjectCustomProcessLive(copy.c_str(), &ignored);
+			PublishSnapshot();
+		});
+		if (status) *status = L"已转交后台处理";
+		return false;
+	}
+	const bool ok = InjectCustomProcessLive(copy.c_str(), status);
+	PublishSnapshot();
+	return ok;
+}
+
+bool TrainerWorkerInternal::InjectCustomProcessLive(LPCWSTR target, std::wstring* status)
+{
 	DWORD pid = 0;
 	std::wstring name;
 	if (!ResolveCustomTarget(target, &pid, &name, status)) return false;
@@ -1823,6 +2499,23 @@ bool TrainerWorkerInternal::InjectCustomProcess(LPCWSTR target, std::wstring* st
 }
 
 bool TrainerWorkerInternal::UninjectCustomProcess(LPCWSTR target, std::wstring* status)
+{
+	const std::wstring copy = target ? target : L"";
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this, copy] {
+			std::wstring ignored;
+			UninjectCustomProcessLive(copy.c_str(), &ignored);
+			PublishSnapshot();
+		});
+		if (status) *status = L"已转交后台处理";
+		return false;
+	}
+	const bool ok = UninjectCustomProcessLive(copy.c_str(), status);
+	PublishSnapshot();
+	return ok;
+}
+
+bool TrainerWorkerInternal::UninjectCustomProcessLive(LPCWSTR target, std::wstring* status)
 {
 	DWORD pid = 0;
 	std::wstring name;
@@ -1902,7 +2595,16 @@ static bool QueryProcessImagePath(DWORD pid, std::wstring* outPath)
 void TrainerWorkerInternal::RunEduCompatInject()
 {
 	const ULONGLONG now = GetTickCount64();
-	const ULONGLONG interval = now < _EduStartWatchUntil ? 2000 : 10000;
+	// WeeBack 的锁屏 / 截屏 / 关机组件是教师端下发命令时才拉起的子进程，
+	// 生命周期短；只要它有宿主已接管，就把扫描收紧到 2 秒一趟，尽早注入。
+	bool weebackActive = false;
+	for (const auto& injected : _CustomInjected) {
+		if (_wcsicmp(injected.product.c_str(), L"WeeBack") == 0) {
+			weebackActive = true;
+			break;
+		}
+	}
+	const ULONGLONG interval = (now < _EduStartWatchUntil || weebackActive) ? 2000 : 10000;
 	if (now - _LastEduCompatScan < interval) return;
 	_LastEduCompatScan = now;
 
@@ -1928,14 +2630,36 @@ void TrainerWorkerInternal::RunEduCompatInject()
 		NotifyEduHosts();
 	}
 
+	// 冷识别跟着扫描周期刷新（内部 60 秒节流）。运行状态变了但安装路径没变时
+	// 也要让界面知道「已安装未运行」清单变了。
+	RunEduInstalledScan();
+	{
+		const std::wstring installed = GetEduInstalledSummaryLive();
+		if (installed != _EduInstalledSummary) {
+			_EduInstalledSummary = installed;
+			NotifyEduHosts();
+		}
+	}
+
 	// 自动接管关着的时候也照样往下扫：下面「用户结束过」那条清理是另一件事，
 	// 关掉自动接管不等于放任被守护拉起来的进程继续跑。真正的注入在扫描循环里
 	// 按 _EduCompatEnabled 单独拦。
 
 	// 这一轮跑在界面线程上：注入助手等不到就得放弃，下一轮再来。40 秒那个上限
 	// 是给手动注入用的（用户知道自己在等），放在这里会把窗口钉住几十秒。
+	// 32 位注入（LoadLibrary 远程线程）和远程卸载旧钩子同理 —— 正常几十毫秒就
+	// 回来，卡住的宿主等 5 秒没有意义，这里统一压到 1.5 秒 / 2.5 秒。
 	const DWORD savedInjectorTimeout = _Injector64TimeoutMs;
-	_Injector64TimeoutMs = 8000;
+	const DWORD savedInjectDllTimeout = _InjectDllTimeoutMs;
+	const DWORD savedStaleUnloadTimeout = _StaleUnloadTimeoutMs;
+	_Injector64TimeoutMs = 2500;
+	_InjectDllTimeoutMs = 1500;
+	_StaleUnloadTimeoutMs = 1500;
+
+	// 一轮只占界面线程这么多时间：超了就把剩下的目标留给下一趟（2 秒后）。
+	// 这样单轮最坏也只是「一个卡住的注入」那么长，而不是 6 个叠起来。
+	const ULONGLONG roundStart = GetTickCount64();
+	const ULONGLONG roundBudgetMs = 900;
 
 	// 失败记录压 10 分钟。PID 会被系统复用，进程没了就立刻放开。
 	for (auto it = _EduInjectBlocked.begin(); it != _EduInjectBlocked.end(); )
@@ -1953,6 +2677,8 @@ void TrainerWorkerInternal::RunEduCompatInject()
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snapshot == INVALID_HANDLE_VALUE) {
 		_Injector64TimeoutMs = savedInjectorTimeout;
+		_InjectDllTimeoutMs = savedInjectDllTimeout;
+		_StaleUnloadTimeoutMs = savedStaleUnloadTimeout;
 		return;
 	}
 
@@ -1965,6 +2691,7 @@ void TrainerWorkerInternal::RunEduCompatInject()
 	if (Process32FirstW(snapshot, &entry)) {
 		do {
 			if (injected + failed >= kMaxPerRound) break;
+			if (GetTickCount64() - roundStart >= roundBudgetMs) break;
 
 			const DWORD pid = entry.th32ProcessID;
 			if (pid <= 4) continue;
@@ -2048,10 +2775,12 @@ void TrainerWorkerInternal::RunEduCompatInject()
 				currentLogger->LogError(L"[%s] 自动注入 %s [PID %lu] 失败：%s",
 					product, entry.szExeFile, pid, status.c_str());
 			}
-		} while (Process32NextW(snapshot, &entry));
+			} while (Process32NextW(snapshot, &entry));
 	}
 	CloseHandle(snapshot);
 	_Injector64TimeoutMs = savedInjectorTimeout;
+	_InjectDllTimeoutMs = savedInjectDllTimeout;
+	_StaleUnloadTimeoutMs = savedStaleUnloadTimeout;
 
 	// 只在这一轮真的动过手时才补汇总：两套以上产品同时受控时，光看单条
 	// 「已自动注入」拼不出全局状态；没事发生的轮次保持安静，别刷日志。
@@ -2062,6 +2791,12 @@ void TrainerWorkerInternal::RunEduCompatInject()
 }
 
 std::wstring TrainerWorkerInternal::GetCustomInjectedList()
+{
+	std::lock_guard<std::mutex> lock(_snapMutex);
+	return _snap.customInjectedList;
+}
+
+std::wstring TrainerWorkerInternal::GetCustomInjectedListLive() const
 {
 	if (_CustomInjected.empty()) return L"（暂无自定义注入进程）";
 	std::wstring text;
@@ -2085,6 +2820,15 @@ std::wstring TrainerWorkerInternal::GetCustomInjectedList()
 
 int TrainerWorkerInternal::GetEduHostCount()
 {
+	std::lock_guard<std::mutex> lock(_snapMutex);
+	int count = 0;
+	for (const auto& item : _snap.customInjected)
+		if (!item.product.empty()) ++count;
+	return count;
+}
+
+int TrainerWorkerInternal::GetEduHostCountLive()
+{
 	int count = 0;
 	for (const auto& item : _CustomInjected)
 		if (!item.product.empty()) ++count;
@@ -2094,6 +2838,12 @@ int TrainerWorkerInternal::GetEduHostCount()
 // 「红蜘蛛 ×2、联想传奇 ×1」。按产品聚合，同类多开（学生端有时会起来两个
 // 进程）不会把同一句话重复几遍。
 std::wstring TrainerWorkerInternal::GetEduHostSummary()
+{
+	std::lock_guard<std::mutex> lock(_snapMutex);
+	return _snap.eduHostSummary;
+}
+
+std::wstring TrainerWorkerInternal::GetEduHostSummaryLive()
 {
 	struct Group { std::wstring name; int count = 0; std::list<std::wstring> processes; };
 	std::list<Group> groups;
@@ -2256,16 +3006,45 @@ static void BuildServicePidMap(std::map<DWORD, std::wstring>* out)
 	CloseServiceHandle(manager);
 }
 
+// 有些教育软件把服务 DACL 改成谁都不给 SERVICE_STOP（WeeBack 的
+// 「 eClass Client Service」就是这样：管理员只有 CHANGE_CONFIG / WRITE_DAC）。
+// OpenService(SERVICE_STOP) 直接 ACCESS_DENIED，按失败处理就永远停不掉。
+// 借 WRITE_DAC 把自己写回 DACL 再重开：SYSTEM / Administrators 提到 GA
+// （含 SERVICE_STOP、SERVICE_START、DELETE），IU / SU 的只读项保持原样。
+static bool RelaxServiceStopDacl(SC_HANDLE manager, const wchar_t* name)
+{
+	if (manager == nullptr || name == nullptr) return false;
+	SC_HANDLE service = OpenServiceW(manager, name, READ_CONTROL | WRITE_DAC);
+	if (service == nullptr) return false;
+	static const wchar_t* const kSddl =
+		L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+	PSECURITY_DESCRIPTOR descriptor = nullptr;
+	bool ok = false;
+	if (ConvertStringSecurityDescriptorToSecurityDescriptorW(kSddl, SDDL_REVISION_1,
+			&descriptor, nullptr) && descriptor != nullptr) {
+		ok = SetServiceObjectSecurity(service, DACL_SECURITY_INFORMATION, descriptor) != FALSE;
+		LocalFree(descriptor);
+	}
+	CloseServiceHandle(service);
+	if (ok) currentLogger->LogInfo(L"服务 %s 的 DACL 不允许停止，已放宽并重试", name);
+	else currentLogger->LogWarn(L"服务 %s 的 DACL 放宽失败 error=%lu", name, GetLastError());
+	return ok;
+}
+
 // 停一个服务并等它停下；本来就没在跑也算成功。
-static bool StopServiceEntry(SC_HANDLE manager, const wchar_t* name)
+static bool StopServiceEntry(SC_HANDLE manager, const wchar_t* name, DWORD waitMs = 3000)
 {
 	if (manager == nullptr || name == nullptr) return false;
 	SC_HANDLE service = OpenServiceW(manager, name, SERVICE_STOP | SERVICE_QUERY_STATUS);
+	if (service == nullptr && GetLastError() == ERROR_ACCESS_DENIED &&
+		RelaxServiceStopDacl(manager, name)) {
+		service = OpenServiceW(manager, name, SERVICE_STOP | SERVICE_QUERY_STATUS);
+	}
 	if (service == nullptr) return false;
 	SERVICE_STATUS status{};
 	bool stopped = false;
 	if (ControlService(service, SERVICE_CONTROL_STOP, &status))
-		stopped = WaitServiceStopped(service, 3000);
+		stopped = WaitServiceStopped(service, waitMs);
 	else if (GetLastError() == ERROR_SERVICE_NOT_ACTIVE)
 		stopped = true;
 	CloseServiceHandle(service);
@@ -2350,6 +3129,13 @@ int TrainerWorkerInternal::StopServicesByImage(const wchar_t* exeName, const wch
 	int stopped = 0;
 	for (const auto& name : names) {
 		SC_HANDLE service = OpenServiceW(manager, name.c_str(), SERVICE_STOP | SERVICE_QUERY_STATUS);
+		if (service == nullptr) {
+			const DWORD openError = GetLastError();
+			if (openError == ERROR_ACCESS_DENIED &&
+				RelaxServiceStopDacl(manager, name.c_str())) {
+				service = OpenServiceW(manager, name.c_str(), SERVICE_STOP | SERVICE_QUERY_STATUS);
+			}
+		}
 		if (service == nullptr) {
 			currentLogger->LogWarn(L"停止守护服务 %s：打开失败 error=%lu", name.c_str(), GetLastError());
 			continue;
@@ -2488,11 +3274,32 @@ static const EduProduct* FindEduProduct(LPCWSTR name)
 
 // 这款教室的学生端现在有没有进程在跑（按产品表查，不看注入记录：
 // 刚起来的进程要等下一轮扫描才会被接管）。
+//
+// 单次快照扫完：以前按规则逐条 CollectProcessIdsByName，一条一个进程快照，
+// 冷识别汇总每轮都会调它，产品规则又多（Veyon 18 条），快照次数就上去了。
 static bool AnyProductHostRunning(const EduProduct& product)
 {
-	std::vector<DWORD> pids;
-	CollectProductHostPids(product, &pids);
-	return !pids.empty();
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	if (snapshot == INVALID_HANDLE_VALUE) return false;
+	bool running = false;
+	PROCESSENTRY32W entry = {};
+	entry.dwSize = sizeof(entry);
+	if (Process32FirstW(snapshot, &entry)) {
+		do {
+			if (entry.th32ProcessID <= 4) continue;
+			bool candidate = false;
+			for (int r = 0; r < product.ruleCount && !candidate; ++r)
+				if (product.rules[r].exe && _wcsicmp(entry.szExeFile, product.rules[r].exe) == 0)
+					candidate = true;
+			if (!candidate) continue;
+			std::wstring path;
+			if (!QueryProcessImagePath(entry.th32ProcessID, &path)) continue;
+			const wchar_t* matched = EduCompatMatch(entry.szExeFile, path.c_str());
+			if (matched && _wcsicmp(matched, product.name) == 0) { running = true; break; }
+		} while (Process32NextW(snapshot, &entry));
+	}
+	CloseHandle(snapshot);
+	return running;
 }
 
 // 结束一款教室之前先处理它的守护。
@@ -2662,15 +3469,30 @@ int TrainerWorkerInternal::SweepEduCompanions(DWORD rootPid, const std::wstring&
 // 红蜘蛛这类产品有服务或守护进程盯着：学生端被杀，几秒后又被拉起来，界面上看
 // 就是「点了没反应」。结束那一下能杀的都杀了，之后每 2 秒再看一眼，重新出现的
 // 再收一次，并把父进程写进日志 —— 万一是内核里的东西在拉，这条日志就是线索。
+static std::wstring EduWatchLowerName(const std::wstring& name)
+{
+	std::wstring out = name;
+	for (auto& ch : out)
+		if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+	return out;
+}
+
 void TrainerWorkerInternal::StepEduKillWatch()
 {
 	if (!_EduKillWatchActive) return;
 	const ULONGLONG now = GetTickCount64();
 	if (now >= _EduKillWatchDeadline || now >= _EduKillWatchHardDeadline) {
 		_EduKillWatchActive = false;
+		_EduKillWatchFailStreak.clear();
+		_EduKillWatchServiceMap.clear();
 		currentLogger->LogInfo(L"电子教室盯梢结束，共收了 %d 轮", _EduKillWatchRounds);
 		return;
 	}
+
+	// 同一个名字连续收不掉（多半是 SYSTEM 权限的守护或带保护的进程）就不再每
+	// 2 秒硬碰一次：无权限的系统调用会写日志，停服务还会空等。试两次记一笔
+	// 放弃，剩下的盯梢时间里只做一次进程快照，不再碰它。
+	const int kMaxKillFailStreak = 2;
 
 	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
 	if (snapshot == INVALID_HANDLE_VALUE) return;
@@ -2692,6 +3514,7 @@ void TrainerWorkerInternal::StepEduKillWatch()
 				if (_wcsicmp(entry.szExeFile, name.c_str()) == 0) { isGuard = true; break; }
 		}
 		if (!isHost && !isGuard) continue;
+		if (_EduKillWatchFailStreak[EduWatchLowerName(entry.szExeFile)] >= kMaxKillFailStreak) continue;
 
 		// 学生端同名的程序不少（Student.exe 满地都是），只认落在安装目录里的。
 		// 上游进程名足够特别，只看名字。
@@ -2715,27 +3538,57 @@ void TrainerWorkerInternal::StepEduKillWatch()
 	if (hits.empty()) return;
 
 	++_EduKillWatchRounds;
-	std::map<DWORD, std::wstring> serviceByPid;
-	BuildServicePidMap(&serviceByPid);
-	SC_HANDLE scm = serviceByPid.empty() ? nullptr : OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+	// 服务表整表枚举一次几十毫秒，缓存 15 秒；期间新起的守护 PID 不在表里
+	// 就按普通进程收（挂起 / 杀），不影响结果。
+	if (_EduKillWatchServiceMap.empty() || now - _EduKillWatchServiceMapAt >= 15000) {
+		_EduKillWatchServiceMap.clear();
+		BuildServicePidMap(&_EduKillWatchServiceMap);
+		_EduKillWatchServiceMapAt = now;
+	}
+	std::map<DWORD, std::wstring>& serviceByPid = _EduKillWatchServiceMap;
+	SC_HANDLE scm = serviceByPid.empty() ? nullptr
+		: OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
 
 	// 纯守护一律挂起：杀掉会被 SCM 按恢复策略拉回来，等于陪着它转圈。
 	// 学生端本身还是要结束，它才是用户看到的那层。
-	auto stopOne = [&](DWORD pid, const std::wstring& name, bool suspendOnly) {
+	// 停服务只等 400 毫秒：盯梢跑在界面线程上，等满 3 秒窗口就僵住了。
+	auto stopOne = [&](DWORD pid, const std::wstring& name, bool suspendOnly) -> bool {
 		if (suspendOnly && MSuspendProcessNt(pid, nullptr) == STATUS_SUCCESS) {
 			currentLogger->LogInfo(L"已挂起守护进程 %s [PID %lu]", name.c_str(), pid);
-			return;
+			return true;
 		}
 		auto service = serviceByPid.find(pid);
 		if (service != serviceByPid.end()) {
-			if (scm != nullptr) StopServiceEntry(scm, service->second.c_str());
-			if (IsProcessGone(pid)) return;
-			if (MSuspendProcessNt(pid, nullptr) == STATUS_SUCCESS) return;
+			if (scm != nullptr) StopServiceEntry(scm, service->second.c_str(), 400);
+			if (IsProcessGone(pid)) return true;
+			if (MSuspendProcessNt(pid, nullptr) == STATUS_SUCCESS) return true;
 		}
-		KillProcess(pid, true);
-		currentLogger->LogInfo(L"已再次结束电子教室 %s [PID %lu]", name.c_str(), pid);
+		if (KillProcess(pid, true) || IsProcessGone(pid)) {
+			currentLogger->LogInfo(L"已再次结束电子教室 %s [PID %lu]", name.c_str(), pid);
+			return true;
+		}
+		return false;
 	};
 
+	// 成功一次就把这个的失败计数清掉；连续失败到上限后不再碰它。
+	auto attempt = [&](DWORD pid, const std::wstring& name, bool suspendOnly) -> bool {
+		const std::wstring key = EduWatchLowerName(name);
+		auto streak = _EduKillWatchFailStreak.find(key);
+		if (streak != _EduKillWatchFailStreak.end() && streak->second >= kMaxKillFailStreak)
+			return false;
+		if (stopOne(pid, name, suspendOnly)) {
+			_EduKillWatchFailStreak.erase(key);
+			return true;
+		}
+		const int failures = ++_EduKillWatchFailStreak[key];
+		currentLogger->LogWarn(L"电子教室 %s [PID %lu] 收不掉（%d/%d 次，多半是无权限的受保护进程）",
+			name.c_str(), pid, failures, kMaxKillFailStreak);
+		if (failures >= kMaxKillFailStreak)
+			currentLogger->LogWarn(L"[盯梢] %s 连续收不掉，这次盯梢不再重试它", name.c_str());
+		return false;
+	};
+
+	int progress = 0;
 	for (const auto& hit : hits) {
 		std::wstring parentPath;
 		if (hit.parent > 4) QueryProcessImagePath(hit.parent, &parentPath);
@@ -2754,13 +3607,15 @@ void TrainerWorkerInternal::StepEduKillWatch()
 			for (const auto& name : _EduKillWatchHosts)
 				if (_wcsicmp(parentName.c_str(), name.c_str()) == 0) { parentGuardOnly = false; break; }
 			currentLogger->LogWarn(L"结束它的上游 %s [PID %lu]", parentName.c_str(), hit.parent);
-			stopOne(hit.parent, parentName, parentGuardOnly);
+			if (attempt(hit.parent, parentName, parentGuardOnly)) ++progress;
 		}
-		stopOne(hit.pid, hit.name, hit.guardOnly);
+		if (attempt(hit.pid, hit.name, hit.guardOnly)) ++progress;
 	}
 
 	if (scm != nullptr) CloseServiceHandle(scm);
-	EduKillWatchExtend();
+	// 只有真的收掉 / 挂起了才续命。全是失败的一轮不续，90 秒窗口到点自己
+	// 停，不会像以前那样每轮续 30 秒、一直拖到 8 分钟硬上限。
+	if (progress > 0) EduKillWatchExtend();
 }
 
 // 还在往外冒就多看一会儿，但总量封顶，别让界面线程一直陪着。
@@ -2776,6 +3631,21 @@ void TrainerWorkerInternal::EduKillWatchExtend()
 // 宿主：产品表里认得的学生端都要收拾，连它的同目录进程和上游一起。
 // product 给具体产品名时只动那一款，界面的选择框按名字逐个调。
 int TrainerWorkerInternal::KillEduHosts(LPCWSTR product)
+{
+	const std::wstring copy = product ? product : L"";
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this, copy] {
+			KillEduHostsLive(copy.empty() ? nullptr : copy.c_str());
+			PublishSnapshot();
+		});
+		return 0;
+	}
+	const int killed = KillEduHostsLive(product);
+	PublishSnapshot();
+	return killed;
+}
+
+int TrainerWorkerInternal::KillEduHostsLive(LPCWSTR product)
 {
 	const bool all = (product == nullptr || product[0] == L'\0');
 
@@ -2806,7 +3676,7 @@ int TrainerWorkerInternal::KillEduHosts(LPCWSTR product)
 	// 但只对真的在跑的那几款动手 —— 结束极域时不该顺带把别家的守护挂起。
 	for (int i = 0; i < kEduProductCount; ++i) {
 		if (!all && _wcsicmp(kEduProducts[i].name, product) != 0) continue;
-		if (!AnyProductHostRunning(kEduProducts[i]) && GetEduHostCountOf(kEduProducts[i].name) <= 0)
+		if (!AnyProductHostRunning(kEduProducts[i]) && GetEduHostCountOfLive(kEduProducts[i].name) <= 0)
 			continue;
 		StopEduGuards(kEduProducts[i]);
 	}
@@ -2849,6 +3719,9 @@ int TrainerWorkerInternal::KillEduHosts(LPCWSTR product)
 	}
 
 	const ULONGLONG now = GetTickCount64();
+	_EduKillWatchFailStreak.clear();
+	_EduKillWatchServiceMap.clear();
+	_EduKillWatchServiceMapAt = 0;
 	_EduKillWatchDeadline = now + 90000;
 	_EduKillWatchHardDeadline = now + 8 * 60 * 1000;
 	_EduKillWatchActive = true;
@@ -2893,6 +3766,19 @@ int TrainerWorkerInternal::KillEduHosts(LPCWSTR product)
 int TrainerWorkerInternal::GetEduHostCountOf(LPCWSTR product)
 {
 	const bool all = (product == nullptr || product[0] == L'\0');
+	std::lock_guard<std::mutex> lock(_snapMutex);
+	int count = 0;
+	for (const auto& item : _snap.customInjected) {
+		if (item.product.empty()) continue;
+		if (!all && _wcsicmp(item.product.c_str(), product) != 0) continue;
+		++count;
+	}
+	return count;
+}
+
+int TrainerWorkerInternal::GetEduHostCountOfLive(LPCWSTR product)
+{
+	const bool all = (product == nullptr || product[0] == L'\0');
 	int count = 0;
 	for (const auto& item : _CustomInjected) {
 		if (item.product.empty()) continue;
@@ -2915,6 +3801,23 @@ bool TrainerWorkerInternal::IsEduProductRunning(LPCWSTR product)
 	if (AnyProductHostRunning(*item)) return true;
 	// 进程名或目录对不上产品表（用户装了别的版本、绿色版解压到别处）时，
 	// 注入记录是唯一线索，但那条记录的 PID 得还活着才算。
+	std::vector<CustomInjectedProcess> injected;
+	{
+		std::lock_guard<std::mutex> lock(_snapMutex);
+		injected = _snap.customInjected;
+	}
+	for (const auto& host : injected) {
+		if (host.product.empty() || _wcsicmp(host.product.c_str(), product) != 0) continue;
+		if (!IsProcessGone(host.pid)) return true;
+	}
+	return false;
+}
+
+bool TrainerWorkerInternal::IsEduProductRunningLive(LPCWSTR product)
+{
+	const EduProduct* item = FindEduProduct(product);
+	if (item == nullptr) return false;
+	if (AnyProductHostRunning(*item)) return true;
 	for (const auto& host : _CustomInjected) {
 		if (host.product.empty() || _wcsicmp(host.product.c_str(), product) != 0) continue;
 		if (!IsProcessGone(host.pid)) return true;
@@ -2941,7 +3844,9 @@ bool TrainerWorkerInternal::IsStudentMainRunningNow()
 		if (!QueryProcessImagePath(entry.th32ProcessID, &path)) continue;
 		const size_t slash = path.find_last_of(L"\\/");
 		if (slash == std::wstring::npos || slash < 3) continue;
-		if (!PathFileExistsW((path.substr(0, slash) + L"\\LibTDMaster.dll").c_str())) continue;
+		const std::wstring dir = path.substr(0, slash);
+		if (!PathFileExistsW((dir + L"\\LibTDMaster.dll").c_str()) && !IsJiYuVendorText(dir.c_str()))
+			continue;
 		running = true;
 		break;
 	}
@@ -2954,7 +3859,7 @@ std::wstring TrainerWorkerInternal::GetEduPendingSummary()
 	std::wstring text;
 	int products = 0;
 	for (int i = 0; i < kEduProductCount; ++i) {
-		if (GetEduHostCountOf(kEduProducts[i].name) > 0) continue;  // 已接管的走另一档
+		if (GetEduHostCountOfLive(kEduProducts[i].name) > 0) continue;  // 已接管的走另一档
 		// 用户点过「结束」的：进程在跑也不算「待接管」，它正被反复收掉。
 		if (_UserStopProducts.find(kEduProducts[i].name) != _UserStopProducts.end()) continue;
 		if (!AnyProductHostRunning(kEduProducts[i])) continue;
@@ -2965,11 +3870,131 @@ std::wstring TrainerWorkerInternal::GetEduPendingSummary()
 	return text;
 }
 
+// 冷识别扫描。启动时立刻跑一次，之后每 60 秒刷新：装了新教室、卸载、或者
+// 路径变了都能跟上。旧条目先校验文件还在，安装被删掉的会被移出。
+void TrainerWorkerInternal::RunEduInstalledScan()
+{
+	const ULONGLONG now = GetTickCount64();
+	if (_LastEduInstalledScan != 0 && now - _LastEduInstalledScan < 60 * 1000) return;
+	const bool first = (_LastEduInstalledScan == 0);
+	_LastEduInstalledScan = now;
+
+	std::map<std::wstring, std::wstring> found;
+	for (const auto& kv : _EduInstalledPaths) {
+		if (PathFileExistsW(kv.second.c_str())) found[kv.first] = kv.second;
+	}
+
+	ScanEduInstalledFromUninstall(&found);
+	ScanEduInstalledFromServices(&found);
+	ScanEduInstalledFromDirs(&found);
+
+	const bool changed = (found != _EduInstalledPaths);
+	if (changed) {
+		for (const auto& kv : found) {
+			auto old = _EduInstalledPaths.find(kv.first);
+			if (old == _EduInstalledPaths.end() || old->second != kv.second)
+				currentLogger->Log(L"[冷识别] 已安装 %s：%s", kv.first.c_str(), kv.second.c_str());
+		}
+		for (const auto& kv : _EduInstalledPaths) {
+			if (found.find(kv.first) == found.end())
+				currentLogger->Log(L"[冷识别] 已移除 %s", kv.first.c_str());
+		}
+		_EduInstalledPaths = found;
+		_EduInstalledSummary = GetEduInstalledSummaryLive();
+		NotifyEduHosts();
+	}
+	else if (first) {
+		_EduInstalledSummary = GetEduInstalledSummaryLive();
+		std::wstring names;
+		for (const auto& kv : _EduInstalledPaths) {
+			if (!names.empty()) names += L"、";
+			names += kv.first;
+		}
+		if (names.empty()) currentLogger->Log(L"[冷识别] 未识别到其他已安装的电子教室");
+		else currentLogger->Log(L"[冷识别] 已安装：%s", names.c_str());
+	}
+}
+
+std::wstring TrainerWorkerInternal::GetEduInstalledPath(LPCWSTR product)
+{
+	if (product == nullptr || product[0] == L'\0') return L"";
+	std::lock_guard<std::mutex> lock(_snapMutex);
+	for (const auto& kv : _snap.eduInstalledPaths)
+		if (_wcsicmp(kv.first.c_str(), product) == 0) return kv.second;
+	return L"";
+}
+
+std::wstring TrainerWorkerInternal::GetEduInstalledPathLive(LPCWSTR product)
+{
+	if (product == nullptr || product[0] == L'\0') return L"";
+	for (const auto& kv : _EduInstalledPaths)
+		if (_wcsicmp(kv.first.c_str(), product) == 0) return kv.second;
+	return L"";
+}
+
+// 「已安装但没在跑」的教室：冷识别到了路径，但既没有受控宿主、进程也不在。
+// 正在跑但还没接管的由 GetEduPendingSummary 报，两边不重复。
+std::wstring TrainerWorkerInternal::GetEduInstalledSummary()
+{
+	std::map<std::wstring, std::wstring> installedPaths;
+	std::map<std::wstring, int> hostCounts;
+	std::set<std::wstring> stoppedProducts;
+	{
+		std::lock_guard<std::mutex> lock(_snapMutex);
+		installedPaths = _snap.eduInstalledPaths;
+		hostCounts = _snap.eduHostCounts;
+		stoppedProducts = _snap.userStopProducts;
+	}
+	std::wstring text;
+	for (int i = 0; i < kEduProductCount; ++i) {
+		const EduProduct& item = kEduProducts[i];
+		bool installed = false;
+		for (const auto& kv : installedPaths)
+			if (_wcsicmp(kv.first.c_str(), item.name) == 0 && !kv.second.empty()) { installed = true; break; }
+		if (!installed) continue;
+		bool hostControlled = false;
+		for (const auto& kv : hostCounts)
+			if (_wcsicmp(kv.first.c_str(), item.name) == 0 && kv.second > 0) { hostControlled = true; break; }
+		if (hostControlled) continue;
+		if (AnyProductHostRunning(item)) continue;
+		if (stoppedProducts.find(item.name) != stoppedProducts.end()) continue;
+		if (!text.empty()) text += L"、";
+		text += item.name;
+	}
+	return text;
+}
+
+std::wstring TrainerWorkerInternal::GetEduInstalledSummaryLive()
+{
+	std::wstring text;
+	for (int i = 0; i < kEduProductCount; ++i) {
+		const EduProduct& item = kEduProducts[i];
+		if (GetEduInstalledPathLive(item.name).empty()) continue;
+		if (GetEduHostCountOfLive(item.name) > 0) continue;
+		if (AnyProductHostRunning(item)) continue;
+		if (_UserStopProducts.find(item.name) != _UserStopProducts.end()) continue;
+		if (!text.empty()) text += L"、";
+		text += item.name;
+	}
+	return text;
+}
+
 // 菜单里要不要给「启动」这一条，看这里。判据要便宜：菜单是一次点击里现拼的。
 bool TrainerWorkerInternal::CanStartEduHost(LPCWSTR product)
 {
 	if (product == nullptr || product[0] == L'\0') return false;
-	if (GetEduHostCountOf(product) > 0) return false;
+	// 判据全部读快照，避免在菜单拼装时和后台线程抢状态。
+	std::map<std::wstring, int> hostCounts;
+	std::map<std::wstring, std::wstring> launchPaths;
+	std::map<std::wstring, std::wstring> installedPaths;
+	{
+		std::lock_guard<std::mutex> lock(_snapMutex);
+		hostCounts = _snap.eduHostCounts;
+		launchPaths = _snap.eduLaunchPaths;
+		installedPaths = _snap.eduInstalledPaths;
+	}
+	for (const auto& kv : hostCounts)
+		if (_wcsicmp(kv.first.c_str(), product) == 0 && kv.second > 0) return false;
 
 	for (int i = 0; i < kEduProductCount; ++i) {
 		const EduProduct& item = kEduProducts[i];
@@ -2977,7 +4002,11 @@ bool TrainerWorkerInternal::CanStartEduHost(LPCWSTR product)
 		// 学生端已经有进程在跑（只是还没被接管），那不叫「可以启动」。
 		if (AnyProductHostRunning(item)) return false;
 		// 本轮注入过、后来被结束掉的：路径还留着，一定能拉起来。
-		if (_EduLaunchPaths.find(product) != _EduLaunchPaths.end()) return true;
+		for (const auto& kv : launchPaths)
+			if (_wcsicmp(kv.first.c_str(), product) == 0 && !kv.second.empty()) return true;
+		// 冷识别到了安装位置（装了没跑）：同样可以按路径直接拉起来。
+		for (const auto& kv : installedPaths)
+			if (_wcsicmp(kv.first.c_str(), product) == 0 && !kv.second.empty()) return true;
 		// 守护进程还挂在内存里（多半是我们自己挂起的），恢复它就能连锁拉起学生端。
 		for (int g = 0; g < item.guardCount; ++g) {
 			std::vector<DWORD> pids;
@@ -2988,7 +4017,42 @@ bool TrainerWorkerInternal::CanStartEduHost(LPCWSTR product)
 	return false;
 }
 
+bool TrainerWorkerInternal::CanStartEduHostLive(LPCWSTR product)
+{
+	if (product == nullptr || product[0] == L'\0') return false;
+	if (GetEduHostCountOfLive(product) > 0) return false;
+
+	for (int i = 0; i < kEduProductCount; ++i) {
+		const EduProduct& item = kEduProducts[i];
+		if (_wcsicmp(item.name, product) != 0) continue;
+		if (AnyProductHostRunning(item)) return false;
+		if (_EduLaunchPaths.find(product) != _EduLaunchPaths.end()) return true;
+		if (!GetEduInstalledPathLive(product).empty()) return true;
+		for (int g = 0; g < item.guardCount; ++g) {
+			std::vector<DWORD> pids;
+			CollectProcessIdsByName(item.guards[g].exe, &pids);
+			if (!pids.empty()) return true;
+		}
+	}
+	return false;
+}
+
 bool TrainerWorkerInternal::StartEduHost(LPCWSTR product)
+{
+	const std::wstring copy = product ? product : L"";
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this, copy] {
+			StartEduHostLive(copy.empty() ? nullptr : copy.c_str());
+			PublishSnapshot();
+		});
+		return false;
+	}
+	const bool acted = StartEduHostLive(product);
+	PublishSnapshot();
+	return acted;
+}
+
+bool TrainerWorkerInternal::StartEduHostLive(LPCWSTR product)
 {
 	const bool all = (product == nullptr || product[0] == L'\0');
 
@@ -3001,6 +4065,8 @@ bool TrainerWorkerInternal::StartEduHost(LPCWSTR product)
 		_EduKillWatchHosts.clear();
 		_EduKillWatchGuards.clear();
 		_EduKillWatchDirectories.clear();
+		_EduKillWatchFailStreak.clear();
+		_EduKillWatchServiceMap.clear();
 		currentLogger->LogInfo(L"已停止电子教室盯梢（要求启动）");
 	}
 
@@ -3008,7 +4074,7 @@ bool TrainerWorkerInternal::StartEduHost(LPCWSTR product)
 	for (int i = 0; i < kEduProductCount; ++i) {
 		const EduProduct& item = kEduProducts[i];
 		if (!all && _wcsicmp(item.name, product) != 0) continue;
-		if (IsEduProductRunning(item.name)) {
+		if (IsEduProductRunningLive(item.name)) {
 			currentLogger->LogInfo(L"[%s] 已经在运行，不需要启动", item.name);
 			continue;
 		}
@@ -3054,17 +4120,22 @@ bool TrainerWorkerInternal::StartEduHost(LPCWSTR product)
 
 		// 服务没起、守护进程也没有，才按记下的路径自己拉一个：
 		// 联想传奇这种没有服务、守护进程又被结束掉的，只剩这一条路。
+		// 没记下路径（从没注入过）就退回冷识别到的安装位置：装了没跑也能启动。
+		std::wstring launchPath;
 		auto saved = _EduLaunchPaths.find(item.name);
-		if (saved == _EduLaunchPaths.end() || saved->second.empty()) {
+		if (saved != _EduLaunchPaths.end() && !saved->second.empty()) launchPath = saved->second;
+		else launchPath = GetEduInstalledPathLive(item.name);
+		if (launchPath.empty()) {
 			currentLogger->LogWarn(L"[%s] 没有在运行，也没记下它装在哪，无法启动", item.name);
 			continue;
 		}
-		if (SysHlp::RunApplication(saved->second.c_str(), NULL)) {
-			currentLogger->LogInfo(L"已启动电子教室 %s（%s）", item.name, saved->second.c_str());
+		if (SysHlp::RunApplication(launchPath.c_str(), NULL)) {
+			_EduLaunchPaths[item.name] = launchPath;
+			currentLogger->LogInfo(L"已启动电子教室 %s（%s）", item.name, launchPath.c_str());
 			acted = true;
 		}
 		else {
-			currentLogger->LogWarn(L"启动电子教室 %s 失败：%s", item.name, saved->second.c_str());
+			currentLogger->LogWarn(L"启动电子教室 %s 失败：%s", item.name, launchPath.c_str());
 		}
 	}
 
@@ -3078,6 +4149,20 @@ bool TrainerWorkerInternal::StartEduHost(LPCWSTR product)
 }
 
 void TrainerWorkerInternal::SetEduStopped(LPCWSTR product, bool stopped)
+{
+	const std::wstring copy = product ? product : L"";
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this, copy, stopped] {
+			SetEduStoppedLive(copy.empty() ? nullptr : copy.c_str(), stopped);
+			PublishSnapshot();
+		});
+		return;
+	}
+	SetEduStoppedLive(product, stopped);
+	PublishSnapshot();
+}
+
+void TrainerWorkerInternal::SetEduStoppedLive(LPCWSTR product, bool stopped)
 {
 	const bool all = (product == nullptr || product[0] == L'\0');
 	const bool jiYu = all || _wcsicmp(product, kJiYuProductName) == 0;
@@ -3118,6 +4203,15 @@ void TrainerWorkerInternal::SetEduStopped(LPCWSTR product, bool stopped)
 
 bool TrainerWorkerInternal::IsEduStopped(LPCWSTR product)
 {
+	std::lock_guard<std::mutex> lock(_snapMutex);
+	if (product == nullptr || product[0] == L'\0')
+		return _snap.userStopJiYu || !_snap.userStopProducts.empty();
+	if (_wcsicmp(product, kJiYuProductName) == 0) return _snap.userStopJiYu;
+	return _snap.userStopProducts.find(product) != _snap.userStopProducts.end();
+}
+
+bool TrainerWorkerInternal::IsEduStoppedLive(LPCWSTR product)
+{
 	if (product == nullptr || product[0] == L'\0')
 		return _UserStopJiYu || !_UserStopProducts.empty();
 	if (_wcsicmp(product, kJiYuProductName) == 0) return _UserStopJiYu;
@@ -3126,8 +4220,21 @@ bool TrainerWorkerInternal::IsEduStopped(LPCWSTR product)
 
 void TrainerWorkerInternal::SetEduCompatAutoInject(bool enabled)
 {
-	if (_EduCompatEnabled == enabled) return;
-	_EduCompatEnabled = enabled;
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this, enabled] {
+			SetEduCompatAutoInjectLive(enabled);
+			PublishSnapshot();
+		});
+		return;
+	}
+	SetEduCompatAutoInjectLive(enabled);
+	PublishSnapshot();
+}
+
+void TrainerWorkerInternal::SetEduCompatAutoInjectLive(bool enabled)
+{
+	if (_EduCompatEnabled.load() == enabled) return;
+	_EduCompatEnabled.store(enabled);
 	// 下次定时器一响就生效，不用等满 10 秒的扫描间隔。
 	_LastEduCompatScan = 0;
 	// 关掉时把失败记录清空：重新打开后应该立刻重试，而不是接着压 10 分钟。
@@ -3139,22 +4246,35 @@ void TrainerWorkerInternal::SetEduCompatAutoInject(bool enabled)
 		_UserStopProducts.clear();
 		_LastEduStopLog.clear();
 	}
-	currentLogger->LogInfo(L"EduCompat autoInject=%d（界面切换）", _EduCompatEnabled ? 1 : 0);
+	currentLogger->LogInfo(L"EduCompat autoInject=%d（界面切换）", _EduCompatEnabled.load() ? 1 : 0);
 }
 
 void TrainerWorkerInternal::NotifyEduHosts()
 {
+	PublishSnapshot();
 	if (!_Callback) return;
-	std::wstring summary = GetEduHostSummary();
+	std::wstring summary = GetEduHostSummaryLive();
 	// 还没接管、但进程已经在跑的产品也报给界面：那个数（count）仍是 0，
 	// 界面靠 summary 非空认出「待接管」，不然卡片会写「未运行」。
 	if (summary.empty()) summary = GetEduPendingSummary();
-	_Callback->OnUpdateEduHosts(GetEduHostCount(), summary.c_str());
+	// 已安装但没在运行的教室（冷识别）单独一列报给界面，措辞和「在运行」分开。
+	const std::wstring installed = GetEduInstalledSummaryLive();
+	_EduInstalledSummary = installed;
+	_Callback->OnUpdateEduHosts(GetEduHostCountLive(), summary.c_str(), installed.c_str());
 	// 标题里要报产品名，注入成功当刻就刷新一次，别等下一轮 PID 重置。
 	UpdateState();
 }
 
 void TrainerWorkerInternal::SyncCustomHosts()
+{
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this] { SyncCustomHostsLive(); });
+		return;
+	}
+	SyncCustomHostsLive();
+}
+
+void TrainerWorkerInternal::SyncCustomHostsLive()
 {
 	// 注入实例的窗口标题和极域不同，FindWindow 那套命令到不了它们，
 	// 只能靠这条广播。对端收到 reset 会重读 ini 并补装/拆掉钩子。
@@ -3163,9 +4283,110 @@ void TrainerWorkerInternal::SyncCustomHosts()
 		currentLogger->LogInfo(L"已向 %d 个电子教室宿主同步显示设置", hosts);
 }
 
+void TrainerWorkerInternal::ReportUiMessage(LPCWSTR text)
+{
+	if (_Callback) _Callback->OnSimpleMessageCallback(text ? text : L"");
+}
+
+// 「结束电子教室」：原先是界面线程上照着 SendMessage 的返回值现算提示，
+// 现在整段挪到后台线程（Kill/清扫/盯梢都很慢），提示统一走回调弹出。
+// product 为空 = 全部（含极域），kJiYuProductName = 只结束极域，其余按产品名。
+void TrainerWorkerInternal::RequestEndEdu(LPCWSTR product)
+{
+	const std::wstring name = product ? product : L"";
+	Dispatch([this, name] {
+		const bool all = name.empty();
+		const bool jiYuOnly = !all && _wcsicmp(name.c_str(), kJiYuProductName) == 0;
+		if (all) {
+			bool any = false;
+			bool lingering = false;
+			if (_StudentMainPid.load() > 4 && KillLive(false)) any = true;
+			if (KillEduHostsLive(nullptr) > 0) any = true;
+			if (_StudentMainPid.load() > 4) lingering = true;
+			for (int i = 0; i < kEduProductCount && !lingering; ++i)
+				if (IsEduProductRunningLive(kEduProducts[i].name)) lingering = true;
+			if (!lingering) SetEduStoppedLive(nullptr, true);
+			PublishSnapshot();
+			if (lingering) ReportUiMessage(L"已结束电子教室，剩下的宿主陆续收尾");
+			else if (any) ReportUiMessage(L"已结束电子教室，不会再自动接管");
+			else ReportUiMessage(L"没有可以结束的电子教室");
+			return;
+		}
+		if (jiYuOnly) {
+			if (_StudentMainPid.load() <= 4) {
+				if (!IsEduStoppedLive(kJiYuProductName)) ReportUiMessage(L"没有检测到正在运行的极域电子教室");
+				return;
+			}
+			const bool killed = KillLive(false);
+			if (killed) SetEduStoppedLive(kJiYuProductName, true);
+			PublishSnapshot();
+			ReportUiMessage(killed ? L"已结束极域电子教室，不会再自动接管" : L"结束极域电子教室失败，详见日志");
+			return;
+		}
+		const int killed = KillEduHostsLive(name.c_str());
+		const bool alive = IsEduProductRunningLive(name.c_str());
+		if (!alive) SetEduStoppedLive(name.c_str(), true);
+		PublishSnapshot();
+		std::wstring tip;
+		if (alive) tip = L"结束" + name + L"失败，进程还在，详见日志";
+		else if (killed > 0) tip = L"已结束" + name + L"，不会再自动接管";
+		else tip = L"已结束" + name;
+		ReportUiMessage(tip.c_str());
+	});
+}
+
+// 「启动电子教室」：和结束一样挪到后台，提示走回调。
+void TrainerWorkerInternal::RequestStartEdu(LPCWSTR product)
+{
+	const std::wstring name = product ? product : L"";
+	Dispatch([this, name] {
+		if (name.empty()) return;
+		if (_wcsicmp(name.c_str(), kJiYuProductName) == 0) {
+			const bool stopped = IsEduStoppedLive(kJiYuProductName);
+			if (!stopped && _StudentMainPid.load() > 4) {
+				ReportUiMessage(L"极域电子教室已经在运行");
+				return;
+			}
+			SetEduStoppedLive(kJiYuProductName, false);
+			if (_StudentMainPid.load() > 4) {
+				PublishSnapshot();
+				ReportUiMessage(L"已恢复自动接管，稍后会重新连接");
+				return;
+			}
+			const bool started = RerunLive(false);
+			PublishSnapshot();
+			ReportUiMessage(started ? L"已启动，稍后会自动接管" : L"无法启动电子教室，详见日志");
+			return;
+		}
+		const bool alreadyRunning = IsEduProductRunningLive(name.c_str());
+		SetEduStoppedLive(name.c_str(), false);
+		const bool started = StartEduHostLive(name.c_str());
+		PublishSnapshot();
+		std::wstring tip;
+		if (started) tip = L"已启动" + name + L"，稍后会自动接管";
+		else if (alreadyRunning) tip = L"已恢复自动接管" + name;
+		else tip = L"无法启动" + name;
+		ReportUiMessage(tip.c_str());
+	});
+}
+
+void TrainerWorkerInternal::RequestCustomInject(DWORD pid, bool unload)
+{
+	Dispatch([this, pid, unload] {
+		const std::wstring target = std::to_wstring(pid);
+		std::wstring status;
+		const bool ok = unload
+			? UninjectCustomProcessLive(target.c_str(), &status)
+			: InjectCustomProcessLive(target.c_str(), &status);
+		PublishSnapshot();
+		if (_Callback) _Callback->OnCustomInjectResult(pid, unload, ok, status.c_str());
+	});
+}
+
 bool TrainerWorkerInternal::IsCustomInjected(DWORD pid)
 {
-	for (const auto& item : _CustomInjected)
+	std::lock_guard<std::mutex> lock(_snapMutex);
+	for (const auto& item : _snap.customInjected)
 		if (item.pid == pid) return true;
 	return false;
 }
@@ -3221,7 +4442,7 @@ bool TrainerWorkerInternal::UnLoadAllVirus()
 	if (_StudentMainPid > 4) {
 		reason.clear();
 		if (!RemoteInvokeVUnloadAll(_StudentMainPid, hooksDll, hooksModule.c_str(), &reason))
-			currentLogger->LogWarn(L"跳过卸载 StudentMain pid=%lu reason=%s", _StudentMainPid, reason.c_str());
+			currentLogger->LogWarn(L"跳过卸载 StudentMain pid=%lu reason=%s", _StudentMainPid.load(), reason.c_str());
 		else if (UnInjectDll(_StudentMainPid, hooksModule.c_str()))
 			currentLogger->Log(L"已强制卸载 StudentMain 病毒");
 	}
@@ -3239,6 +4460,13 @@ bool TrainerWorkerInternal::UnLoadJiYuProtectDriver()
 
 bool TrainerWorkerInternal::SwitchFakeFull()
 {
+	if (_bgThreadAlive.load() && !OnBgThread()) {
+		Dispatch([this] {
+			SwitchFakeFull();
+			PublishSnapshot();
+		});
+		return false;
+	}
 	if (_FakeFull) { 
 		_FakeFull = false; 
 		SendMessageToVirus(L"hk:fkfull:false");

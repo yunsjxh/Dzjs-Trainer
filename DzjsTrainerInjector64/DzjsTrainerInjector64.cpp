@@ -42,18 +42,25 @@ const wchar_t* FileNamePart(const wchar_t* path)
 
 HMODULE FindRemoteModule(DWORD pid, const wchar_t* moduleName)
 {
-	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
-	if (snapshot == INVALID_HANDLE_VALUE) return nullptr;
-	MODULEENTRY32W entry = {};
-	entry.dwSize = sizeof(entry);
-	HMODULE result = nullptr;
-	if (Module32FirstW(snapshot, &entry)) {
-		do {
-			if (_wcsicmp(entry.szModule, moduleName) == 0) { result = entry.hModule; break; }
-		} while (Module32NextW(snapshot, &entry));
+	// 刚由远程 LoadLibrary 挂上的模块，PEB 模块链偶尔还没稳定下来（Toolhelp
+	// 会返回 ERROR_BAD_LENGTH 或第一项就失败）。一次拿不到就当成「没加载」，
+	// 会把成功的注入报成 ERROR_DLL_INIT_FAILED；这里重试几次再下结论。
+	for (int attempt = 0; attempt < 10; ++attempt) {
+		if (attempt > 0) Sleep(30);
+		HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+		if (snapshot == INVALID_HANDLE_VALUE) continue;
+		MODULEENTRY32W entry = {};
+		entry.dwSize = sizeof(entry);
+		HMODULE result = nullptr;
+		if (Module32FirstW(snapshot, &entry)) {
+			do {
+				if (_wcsicmp(entry.szModule, moduleName) == 0) { result = entry.hModule; break; }
+			} while (Module32NextW(snapshot, &entry));
+		}
+		CloseHandle(snapshot);
+		if (result) return result;
 	}
-	CloseHandle(snapshot);
-	return result;
+	return nullptr;
 }
 
 // 用 DONT_RESOLVE_DLL_REFERENCES 把 DLL 当数据映射进来：不执行 DllMain、

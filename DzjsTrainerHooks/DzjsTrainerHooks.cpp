@@ -58,7 +58,7 @@
 // 构建标记只在这里写一次：debug 日志和崩溃报告都取它。
 // 以前两处各写一份，改日志那行忘了改报告那行，结果新构建崩出来的报告
 // 顶着旧版本号，白查一轮「到底跑的是哪个 DLL」。
-static const wchar_t kBuildTag[] = L"20261213-qtresize";
+static const wchar_t kBuildTag[] = L"20261220-weeback";
 
 // 窗口那边（GuardWindow.cpp）也要在日志里带构建标记：debug 日志一旦被截断，
 // 加载时打的那一行 `hooks build=` 就没了，光看别的标记判断不出跑的是哪一版。
@@ -248,6 +248,7 @@ fnSetWindowLongPtrW faSetWindowLongPtrW = NULL;
 fnShowWindow faShowWindow = NULL;
 fnShowWindowAsync faShowWindowAsync = NULL;
 fnEnableWindow faEnableWindow = NULL;
+fnSetCapture faSetCapture = NULL;
 fnShowCursor faShowCursor = NULL;
 fnClipCursor faClipCursor = NULL;
 fnSetCursorPos faSetCursorPos = NULL;
@@ -259,6 +260,8 @@ fnNtUserSetCursorPos faNtUserSetCursorPos = NULL;
 fnNtUserBlockInput faNtUserBlockInput = NULL;
 fnNtUserSetCursor faNtUserSetCursor = NULL;
 fnExitWindowsEx faExitWindowsEx = NULL;
+fnInitiateShutdownW faInitiateShutdownW = NULL;
+fnInitiateShutdownA faInitiateShutdownA = NULL;
 fnInitiateSystemShutdownExW faInitiateSystemShutdownExW = NULL;
 fnInitiateSystemShutdownExA faInitiateSystemShutdownExA = NULL;
 fnInitiateSystemShutdownW faInitiateSystemShutdownW = NULL;
@@ -358,7 +361,7 @@ void VMarkLoadFinished()
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevExceptionFilter = NULL;
 static bool g_exceptionFilterSet = false;
 // 崩溃时把「最后进过的几个钩子」也写进主日志。出事时用户手上常常只有
-// DzjsTrainerHooks-debug.log，crash.log 留在被注入的机器上没拷回来。
+// DzjsTrainerHooks-debug.log，crash 日志留在被注入的机器上没拷回来。
 static void VCrashMirrorHooks();
 
 static LONG WINAPI VTrainerUnhandledException(EXCEPTION_POINTERS* info)
@@ -611,8 +614,12 @@ BOOL hk64 = 0;
 BOOL hk65 = 0;
 // hk68：EnableWindow（shell 被设成不可用的那一半）。66/67 被窗口化的 DIB 贴图占了。
 BOOL hk68 = 0;
+// hk69：SetCapture（窗口化后禁止宿主把鼠标捕获抓回去）。
+BOOL hk69 = 0;
 // hk66/hk67：自绘广播窗口的 DIB 贴图，只在强制窗口化时装。
 BOOL hk66 = 0, hk67 = 0;
+// hk70/hk71：InitiateShutdownW/A（Veyon 电源控制真正调用的入口，见 GuardProcess）。
+BOOL hk70 = 0, hk71 = 0;
 
 volatile LONG jpegHookAttempted = 0;
 volatile LONG jpegHookLogPending = 0;
@@ -634,9 +641,47 @@ volatile LONG watchdogRunning = 0;
 SRWLOCK handleMsgLock = SRWLOCK_INIT;
 WCHAR debugLogPath[MAX_PATH] = { 0 };
 
-struct SendMessageBackContext
+// 注入端的所有诊断文件（debug / crash）统一落在 DLL 所在目录的 logs 子目录，
+// 和主程序的运行日志、崩溃转储放在同一个文件夹，反馈上报只需扫这一个目录。
+// 目录建不出来（只读介质、权限受限）时退回 DLL 旁边，至少别把现场丢掉。
+static void VResolveLogFilePath(WCHAR* outPath, size_t outCount, const wchar_t* fileName)
 {
-	HWND senderWindow;
+	if (!outPath || outCount == 0) return;
+	WCHAR modulePath[MAX_PATH] = { 0 };
+	if (!GetModuleFileNameW(hInst, modulePath, MAX_PATH) || modulePath[0] == L'\0')
+	{
+		_snwprintf_s(outPath, outCount, _TRUNCATE, L"%s", fileName);
+		return;
+	}
+	WCHAR* slash = wcsrchr(modulePath, L'\\');
+	if (!slash)
+	{
+		_snwprintf_s(outPath, outCount, _TRUNCATE, L"%s", fileName);
+		return;
+	}
+	*slash = L'\0';
+	WCHAR logDir[MAX_PATH] = { 0 };
+	if (_snwprintf_s(logDir, _countof(logDir), _TRUNCATE, L"%s\\logs", modulePath) > 0)
+	{
+		CreateDirectoryW(logDir, NULL);
+		const DWORD attr = GetFileAttributesW(logDir);
+		if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0)
+		{
+			_snwprintf_s(outPath, outCount, _TRUNCATE, L"%s\\%s", logDir, fileName);
+			return;
+		}
+	}
+	_snwprintf_s(outPath, outCount, _TRUNCATE, L"%s\\%s", modulePath, fileName);
+}
+
+// 给 DxgiCapture 这类跨进程要交换的短状态文件用：和日志落同一个 logs 目录。
+void VResolveHookDataFile(WCHAR* outPath, size_t outCount, const wchar_t* fileName)
+{
+	VResolveLogFilePath(outPath, outCount, fileName);
+}
+
+struct SendMessageBackContext
+{	HWND senderWindow;
 	HWND preferredReceiver;
 	std::wstring message;
 };
@@ -667,14 +712,7 @@ void VDebugLog(const wchar_t* str, ...)
 	debugLogGateTick = GetTickCount();
 
 	if (debugLogPath[0] == L'\0')
-	{
-		GetModuleFileNameW(hInst, debugLogPath, MAX_PATH);
-		WCHAR* fileName = wcsrchr(debugLogPath, L'\\');
-		if (fileName)
-			wcscpy_s(fileName + 1, MAX_PATH - (fileName + 1 - debugLogPath), L"DzjsTrainerHooks-debug.log");
-		else
-			wcscpy_s(debugLogPath, L"DzjsTrainerHooks-debug.log");
-	}
+		VResolveLogFilePath(debugLogPath, _countof(debugLogPath), L"DzjsTrainerHooks-debug.log");
 
 	WCHAR message[768] = { 0 };
 	va_list args;
@@ -858,9 +896,9 @@ static void VCrashHookMarks()
 	}
 }
 
-// 同一份「最后几条钩子」精简后写进主日志。crash.log 写在被注入进程的 DLL
-// 旁边，用户报问题时常常只拷回来 DzjsTrainerHooks-debug.log —— 那里面现在
-// 也能看到崩溃前最后经过的是哪几个钩子、在哪个线程上。
+// 同一份「最后几条钩子」精简后写进主日志。crash 日志和 debug 日志都在 DLL
+// 旁的 logs 目录里，用户报问题时常常只拷回来 DzjsTrainerHooks-debug.log ——
+// 那里面现在也能看到崩溃前最后经过的是哪几个钩子、在哪个线程上。
 static void VCrashMirrorHooks()
 {
 	const LONG total = g_hookMarkSeq;
@@ -1111,12 +1149,7 @@ void VRunMain() {
 		// 再拉进来，而崩溃线程可能正握着日志锁）。
 		if (g_crashFile == INVALID_HANDLE_VALUE) {
 			WCHAR crashPath[MAX_PATH] = { 0 };
-			GetModuleFileNameW(hInst, crashPath, MAX_PATH);
-			WCHAR* crashName = wcsrchr(crashPath, L'\\');
-			if (crashName)
-				wcscpy_s(crashName + 1, MAX_PATH - (crashName + 1 - crashPath), L"DzjsTrainerHooks-crash.log");
-			else
-				wcscpy_s(crashPath, L"DzjsTrainerHooks-crash.log");
+			VResolveLogFilePath(crashPath, _countof(crashPath), L"DzjsTrainerHooks-crash.log");
 			g_crashFile = CreateFileW(crashPath, FILE_APPEND_DATA,
 				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_ALWAYS,
 				FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1229,6 +1262,14 @@ DWORD WINAPI VMsgCenterRunThread(LPVOID lpThreadParameter) {
 	VDebugLog(L"VMsgCenterRunThread fakeDesktopWindow=%p lastError=%lu", fakeDesktopWindow, GetLastError());
 	hWndMsgCenter = CreateDialog(hInst, MAKEINTRESOURCE(IDD_MSGCT), desktopWindow, MainWndProc);
 	VDebugLog(L"VMsgCenterRunThread hWndMsgCenter=%p lastError=%lu", hWndMsgCenter, GetLastError());
+	// 这两个窗口是隐藏的消息/假桌面窗口，绝不能接受激活。窗口化宿主（Veyon
+	// LockWidget）改 style/exstyle 丢前台时，win32k 会把同进程最后一个激活过的
+	// 窗口顶上去 —— 正好能落到隐藏的 #32770 身上，之后键盘全进黑洞（锁定后
+	// 「没有焦点、点哪都没反应」）。NOACTIVATE 之后它不再有资格当回退候选。
+	if (fakeDesktopWindow)
+		SetWindowLongW(fakeDesktopWindow, GWL_EXSTYLE, GetWindowLongW(fakeDesktopWindow, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
+	if (hWndMsgCenter)
+		SetWindowLongW(hWndMsgCenter, GWL_EXSTYLE, GetWindowLongW(hWndMsgCenter, GWL_EXSTYLE) | WS_EX_NOACTIVATE);
 
 	hListBoxStatus = GetDlgItem(hWndMsgCenter, IDC_STATUS_LIST);
 
@@ -1255,6 +1296,9 @@ DWORD WINAPI VHookInitializeThread(LPVOID lpThreadParameter) {
 	VOpenFuckDrivers();
 	VDebugLog(L"VHookInitializeThread driver handles opened");
 	VInstallHooks(VirusModeHook);
+	// 注入晚于 LockWidget 构造时：宿主已经打开 \\.\interceptionNN 并设了内核过滤，
+	// 关掉本进程这批句柄才能把物理键鼠放回来（拦截入口本身对已存在的上下文无效）。
+	VReleaseHostInterceptionHandles();
 	// 装完钩子先立刻把宿主动过的那两样抬回来，别等 1.2 秒的巡查。
 	// 注入常常发生在演示已经开始之后（甚至宿主正在收尾），任务栏可能已经处于
 	// 「看得见、点不动」的状态，HID 也可能已经被 SetupAPI 停掉。巡查定时器挂在
@@ -1263,6 +1307,7 @@ DWORD WINAPI VHookInitializeThread(LPVOID lpThreadParameter) {
 	// 这两个函数自己有节流，重复调用无副作用。
 	VUnlockShellUsable();
 	VUnlockDisabledHidDevices();
+	VEnsureHidServiceRunning();
 	VDebugLog(L"VHookInitializeThread hooks installed hk28=%d", hk28);
 	VSendMessageBack(L"hkb:succ", hWndMsgCenter);  // 通用宿主的回传在 VSendMessageBack 内被抑制
 	PostMessage(hWndMsgCenter, WM_HOOK_INITIALIZED, 0, 0);
@@ -3705,6 +3750,7 @@ void VInstallHooks(VirusMode mode) {
 	faShowWindow = (fnShowWindow)GetProcAddress(hUser32, "ShowWindow");
 	faShowWindowAsync = (fnShowWindowAsync)GetProcAddress(hUser32, "ShowWindowAsync");
 	faEnableWindow = (fnEnableWindow)GetProcAddress(hUser32, "EnableWindow");
+	faSetCapture = (fnSetCapture)GetProcAddress(hUser32, "SetCapture");
 	faShowCursor = (fnShowCursor)GetProcAddress(hUser32, "ShowCursor");
 	faClipCursor = (fnClipCursor)GetProcAddress(hUser32, "ClipCursor");
 	faSetCursorPos = (fnSetCursorPos)GetProcAddress(hUser32, "SetCursorPos");
@@ -3753,6 +3799,8 @@ void VInstallHooks(VirusMode mode) {
 	HMODULE hAdvApi32 = GetModuleHandleW(L"advapi32.dll");
 	if (!hAdvApi32) hAdvApi32 = LoadLibraryW(L"advapi32.dll");
 	if (hAdvApi32) {
+		faInitiateShutdownW = (fnInitiateShutdownW)GetProcAddress(hAdvApi32, "InitiateShutdownW");
+		faInitiateShutdownA = (fnInitiateShutdownA)GetProcAddress(hAdvApi32, "InitiateShutdownA");
 		faInitiateSystemShutdownExW = (fnInitiateSystemShutdownExW)GetProcAddress(hAdvApi32, "InitiateSystemShutdownExW");
 		faInitiateSystemShutdownExA = (fnInitiateSystemShutdownExA)GetProcAddress(hAdvApi32, "InitiateSystemShutdownExA");
 		faInitiateSystemShutdownW = (fnInitiateSystemShutdownW)GetProcAddress(hAdvApi32, "InitiateSystemShutdownW");

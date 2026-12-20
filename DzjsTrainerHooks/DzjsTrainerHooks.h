@@ -32,6 +32,8 @@ bool VCloseMsgCenter();
 void VHandleMsg(LPWSTR buff);
 void VOutPutStatus(const wchar_t * str, ...);
 void VDebugLog(const wchar_t * str, ...);
+// 解析注入端 logs 目录下的数据文件名（跨进程共享的小状态文件用）。
+void VResolveHookDataFile(WCHAR* outPath, size_t outCount, const wchar_t* fileName);
 BOOL VSetHookLogged(LPCWSTR name, PVOID *original, PVOID replacement);
 void VHookFWindow(const wchar_t * hWndStr);
 
@@ -181,6 +183,11 @@ typedef BOOL (WINAPI *fnShowWindowAsync)(
 typedef BOOL (WINAPI *fnEnableWindow)(
 	_In_ HWND hWnd,
 	_In_ BOOL bEnable);
+// SetCapture 是 Veyon LockWidget::grabMouse() 的落点。锁屏窗口全屏时拿鼠标捕获
+// 是它该做的，可窗口化之后还握着 —— 鼠标消息全进它自己（viewOnly 直接丢），
+// 屏幕上悬停不高亮、点按钮没反应、点哪儿都「点不动」。窗口化生效后对宿主窗口
+// 的捕获请求直接拒掉（返回 NULL，Qt 不检查返回值），非宿主窗口原样转发。
+typedef HWND (WINAPI *fnSetCapture)(_In_ HWND hWnd);
 // 光标与输入封锁。极域锁键鼠不只靠 SetWindowsHookEx：ShowCursor(FALSE) 把光标
 // 藏掉、ClipCursor 把指针钉在一小块里、SetCursorPos 反复把指针拽回去、
 // BlockInput(TRUE) 直接堵住输入。这四条不拦，钩子拦得再干净光标也会消失。
@@ -203,6 +210,8 @@ typedef BOOL (WINAPI *fnExitWindowsEx)(
 // 关机的另外几条路。ExitWindowsEx 只是外壳：advapi32 的 InitiateSystemShutdown*
 // 和不经 advapi32 的 ntdll 原生调用都能绕过去，所以三个 DLL 一起看。
 // NTSTATUS 用 LONG 顶替，避免为了几个函数把 ntdef 的头文件拖进来。
+typedef BOOL (WINAPI *fnInitiateShutdownW)(LPWSTR, LPWSTR, DWORD, DWORD, DWORD);
+typedef BOOL (WINAPI *fnInitiateShutdownA)(LPSTR, LPSTR, DWORD, DWORD, DWORD);
 typedef BOOL (WINAPI *fnInitiateSystemShutdownExW)(LPWSTR, LPWSTR, DWORD, BOOL, BOOL, DWORD);
 typedef BOOL (WINAPI *fnInitiateSystemShutdownExA)(LPSTR, LPSTR, DWORD, BOOL, BOOL, DWORD);
 typedef BOOL (WINAPI *fnInitiateSystemShutdownW)(LPWSTR, LPWSTR, DWORD, BOOL, BOOL);

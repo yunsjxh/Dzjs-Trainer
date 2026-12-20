@@ -28,3 +28,14 @@ void VUnlockShellUsable();
 
 // 键盘 / 鼠标 / HID 类里被停用（状态码 22）的设备重新启用。
 void VUnlockDisabledHidDevices();
+
+// Veyon disableInputDevices() 会无条件停掉 hidserv（Human Interface Device
+// Service），物理键鼠靠这个服务转发事件，停掉后整个锁屏期间键鼠全哑 —— 连
+// 训练器主窗口都点不动、键盘也没反应。这里在窗口化期间把服务重新拉起来。
+void VEnsureHidServiceRunning();
+
+// 晚注入补刀：Veyon 的 LockWidget 构造里 setSystemUiState(false) 和
+// disableInputDevices()（含 interception_create_context）都发生在钩子装完之前时，
+// 上面那些拦截一条都赶不上；上下文句柄却还开在本进程里。把本进程持有的
+// \Device\InterceptionNN 句柄关掉，内核过滤随之撤销，物理键鼠立即恢复。
+void VReleaseHostInterceptionHandles();

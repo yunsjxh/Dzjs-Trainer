@@ -33,12 +33,30 @@ volatile LONG g_acquireLog = 0;
 
 HANDLE g_stopEvent   = nullptr;
 HANDLE g_retryThread = nullptr;
+HANDLE g_shareThread = nullptr;
 
-// [JTSettings] DxgiRewrite：0 = 完全不装（默认），1 = 装钩子只记日志，2 = 装钩子并改写像素。
-// 默认 0 是刻意的：改的是宿主的 D3D11 设备上下文，在没确认目标机真走 DXGI 之前，
+// [JTSettings] DxgiRewrite：0 = 完全不装，1 = 装钩子只记日志，2 = 装钩子并改写像素。
+// 通用默认 0 是刻意的：改的是宿主的 D3D11 设备上下文，在没确认目标机真走 DXGI 之前，
 // 连槽都不要打 —— 打错了是宿主采集失效，不是我们自己出问题。
+// Veyon 例外：veyon-server.exe 用内置 UltraVNC 的服务端，抓屏走 ddengine64.dll
+// 的 DXGI 桌面复制（IDXGIOutputDuplication），GDI 截屏钩子碰不到；worker 同属
+// Veyon 也按 2 处理。WeeBack 的 scrsender.exe 同样同时有 GDI 与 DXGI 两条采集
+// 路径（CDxgiDesktopCapture / CGdiDesktopCapture），默认也按 2 处理。
+// ini 里显式写了 DxgiRewrite 时仍以 ini 为准。
 int g_rewrite = 0;
 bool g_rewritePixels = false;
+
+static bool VHostDefaultsDxgiRewrite()
+{
+	WCHAR path[MAX_PATH] = {};
+	const DWORD n = GetModuleFileNameW(nullptr, path, _countof(path));
+	if (n == 0 || n >= _countof(path)) return false;
+	const WCHAR* base = wcsrchr(path, L'\\');
+	base = base ? base + 1 : path;
+	return _wcsicmp(base, L"veyon-server.exe") == 0
+		|| _wcsicmp(base, L"veyon-worker.exe") == 0
+		|| _wcsicmp(base, L"scrsender.exe") == 0;
+}
 
 typedef HRESULT (STDMETHODCALLTYPE *fnDuplicateOutput)(IDXGIOutput1*, IUnknown*, IDXGIOutputDuplication**);
 typedef HRESULT (STDMETHODCALLTYPE *fnDuplicateOutput1)(IDXGIOutput5*, IUnknown*, UINT, const DXGI_FORMAT*, IDXGIOutputDuplication**);
@@ -61,49 +79,23 @@ UINT                 g_stageH = 0;
 // ---------------------------------------------------------------------------
 // vtable 槽偏移
 //
-// 硬编码索引能对上（用户逆向里 DispFilter 的 vtable+0x20 正是 AcquireNextFrame、
-// +0x24 是 GetFrameDirtyRects，与接口定义一致），但版本/编译器差异下更稳的做法
-// 是让编译器自己算：MSVC 的虚成员函数指针第四个字就是 vtable 字节偏移。
-// 算出来的值不像话（0、非指针倍数、超界）才退回索引。
+// 按 SDK 头文件里的声明顺序直接数槽位，槽是「接口指针 + 索引 * sizeof(void*)」。
+// 不再用「虚成员函数指针里藏着 vtable 偏移」的写法 —— MSVC 只在 x64 按
+// 「偏移|1」编码，x86 是指向 thunk 的代码地址，同一份源码两边算出来的不是一个
+// 东西，之前数错槽位（19 当成 DuplicateOutput，实际是 GetDisplayModeList1）
+// 导致整条链一次都没命中。
+//
+// IDXGIOutput1：IUnknown 3 + IDXGIObject 4 + IDXGIOutput 12 = 19 项，
+//   GetDisplayModeList1(19) / FindClosestMatchingMode1(20) /
+//   GetDisplaySurfaceData1(21) / DuplicateOutput(22)。
+// IDXGIOutput2/3/4 各补 1 个方法；IDXGIOutput5 的 DuplicateOutput1 排第 26。
+// IDXGIOutputDuplication：QueryInterface..GetDesc 占 0..7，
+//   AcquireNextFrame(8) / GetFrameDirtyRects(9)。
 // ---------------------------------------------------------------------------
-template <typename T, typename M>
-size_t VVtblOffset(M T::* pmf)
-{
-	struct Raw { size_t ptr; size_t adjust; size_t vadjust; size_t offset; };
-	union U { M T::* p; Raw raw; };
-	U u = {};
-	u.p = pmf;
-	return u.raw.offset;
-}
-
-size_t VOffsetOrFallback(size_t computed, size_t index)
-{
-	if (computed == 0 || (computed % sizeof(void*)) != 0 || computed > 0x400)
-		return index * sizeof(void*);
-	return computed;
-}
-
-size_t VDuplicateOutputSlot()
-{
-	// IUnknown(3) + IDXGIObject(4) + IDXGIOutput(12) = 19 项，DuplicateOutput 是第 20 项
-	return VOffsetOrFallback(VVtblOffset(&IDXGIOutput1::DuplicateOutput), 19);
-}
-
-size_t VDuplicateOutput1Slot()
-{
-	// 再往后：SupportsOverlays / CheckOverlaySupport / CheckOverlayColorSpaceSupport / DuplicateOutput1
-	return VOffsetOrFallback(VVtblOffset(&IDXGIOutput5::DuplicateOutput1), 23);
-}
-
-size_t VAcquireNextFrameSlot()
-{
-	return VOffsetOrFallback(VVtblOffset(&IDXGIOutputDuplication::AcquireNextFrame), 8);
-}
-
-size_t VGetFrameDirtyRectsSlot()
-{
-	return VOffsetOrFallback(VVtblOffset(&IDXGIOutputDuplication::GetFrameDirtyRects), 9);
-}
+size_t VDuplicateOutputSlot()    { return 22 * sizeof(void*); }
+size_t VDuplicateOutput1Slot()   { return 26 * sizeof(void*); }
+size_t VAcquireNextFrameSlot()   { return 8 * sizeof(void*); }
+size_t VGetFrameDirtyRectsSlot() { return 9 * sizeof(void*); }
 
 // ---------------------------------------------------------------------------
 // 槽改写 / 还原
@@ -145,6 +137,8 @@ HRESULT STDMETHODCALLTYPE hkDuplicateOutput1(IDXGIOutput5*, IUnknown*, UINT, con
 HRESULT STDMETHODCALLTYPE hkAcquireNextFrame(IDXGIOutputDuplication*, UINT, DXGI_OUTDUPL_FRAME_INFO*, IDXGIResource**);
 HRESULT STDMETHODCALLTYPE hkGetFrameDirtyRects(IDXGIOutputDuplication*, UINT, RECT*, UINT*);
 
+void VRecordSharedDupVtable(void** vtbl);
+
 // ---------------------------------------------------------------------------
 // duplication 表：拿到实例之后才打得进去
 // ---------------------------------------------------------------------------
@@ -155,6 +149,7 @@ void VPatchDuplicationTable(IDXGIOutputDuplication* dup)
 	const bool a = VPatchSlot(vtbl, VAcquireNextFrameSlot(), (void*)hkAcquireNextFrame, (void**)&g_origAcquireNextFrame);
 	const bool d = VPatchSlot(vtbl, VGetFrameDirtyRectsSlot(), (void*)hkGetFrameDirtyRects, (void**)&g_origGetFrameDirtyRects);
 	InterlockedExchange(&g_dupPatched, 1);
+	VRecordSharedDupVtable(vtbl);
 	static volatile LONG s_log = 0;
 	if (InterlockedIncrement(&s_log) <= 3)
 		VDebugLog(L"DxgiCapture duplication vtbl=%p acquire=%d dirty=%d", vtbl, a ? 1 : 0, d ? 1 : 0);
@@ -448,6 +443,161 @@ HRESULT STDMETHODCALLTYPE hkGetFrameDirtyRects(IDXGIOutputDuplication* self, UIN
 // ---------------------------------------------------------------------------
 // 安装 / 卸载
 // ---------------------------------------------------------------------------
+// UltraVNC 的 DeskDupEngine 在进程启动时就建好了 IDXGIOutputDuplication，
+// 等我们注入时 DuplicateOutput 早已调过，只钩 IDXGIOutput1 的输出表碰不到
+// 已经存在的对象。DXGI 的 duplication 实现共用一张静态 vtable：自己走一遍
+// DuplicateOutput，hkDuplicateOutput 里就会把 AcquireNextFrame 槽打上，
+// 存量对象也随之生效。失败只记日志，不影响后续新对象被钩住。
+void VPrimeDuplicationTable()
+{
+	if (g_dupPatched) return;
+	HMODULE hDxgi = GetModuleHandleW(L"dxgi.dll");
+	HMODULE hD3d11 = GetModuleHandleW(L"d3d11.dll");
+	if (!hDxgi || !hD3d11) return;
+
+	typedef HRESULT (WINAPI *fnCreateFactory1)(REFIID, void**);
+	fnCreateFactory1 createFactory = (fnCreateFactory1)GetProcAddress(hDxgi, "CreateDXGIFactory1");
+	typedef HRESULT (WINAPI *fnD3D11CreateDevice)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+		const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+	fnD3D11CreateDevice createDevice = (fnD3D11CreateDevice)GetProcAddress(hD3d11, "D3D11CreateDevice");
+	if (!createFactory || !createDevice) return;
+
+	IDXGIFactory1* factory = nullptr;
+	if (FAILED(createFactory(__uuidof(IDXGIFactory1), (void**)&factory)) || !factory) return;
+	for (UINT a = 0; a < 4 && !g_dupPatched; ++a) {
+		IDXGIAdapter1* adapter = nullptr;
+		if (factory->EnumAdapters1(a, &adapter) == DXGI_ERROR_NOT_FOUND || !adapter) break;
+		for (UINT o = 0; o < 2 && !g_dupPatched; ++o) {
+			IDXGIOutput* output = nullptr;
+			if (adapter->EnumOutputs(o, &output) == DXGI_ERROR_NOT_FOUND || !output) break;
+			IDXGIOutput1* out1 = nullptr;
+			if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput1), (void**)&out1)) && out1) {
+				ID3D11Device* dev = nullptr;
+				ID3D11DeviceContext* ctx = nullptr;
+				D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+				const HRESULT dhr = createDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+					D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+					&dev, &fl, &ctx);
+				if (SUCCEEDED(dhr) && dev) {
+					IDXGIOutputDuplication* dup = nullptr;
+					const HRESULT hr = out1->DuplicateOutput(dev, &dup);
+					if (dup) dup->Release();
+					VDebugLog(L"DxgiCapture prime hr=%08lX dupPatched=%ld", hr, g_dupPatched);
+				} else {
+					VDebugLog(L"DxgiCapture prime device hr=%08lX", dhr);
+				}
+				if (ctx) ctx->Release();
+				if (dev) dev->Release();
+				out1->Release();
+			}
+			output->Release();
+		}
+		adapter->Release();
+	}
+	factory->Release();
+}
+
+// ---------------------------------------------------------------------------
+// 跨进程共享 duplication 表地址
+//
+// 实测：同一个进程里第二次调 IDXGIOutput1::DuplicateOutput 会直接返回
+// E_INVALIDARG（0x80070057），不管换不换 device。veyon-server 的 UltraVNC
+// 采集对象先于我们注入存在，它的 prime 永远失败，拿不到实例就摸不到
+// duplication 那张静态表；而 veyon-worker 里没人占坑，prime 是成功的。
+// 同机所有进程的 dxgi.dll 加载基址一致（系统 DLL 同址映射），所以：
+//   · 拿到实例的进程把 vtbl 的 RVA 连同 dxgi 的 TimeDateStamp/SizeOfImage
+//     落一个小文件到 logs 目录；
+//   · 拿不到实例的进程轮询这个文件，核对身份后直接改自己这份 dxgi 的槽。
+// 校验尺寸和时间戳是为了防 dxgi 更新后沿用上一版 RVA。
+// ---------------------------------------------------------------------------
+bool VDxgiModuleIdentity(HMODULE h, DWORD* stamp, DWORD* imgSize)
+{
+	if (!h || !stamp || !imgSize) return false;
+	const BYTE* base = (const BYTE*)h;
+	const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
+	if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return false;
+	const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+	if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+	*stamp = nt->FileHeader.TimeDateStamp;
+	*imgSize = nt->OptionalHeader.SizeOfImage;
+	return *imgSize > 0;
+}
+
+void VRecordSharedDupVtable(void** vtbl)
+{
+	static volatile LONG once = 0;
+	if (InterlockedExchange(&once, 1) != 0) return;
+	HMODULE hDxgi = GetModuleHandleW(L"dxgi.dll");
+	DWORD stamp = 0, size = 0;
+	if (!hDxgi || !vtbl || !VDxgiModuleIdentity(hDxgi, &stamp, &size)) return;
+	const BYTE* p = (const BYTE*)vtbl;
+	if (p < (const BYTE*)hDxgi) return;
+	const unsigned long long rva = (unsigned long long)(p - (const BYTE*)hDxgi);
+	if (rva >= size) return;
+
+	WCHAR path[MAX_PATH] = {};
+	VResolveHookDataFile(path, _countof(path), L"DzjsTrainerDxgiVtbl.txt");
+	if (!path[0]) return;
+	HANDLE hf = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+		CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (hf == INVALID_HANDLE_VALUE) return;
+	char buf[96] = {};
+	const int n = _snprintf_s(buf, _countof(buf), _TRUNCATE, "%08lX %08lX %016llX\r\n",
+		(unsigned long)stamp, (unsigned long)size, rva);
+	DWORD written = 0;
+	if (n > 0) WriteFile(hf, buf, (DWORD)n, &written, nullptr);
+	CloseHandle(hf);
+}
+
+bool VApplySharedDupVtable()
+{
+	if (InterlockedCompareExchange(&g_dupPatched, 0, 0) != 0) return true;
+	HMODULE hDxgi = GetModuleHandleW(L"dxgi.dll");
+	DWORD stamp = 0, size = 0;
+	if (!hDxgi || !VDxgiModuleIdentity(hDxgi, &stamp, &size)) return false;
+
+	WCHAR path[MAX_PATH] = {};
+	VResolveHookDataFile(path, _countof(path), L"DzjsTrainerDxgiVtbl.txt");
+	if (!path[0]) return false;
+	HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (hf == INVALID_HANDLE_VALUE) return false;
+	char buf[96] = {};
+	DWORD rd = 0;
+	const BOOL ok = ReadFile(hf, buf, sizeof(buf) - 1, &rd, nullptr);
+	CloseHandle(hf);
+	if (!ok || rd == 0) return false;
+
+	unsigned long fstamp = 0, fsize = 0;
+	unsigned long long rva = 0;
+	if (sscanf_s(buf, "%lx %lx %llx", &fstamp, &fsize, &rva) != 3) return false;
+	if (fstamp != (unsigned long)stamp || fsize != (unsigned long)size) return false;
+	if (rva == 0 || rva + 15 * sizeof(void*) > size) return false;
+
+	void** vtbl = (void**)((BYTE*)hDxgi + rva);
+	for (int i = 0; i < 15; ++i) {
+		const BYTE* fn = (const BYTE*)vtbl[i];
+		if (fn < (const BYTE*)hDxgi || fn >= (const BYTE*)hDxgi + size) return false;
+	}
+	const bool a = VPatchSlot(vtbl, VAcquireNextFrameSlot(), (void*)hkAcquireNextFrame, (void**)&g_origAcquireNextFrame);
+	const bool d = VPatchSlot(vtbl, VGetFrameDirtyRectsSlot(), (void*)hkGetFrameDirtyRects, (void**)&g_origGetFrameDirtyRects);
+	InterlockedExchange(&g_dupPatched, 1);
+	VDebugLog(L"DxgiCapture shared dup table vtbl=%p acquire=%d dirty=%d rva=%llX",
+		vtbl, a ? 1 : 0, d ? 1 : 0, rva);
+	return a || d;
+}
+
+DWORD WINAPI VSharePollThread(LPVOID)
+{
+	for (;;) {
+		if (InterlockedCompareExchange(&g_unloading, 0, 0) != 0) break;
+		if (InterlockedCompareExchange(&g_dupPatched, 0, 0) != 0) break;
+		if (VApplySharedDupVtable()) break;
+		if (WaitForSingleObject(g_stopEvent, 500) != WAIT_TIMEOUT) break;
+	}
+	return 0;
+}
+
 bool VInstallOnce()
 {
 	if (InterlockedCompareExchange(&g_installed, 1, 0) != 0) return true;
@@ -457,6 +607,13 @@ bool VInstallOnce()
 	}
 	VDebugLog(L"DxgiCapture installed slots=%d rewrite=%d",
 	          (int)g_patches.size(), g_rewritePixels ? 1 : 0);
+	VPrimeDuplicationTable();
+	if (InterlockedCompareExchange(&g_dupPatched, 0, 0) == 0) {
+		// prime 被已有 duplication 挡住（E_INVALIDARG）：等能拿到实例的进程把表地址共享出来。
+		VApplySharedDupVtable();
+		if (InterlockedCompareExchange(&g_dupPatched, 0, 0) == 0 && !g_shareThread)
+			g_shareThread = CreateThread(nullptr, 0, VSharePollThread, nullptr, 0, nullptr);
+	}
 	return true;
 }
 
@@ -486,7 +643,8 @@ bool VDxgiCaptureStart()
 		return g_installed != 0;
 
 	WCHAR w[16] = {};
-	GetPrivateProfileStringW(L"JTSettings", L"DxgiRewrite", L"0", w, 16, mainIniPath);
+	GetPrivateProfileStringW(L"JTSettings", L"DxgiRewrite",
+		VHostDefaultsDxgiRewrite() ? L"2" : L"0", w, 16, mainIniPath);
 	const int mode = (w[0] >= L'0' && w[0] <= L'9') ? (int)(w[0] - L'0') : 0;
 	g_rewrite = (mode >= 1 && mode <= 2) ? mode : (mode > 2 ? 2 : 0);
 	g_rewritePixels = (g_rewrite == 2);
@@ -525,6 +683,11 @@ bool VDxgiCaptureUninstall()
 		WaitForSingleObject(g_retryThread, 3000);
 		CloseHandle(g_retryThread);
 		g_retryThread = nullptr;
+	}
+	if (g_shareThread) {
+		WaitForSingleObject(g_shareThread, 3000);
+		CloseHandle(g_shareThread);
+		g_shareThread = nullptr;
 	}
 	if (g_stopEvent) {
 		CloseHandle(g_stopEvent);

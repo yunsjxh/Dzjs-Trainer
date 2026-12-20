@@ -156,9 +156,35 @@ BOOL WINAPI hkDeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, LPVOID lpIn
 	return raDeviceIoControl(hDevice, dwIoControlCode, lpInBuffer, nInBufferSize, lpOutBuffer, nOutBufferSize, lpBytesReturned, lpOverlapped);
 }
 
+// Veyon 的键鼠锁默认走 Interception 内核过滤驱动（UseInterceptionDriver=true）：
+// 在 veyon-worker 里打开 \\.\interceptionNN，然后在内核里把物理键鼠事件全裁掉，
+// 完全不经过用户态钩子（WH_KEYBOARD_LL / EnableWindow / 释放 capture 全碰不到）。
+// 而 CreateFile 一旦失败，WindowsInputDeviceFunctions::enableInterception 会退回
+// SetWindowsHookEx(WH_KEYBOARD_LL)，那条在 GuardInput 里已经被拒。所以把设备打开
+// 挡住，内核和用户态两条路就都断了。设备名是 \\.\interception00..NN，大小写不敏感。
+static bool VIsInterceptionDeviceW(LPCWSTR name)
+{
+	static const wchar_t kPrefix[] = L"\\\\.\\interception";
+	return name && _wcsnicmp(name, kPrefix, _countof(kPrefix) - 1) == 0;
+}
+
+static bool VIsInterceptionDeviceA(LPCSTR name)
+{
+	static const char kPrefix[] = "\\\\.\\interception";
+	return name && _strnicmp(name, kPrefix, sizeof(kPrefix) - 1) == 0;
+}
+
 HANDLE WINAPI hkCreateFileA(LPCSTR lpFileName,  DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile ) {
 	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCreateFileA");
+	if (loaded && blockKeyboardLock && VIsInterceptionDeviceA(lpFileName)) {
+		static volatile LONG interceptionBlockA = 0;
+		const LONG n = InterlockedIncrement(&interceptionBlockA);
+		if (n <= 8 || (n % 64) == 0)
+			VRecordBlock(L"CreateFileA", L"interception device %S swallowed #%ld", lpFileName, n);
+		SetLastError(ERROR_ACCESS_DENIED);
+		return INVALID_HANDLE_VALUE;
+	}
 	if (!blockDriverAccess) {
 		VRecordHook(L"CreateFileA", L"name=%S", lpFileName ? lpFileName : "");
 		return faCreateFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
@@ -185,6 +211,14 @@ HANDLE WINAPI hkCreateFileA(LPCSTR lpFileName,  DWORD dwDesiredAccess, DWORD dwS
 HANDLE WINAPI hkCreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess,  DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
 	HookEngine::DetourScope detourScope;
 	VTraceHook(L"hkCreateFileW");
+	if (loaded && blockKeyboardLock && VIsInterceptionDeviceW(lpFileName)) {
+		static volatile LONG interceptionBlockW = 0;
+		const LONG n = InterlockedIncrement(&interceptionBlockW);
+		if (n <= 8 || (n % 64) == 0)
+			VRecordBlock(L"CreateFileW", L"interception device %s swallowed #%ld", lpFileName, n);
+		SetLastError(ERROR_ACCESS_DENIED);
+		return INVALID_HANDLE_VALUE;
+	}
 	if (!blockDriverAccess) {
 		VRecordHook(L"CreateFileW", L"name=%s", lpFileName ? lpFileName : L"");
 		return faCreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
@@ -257,6 +291,38 @@ BOOL WINAPI hkExitWindowsEx(UINT uFlags, DWORD dwReason) {
 		return faExitWindowsEx(uFlags, dwReason);
 	SetLastError(ERROR_ACCESS_DENIED);
 	return FALSE;
+}
+
+// Veyon 的电源控制走的是 InitiateShutdown（advapi32，Vista 起的新入口），
+// 不是老的 InitiateSystemShutdownEx*：veyon-worker 里
+// WindowsCoreFunctions::powerDown()/reboot() 带 SHUTDOWN_FORCE_OTHERS|FORCE_SELF，
+// 直接跳过长关机对话框和 WM_QUERYENDSESSION 否决。老的七条钩子一条都碰不到它。
+BOOL WINAPI hkInitiateShutdownW(LPWSTR lpMachineName, LPWSTR lpMessage, DWORD dwGracePeriod, DWORD dwShutdownFlags, DWORD dwReason) {
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkInitiateShutdownW");
+	if (loaded && blockShutdown) {
+		const bool reboot = (dwShutdownFlags & SHUTDOWN_RESTART) != 0;
+		VDebugLog(L"BLOCK InitiateShutdownW machine=%s grace=%lu flags=0x%lX reason=0x%lX",
+			lpMachineName && lpMachineName[0] ? lpMachineName : L"(local)", dwGracePeriod, dwShutdownFlags, dwReason);
+		VNotifyShutdownBlocked(reboot ? L"InitiateShutdownW(重启)" : L"InitiateShutdownW");
+		SetLastError(ERROR_ACCESS_DENIED);
+		return FALSE;
+	}
+	return faInitiateShutdownW ? faInitiateShutdownW(lpMachineName, lpMessage, dwGracePeriod, dwShutdownFlags, dwReason) : FALSE;
+}
+
+BOOL WINAPI hkInitiateShutdownA(LPSTR lpMachineName, LPSTR lpMessage, DWORD dwGracePeriod, DWORD dwShutdownFlags, DWORD dwReason) {
+	HookEngine::DetourScope detourScope;
+	VTraceHook(L"hkInitiateShutdownA");
+	if (loaded && blockShutdown) {
+		const bool reboot = (dwShutdownFlags & SHUTDOWN_RESTART) != 0;
+		VDebugLog(L"BLOCK InitiateShutdownA machine=%S grace=%lu flags=0x%lX reason=0x%lX",
+			lpMachineName && lpMachineName[0] ? lpMachineName : "(local)", dwGracePeriod, dwShutdownFlags, dwReason);
+		VNotifyShutdownBlocked(reboot ? L"InitiateShutdownA(重启)" : L"InitiateShutdownA");
+		SetLastError(ERROR_ACCESS_DENIED);
+		return FALSE;
+	}
+	return faInitiateShutdownA ? faInitiateShutdownA(lpMachineName, lpMessage, dwGracePeriod, dwShutdownFlags, dwReason) : FALSE;
 }
 
 BOOL WINAPI hkInitiateSystemShutdownExW(LPWSTR lpMachineName, LPWSTR lpMessage, DWORD dwTimeout, BOOL bForceAppsClosed, BOOL bRebootAfterShutdown, DWORD dwReason) {

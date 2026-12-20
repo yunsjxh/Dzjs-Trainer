@@ -114,8 +114,9 @@ extern "C" LPCWSTR JTAppGetSourceInstallerPathDirect()
 // 嵌窗口。它和驱动、hooks 一样作为 BIN 资源带着走：发行包里只有一个 exe，
 // 磁盘上不会自己长出这个文件。
 //
-// 落盘到 <exe目录>\TeacherEndpoint\，也就是开发机上手工放的那个位置。已经有
-// 一份就不覆盖 —— 用户自己编的新版优先。
+// 落盘到 <exe目录>\TeacherEndpoint\，目录里已有一份就按内容比对，内嵌资源
+// 变了会覆盖旧缓存；有人手工放在主程序旁边的另一份仍然优先。旁边的
+// msvcp140.dll 每次都按内嵌资源校验补上，缺了旧机器上教师端会在启动阶段直接崩。
 namespace {
 // 定义在下面那个匿名 namespace 里（同一个编译单元就是同一个 namespace），
 // 这里先声明一下，免得把整块代码挪到文件后半段。
@@ -171,6 +172,33 @@ bool ExtractTeacherGui(const std::wstring& target)
 	return false;
 }
 
+// 教师端是用新版工具集按 /MD 编的，只认自带的 MSVCP140 系列接口；老机器上
+// 系统自带的运行库常停在 14.3x，ABI 对不上会在启动阶段直接 0xC0000005。
+// 这里把配套的 msvcp140.dll 放到 exe 同目录，加载器会优先用这一份。
+bool ExtractTeacherRuntime(const std::wstring& directory)
+{
+	const std::wstring dllPath = directory + L"\\msvcp140.dll";
+	HINSTANCE module = GetModuleHandleW(nullptr);
+	if (ResourceMatchesFile(module, MAKEINTRESOURCEW(IDR_TEACHER_CRT), L"BIN", dllPath.c_str()))
+		return true;
+	JTAppInternal* app = static_cast<JTAppInternal*>(currentApp);
+	if (!app) return false;
+
+	DeleteFileW(dllPath.c_str());
+	SetLastError(0);
+	const EXTRACT_RES result =
+		app->InstallResFile(module, MAKEINTRESOURCEW(IDR_TEACHER_CRT), L"BIN", dllPath.c_str());
+	if (result == EXTRACT_RES::ExtractSuccess)
+		return true;
+	const DWORD error = GetLastError();
+	if (IsRegularFile(dllPath)) {
+		if (currentLogger) currentLogger->LogWarn(L"教师端运行库更新失败 (%lu)，沿用磁盘上的现有文件", error);
+		return true;
+	}
+	if (currentLogger) currentLogger->LogWarn(L"释放教师端运行库失败：%s (%lu)", dllPath.c_str(), error);
+	return false;
+}
+
 // 目录不存在就建，中间层也补上（%LOCALAPPDATA%\DzjsTrainer\TeacherEndpoint）。
 bool EnsureDirectory(const std::wstring& path)
 {
@@ -182,6 +210,94 @@ bool EnsureDirectory(const std::wstring& path)
 		if (!parent.empty() && EnsureDirectory(parent)) return CreateDirectoryW(path.c_str(), nullptr) != 0;
 	}
 	return false;
+}
+
+// 把 src 的内容追加到 dst 末尾；任一步失败返回 false，调用方保留原文件。
+bool AppendFileContents(const std::wstring& src, const std::wstring& dst)
+{
+	const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+	HANDLE in = CreateFileW(src.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (in == INVALID_HANDLE_VALUE) return false;
+	HANDLE out = CreateFileW(dst.c_str(), FILE_APPEND_DATA, share, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (out == INVALID_HANDLE_VALUE) {
+		CloseHandle(in);
+		return false;
+	}
+	char buffer[64 * 1024];
+	bool ok = true;
+	for (;;) {
+		DWORD read = 0;
+		if (!ReadFile(in, buffer, sizeof(buffer), &read, nullptr)) { ok = false; break; }
+		if (read == 0) break;
+		DWORD offset = 0;
+		while (offset < read) {
+			DWORD written = 0;
+			if (!WriteFile(out, buffer + offset, read - offset, &written, nullptr) || written == 0) {
+				ok = false;
+				break;
+			}
+			offset += written;
+		}
+		if (!ok) break;
+	}
+	CloseHandle(out);
+	CloseHandle(in);
+	return ok;
+}
+
+// 旧版把注入端日志和崩溃转储/报告留在程序根目录。启动时把认得出的旧文件
+// 收进 logs，跟主日志放到一处：文本日志追加进同名文件（旧内容不丢），
+// 转储/报告同名时加 .legacyN 后缀另存，绝不覆盖已有文件。
+void MigrateLegacyLogFile(const std::wstring& fullDir, const std::wstring& fullLogDir, const wchar_t* name)
+{
+	const std::wstring src = fullDir + L"\\" + name;
+	if (!IsRegularFile(src)) return;
+	const std::wstring dst = fullLogDir + L"\\" + name;
+	if (!IsRegularFile(dst)) {
+		MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED);
+		return;
+	}
+	const std::wstring fileName(name);
+	const bool isLog = fileName.size() > 4 &&
+		_wcsicmp(fileName.c_str() + fileName.size() - 4, L".log") == 0;
+	if (isLog && AppendFileContents(src, dst)) {
+		DeleteFileW(src.c_str());
+		return;
+	}
+	const size_t dot = fileName.find_last_of(L'.');
+	const std::wstring stem = dot == std::wstring::npos ? fileName : fileName.substr(0, dot);
+	const std::wstring ext = dot == std::wstring::npos ? std::wstring() : fileName.substr(dot);
+	for (int i = 1; i < 1000; ++i) {
+		const std::wstring candidate = fullLogDir + L"\\" + stem + L".legacy" + std::to_wstring(i) + ext;
+		if (IsRegularFile(candidate)) continue;
+		if (MoveFileExW(src.c_str(), candidate.c_str(), MOVEFILE_COPY_ALLOWED)) return;
+	}
+}
+
+void MigrateLegacyLogs(const std::wstring& fullDir, const std::wstring& fullLogDir)
+{
+	if (fullDir.empty() || fullLogDir.empty()) return;
+	// 当前与旧版文件名都收进来，历史残留也一并归到 logs。
+	const wchar_t* legacyNames[] = {
+		L"DzjsTrainerHooks-debug.log",
+		L"DzjsTrainerHooks-crash.log",
+		L"JiYuTrainerHooks-debug.log",
+		L"DzjsTrainer.log",
+		L"JiYuTrainer.log",
+	};
+	for (const wchar_t* name : legacyNames)
+		MigrateLegacyLogFile(fullDir, fullLogDir, name);
+	const wchar_t* patterns[] = { L"DzjsTrainerCrash*.dmp", L"DzjsTrainerCrashInfo*.txt" };
+	for (const wchar_t* pattern : patterns) {
+		WIN32_FIND_DATAW data{};
+		HANDLE find = FindFirstFileW((fullDir + L"\\" + pattern).c_str(), &data);
+		if (find == INVALID_HANDLE_VALUE) continue;
+		do {
+			if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+				MigrateLegacyLogFile(fullDir, fullLogDir, data.cFileName);
+		} while (FindNextFileW(find, &data));
+		FindClose(find);
+	}
 }
 }
 
@@ -199,17 +315,15 @@ extern "C" LPCWSTR JTAppEnsureTeacherGuiDirect()
 	// 旧约定：有人直接把它摆在主程序旁边，别让那种布局失效。
 	const std::wstring beside = directory + L"\\JiYuTeacherGui.exe";
 	if (IsRegularFile(beside)) {
+		ExtractTeacherRuntime(directory);
 		g_teacherGuiPath = beside;
 		return g_teacherGuiPath.c_str();
 	}
 
 	const std::wstring targetDir = directory + L"\\TeacherEndpoint";
 	const std::wstring target = targetDir + L"\\JiYuTeacherGui.exe";
-	if (IsRegularFile(target)) {
-		g_teacherGuiPath = target;
-		return g_teacherGuiPath.c_str();
-	}
 	if (EnsureDirectory(targetDir) && ExtractTeacherGui(target)) {
+		ExtractTeacherRuntime(targetDir);
 		g_teacherGuiPath = target;
 		return g_teacherGuiPath.c_str();
 	}
@@ -220,11 +334,8 @@ extern "C" LPCWSTR JTAppEnsureTeacherGuiDirect()
 	if (length > 0 && length < _countof(localAppData)) {
 		const std::wstring fallbackDir = std::wstring(localAppData) + L"\\DzjsTrainer\\TeacherEndpoint";
 		const std::wstring fallback = fallbackDir + L"\\JiYuTeacherGui.exe";
-		if (IsRegularFile(fallback)) {
-			g_teacherGuiPath = fallback;
-			return g_teacherGuiPath.c_str();
-		}
 		if (EnsureDirectory(fallbackDir) && ExtractTeacherGui(fallback)) {
+			ExtractTeacherRuntime(fallbackDir);
 			g_teacherGuiPath = fallback;
 			return g_teacherGuiPath.c_str();
 		}
@@ -238,11 +349,8 @@ extern "C" LPCWSTR JTAppEnsureTeacherGuiDirect()
 	if (tempLength > 0 && tempLength < _countof(tempPath)) {
 		const std::wstring tempDir = std::wstring(tempPath) + L"DzjsTrainerTeacherEndpoint";
 		const std::wstring tempFile = tempDir + L"\\JiYuTeacherGui.exe";
-		if (IsRegularFile(tempFile)) {
-			g_teacherGuiPath = tempFile;
-			return g_teacherGuiPath.c_str();
-		}
 		if (EnsureDirectory(tempDir) && ExtractTeacherGui(tempFile)) {
+			ExtractTeacherRuntime(tempDir);
 			g_teacherGuiPath = tempFile;
 			return g_teacherGuiPath.c_str();
 		}
@@ -867,10 +975,10 @@ void JTAppInternal::UnInstall()
 		std::wstring legacyAvDriverPath = fullDir + L"\\JiYuAvKernel.sys";
 		if (Path::Exists(legacyAvDriverPath)) DeleteFileW(legacyAvDriverPath.c_str());
 	}
-	// 日志目录里一天一个文件，卸载时整目录清掉（只删本程序写的 .log）。
+	// 日志、注入端日志、崩溃转储与报告都在 logs 里，卸载时整目录清掉。
 	if (!fullLogDir.empty()) {
 		WIN32_FIND_DATAW findData = {};
-		HANDLE find = FindFirstFileW((fullLogDir + L"\\*.log").c_str(), &findData);
+		HANDLE find = FindFirstFileW((fullLogDir + L"\\*").c_str(), &findData);
 		if (find != INVALID_HANDLE_VALUE) {
 			do {
 				if ((findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
@@ -1113,6 +1221,7 @@ int JTAppInternal::RunInternal()
 	// 交给 logger 的是模板（不含日期），它拆出目录与主干后按当天日期拼文件名。
 	// 直接给 fullLogPath 会拼成 DzjsTrainer-2026-11-21-2026-11-21.log。
 	appLogger->SetLogOutPutFile((fullLogDir + L"\\DzjsTrainer.log").c_str());
+	MigrateLegacyLogs(fullDir, fullLogDir);
 
 	// Fast protection path: do not parse arguments, read settings, check a
 	// previous instance, install resources, create workers, or create UI before

@@ -49,38 +49,87 @@ struct EduGuardRule {
 	bool isHost;
 };
 
+// 冷识别（安装态）特征：进程没启动时也能认出产品装没装、装在哪。
+//
+// 判据和诊断脚本（Identify-EduClassroom.ps1）一致，全部是跨版本的厂商特征，
+// 不写版本号：目录名 / 卸载登记 / 发布者 / 服务名里出现厂商关键词即算命中。
+// 真正的产品「确认」还要在命中的目录里找到该产品的宿主 exe（见 TrainerWorker
+// 的 ProbeEduHostExeUnder）；只认目录名、认不出 exe 的不算，免得误报。
+struct EduColdHint {
+	// 厂商关键词：一级目录名、卸载登记（子键 / DisplayName / Publisher）、
+	// 服务 ImagePath 里出现即认为可能属于这款产品（子串，不区分大小写）。
+	const wchar_t* const* keywords;
+	int keywordCount;
+	// 已知服务名（精确比较，不区分大小写）：服务还在时从 ImagePath 反推安装目录。
+	const wchar_t* const* services;
+	int serviceCount;
+	// 冷启动时优先拉起的宿主 exe（必须在 rules 里）。
+	const wchar_t* launchExe;
+};
+
 struct EduProduct {
 	const wchar_t* name;
 	const EduProcessRule* rules;
 	int ruleCount;
 	const EduGuardRule* guards;
 	int guardCount;
+	const EduColdHint* cold;
 };
 
+// 规则取向：宁可错杀，不能放过。2026-12-19 把诊断脚本（Identify-EduClassroom.ps1）
+// 在实机采到的进程名 / 目录特征 / 伴生文件全部并入这里，不绑版本号：
+//   * 带 pathHint 的规则用带目录边界的写法（\Veyon\ 这种）；
+//   * 只有路径/伴生都不中时，才落到「只认名字」的规则（EduCompatMatch 两轮）；
+//   * 唯一或近乎唯一的进程名直接认名字，不要求目录。
+//
 // 伽卡他卡：Student.exe 是主程序（窗口、锁屏都是它），Smonitor.exe 是守着它的
 // 那个（服务 Smsvc）。两个装在同一个目录。
 //
 // 这软件在国内基本装在中文目录下（D:\咖卡他卡安装\Student\），"gakataka" 这类
 // 英文特征一个都不命中，之前只登记了 Smonitor.exe + gakataka，等于整款漏掉。
 // 现在两个进程互为伴生：同目录里看见另一个，就认这个。
+// 诊断脚本另采到 GakaTakaService / GakaTakaAgent / gktksvc / gtksvr（服务名来源），
+// 名字够特别，按名字直接认。
 static const EduProcessRule kGakatakaRules[] = {
-	{ L"Student.exe",  L"gakataka" },
-	{ L"Student.exe",  L"伽卡他卡" },
-	{ L"Student.exe",  L"咖卡他卡" },
+	{ L"Student.exe",  L"\\gakataka\\" },
+	{ L"Student.exe",  L"\\伽卡他卡" },
+	{ L"Student.exe",  L"\\咖卡他卡" },
 	{ L"Student.exe",  nullptr, L"Smonitor.exe" },
-	{ L"Smonitor.exe", L"gakataka" },
-	{ L"Smonitor.exe", L"伽卡他卡" },
+	{ L"Student.exe",  nullptr, L"GakaTakaService.exe" },
+	{ L"Student.exe",  nullptr, L"GakaTakaAgent.exe" },
+	{ L"Student.exe",  nullptr, L"gktksvc.exe" },
+	{ L"Student.exe",  nullptr, L"gtksvr.exe" },
+	{ L"Smonitor.exe", L"\\gakataka\\" },
+	{ L"Smonitor.exe", L"\\伽卡他卡" },
 	{ L"Smonitor.exe", nullptr, L"Student.exe" },
 	{ L"Smonitor.exe", nullptr, nullptr },   // 这个名字本身够独特
+	{ L"GakaTakaService.exe", nullptr, nullptr },
+	{ L"GakaTakaAgent.exe",   nullptr, nullptr },
+	{ L"gktksvc.exe",         nullptr, nullptr },
+	{ L"gtksvr.exe",          nullptr, nullptr },
+	// 兜底：不带任何特征的 Student.exe 也按伽卡他卡接管。同名程序被误杀一条
+	// 远好过整款漏掉；路径/伴生能分清的会在第一轮先分走。
+	{ L"Student.exe",  nullptr, nullptr },
 };
 static const EduGuardRule kGakatakaGuards[] = {
 	{ L"Smonitor.exe", L"Smsvc", false },
 };
 
 // 红蜘蛛：学生端 REDAgent.exe，安装目录 ...\3000soft\Red Spider\。
+// RSagent.exe 是同一学生端的另一种写法；SpiderServer / SpiderClient / RedSpider
+// 来自诊断脚本的待验证项，名字足够独特，按名字直接认。
 static const EduProcessRule kRedSpiderRules[] = {
-	{ L"REDAgent.exe", L"3000soft" },
-	{ L"REDAgent.exe", L"red spider" },
+	{ L"REDAgent.exe", L"\\3000soft\\" },
+	{ L"REDAgent.exe", L"\\red spider\\" },
+	{ L"REDAgent.exe", L"\\红蜘蛛" },
+	{ L"RSagent.exe",  L"\\3000soft\\" },
+	{ L"RSagent.exe",  L"\\red spider\\" },
+	{ L"RSagent.exe",  L"\\红蜘蛛" },
+	{ L"REDAgent.exe", nullptr, nullptr },
+	{ L"RSagent.exe",  nullptr, nullptr },
+	{ L"SpiderServer.exe", nullptr, nullptr },
+	{ L"SpiderClient.exe", nullptr, nullptr },
+	{ L"RedSpider.exe",    nullptr, nullptr },
 };
 // checkrs.exe 负责拉起学生端，服务名未知，按 exe 反查。
 static const EduGuardRule kRedSpiderGuards[] = {
@@ -89,11 +138,29 @@ static const EduGuardRule kRedSpiderGuards[] = {
 
 // 联想传奇：PsGhost 是守护进程，Student 才是学生端，两个都得进。
 // 目录 ...\Parasaga\cyberclass\student\，cyberclass 和 parasaga 都认。
+// 诊断脚本另采到 Teacher.exe、SECService.exe（服务 SECService）。
 static const EduProcessRule kParasagaRules[] = {
-	{ L"PsGhost.exe", L"cyberclass" },
-	{ L"Student.exe", L"cyberclass" },
-	{ L"PsGhost.exe", L"parasaga" },
-	{ L"Student.exe", L"parasaga" },
+	{ L"PsGhost.exe",  L"\\parasaga\\cyberclass\\" },
+	{ L"PsGhost.exe",  L"\\cyberclass\\" },
+	{ L"PsGhost.exe",  L"\\parasaga\\" },
+	{ L"Student.exe",  L"\\parasaga\\cyberclass\\" },
+	{ L"Student.exe",  L"\\cyberclass\\" },
+	{ L"Student.exe",  L"\\parasaga\\" },
+	{ L"Student.exe",  nullptr, L"PsGhost.exe" },
+	{ L"Student.exe",  nullptr, L"SECService.exe" },
+	{ L"Student.exe",  nullptr, L"Teacher.exe" },
+	{ L"Teacher.exe",  L"\\parasaga\\cyberclass\\" },
+	{ L"Teacher.exe",  L"\\cyberclass\\" },
+	{ L"Teacher.exe",  L"\\parasaga\\" },
+	{ L"Teacher.exe",  nullptr, L"PsGhost.exe" },
+	{ L"SECService.exe", L"\\parasaga\\cyberclass\\" },
+	{ L"SECService.exe", L"\\cyberclass\\" },
+	{ L"SECService.exe", L"\\parasaga\\" },
+	{ L"SECService.exe", nullptr, L"PsGhost.exe" },
+	// 名字独特 / 兜底：不要求目录
+	{ L"PsGhost.exe",    nullptr, nullptr },
+	{ L"SECService.exe", nullptr, nullptr },
+	{ L"Teacher.exe",    nullptr, nullptr },
 };
 static const EduGuardRule kParasagaGuards[] = {
 	{ L"PsGhost.exe", nullptr, true },
@@ -101,31 +168,131 @@ static const EduGuardRule kParasagaGuards[] = {
 
 // Veyon（开源课堂管理，GPL-2.0）：默认装在 C:\Program Files\Veyon\bin。
 //
-// 只登记 veyon-worker.exe。veyon-server.exe 是跑在 session 0 的服务，没有窗口，
-// 注进去也做不了任何事，反而把一个服务进程拖进我们的宿主路径；它在这里的角色
-// 是守护 —— worker 由它拉起，结束前得先把服务停掉。veyon-master.exe 是讲台那台
-// 机器上的教师端控制台，不属于学生机，故意不登记。
-//
-// 规则来源是它的安装布局和 plugins/demo/DemoClient.cpp（广播窗口标题
-// "Veyon Demo"）。没有实机样本，所以只做「进程名 + 目录名」双命中，
-// 出错时的代价就是多一个不生效的宿主，不会误伤别的程序。
+// 学生机要注入：
+//   * veyon-worker.exe —— 学生端功能进程，锁屏、键鼠拦截都在这里；
+//   * veyon-server.exe —— 控制连接进程，内置 UltraVNC 服务端（builtin-ultravnc-server.dll）
+//     持续采集桌面并通过帧缓冲推给教师端，教师端「截屏」直接拿这份帧缓冲。
+//     它的采集走 DXGI 桌面复制（ddengine64.dll），不经过 worker 里的 GDI 截屏钩子；
+//     不注入它，教师端拿到的就是完整桌面。早先以为它跑在 session 0 无窗口，
+//     实测在 Console 会话，注册为宿主是安全的。
+// 诊断脚本另采到 veyon-service（服务 VeyonService）、veyon-master、veyon-configurator、
+// veyon-cli、veyon-wcli、veyon-authhelper。按「宁可选错也不漏」全部登记为宿主，
+// 名字本身带 veyon- 前缀，直接按名字认也可以。
 //
 // 路径特征必须是 **\Veyon\** 这种带目录边界的写法，不能直接写 "veyon"：
 // 判据是「整条路径含这一串」，而路径一定含 exe 自己的名字，写 "veyon" 就等于
 // 任何位置的一个 veyon-worker.exe 都会命中，路径检查退化成摆设。
+#define EDU_VEYON_RULES(X) \
+	X(L"veyon-worker.exe") X(L"veyon-server.exe") X(L"veyon-service.exe") \
+	X(L"veyon-master.exe") X(L"veyon-configurator.exe") X(L"veyon-cli.exe") \
+	X(L"veyon-wcli.exe") X(L"veyon-authhelper.exe")
+
 static const EduProcessRule kVeyonRules[] = {
-	{ L"veyon-worker.exe", L"\\Veyon\\" },
+#define EDU_VEYON_PATH_RULE(name) { name, L"\\Veyon\\" },
+	EDU_VEYON_RULES(EDU_VEYON_PATH_RULE)
+#undef EDU_VEYON_PATH_RULE
+#define EDU_VEYON_NAME_RULE(name) { name, nullptr, nullptr },
+	EDU_VEYON_RULES(EDU_VEYON_NAME_RULE)
+#undef EDU_VEYON_NAME_RULE
 };
-// 服务名随发行版和语言变，按「服务的二进制路径里含这个 exe 名」反查。
+#undef EDU_VEYON_RULES
+// 服务 VeyonService -> veyon-service.exe；结束 Veyon 时先停它，再收宿主。
 static const EduGuardRule kVeyonGuards[] = {
-	{ L"veyon-server.exe", nullptr, false },
+	{ L"veyon-service.exe", L"VeyonService", false },
 };
 
+// WeeBack（阿钉 eClass 平台）：默认装在 C:\Program Files (x86)\ading\eClass Client。
+//
+// 它是多进程结构，单靠一个 Student.exe 那种模型套不上：
+//   * mppgclient-ec.exe —— 学生端界面 / 广播窗口宿主；
+//   * mppgsvrc-ec.exe —— 核心控制进程（x64，常驻）；
+//   * scrsender.exe —— 截屏广播进程，GDI BitBlt 与 DXGI 桌面复制双路；
+//   * lock_screen.exe —— 锁屏与键鼠封锁；
+//   * TimerExitWindows.exe —— 关机/重启倒计时。
+// 这些后起的子进程只在教师端下发命令时才会出现，全部登记为宿主，
+// 由主程序扫描接管（见 DxgiCapture 对 scrsender 的默认改写）。
+// 进程名带 -ec 后缀的按名字兜底；scrsender / lock_screen / TimerExitWindows
+// 这类通用名只认安装目录或同目录伴生，避免给无关程序装钩子。
+static const EduProcessRule kWeeBackRules[] = {
+	{ L"mppgclient-ec.exe", L"\\ading\\" },
+	{ L"mppgclient-ec.exe", L"\\eClass Client\\" },
+	{ L"mppgclient-ec.exe", nullptr, nullptr },
+	{ L"mppgsvrc-ec.exe",  L"\\ading\\" },
+	{ L"mppgsvrc-ec.exe",  L"\\eClass Client\\" },
+	{ L"mppgsvrc-ec.exe",  nullptr, nullptr },
+	{ L"scrsender.exe", L"\\ading\\" },
+	{ L"scrsender.exe", L"\\eClass Client\\" },
+	{ L"scrsender.exe", nullptr, L"mppgclient-ec.exe" },
+	{ L"scrsender.exe", nullptr, L"mppgsvrc-ec.exe" },
+	{ L"lock_screen.exe", L"\\ading\\" },
+	{ L"lock_screen.exe", L"\\eClass Client\\" },
+	{ L"lock_screen.exe", nullptr, L"mppgclient-ec.exe" },
+	{ L"lock_screen.exe", nullptr, L"mppgsvrc-ec.exe" },
+	{ L"TimerExitWindows.exe", L"\\ading\\" },
+	{ L"TimerExitWindows.exe", L"\\eClass Client\\" },
+	{ L"TimerExitWindows.exe", nullptr, L"mppgclient-ec.exe" },
+	{ L"TimerExitWindows.exe", nullptr, L"mppgsvrc-ec.exe" },
+	{ L"dyws_agent.exe", L"\\ading\\" },
+	{ L"dyws_agent.exe", L"\\eClass Client\\" },
+	{ L"dyws_agent.exe", nullptr, L"mppgclient-ec.exe" },
+	{ L"dyws_agent.exe", nullptr, L"mppgsvrc-ec.exe" },
+};
+// 守护进程由服务 " eClass Client Service" 拉起（服务名第一个字符确实是空格，
+// 与卸载登记里的写法一致）。名字没命中时 FindServicesByImage 还会按
+// ImagePath 含 mppgsvrc-ec-guard.exe 反查，版本改服务名也不受影响。
+static const EduGuardRule kWeeBackGuards[] = {
+	{ L"mppgsvrc-ec-guard.exe", L" eClass Client Service", false },
+};
+
+// 冷识别（安装态）。关键词：安装目录一级名 ading、子目录 eClass Client、
+// 卸载登记 DisplayName/Publisher 里的 WeeBack / 阿钉。服务名同时给带空格
+// 和不带空格两种写法，扫描注册表键名时只做精确比较。
+static const wchar_t* const kWeeBackColdKeys[] = {
+	L"ading", L"eclass", L"weeback", L"阿钉", L"mppgclient", L"mppgsvrc"
+};
+static const wchar_t* const kWeeBackColdServices[] = {
+	L" eClass Client Service", L"eClass Client Service"
+};
+
+// 冷识别特征（安装态）。关键词取自诊断脚本的稳定厂商特征：
+//   伽卡他卡 gakataka / 中文目录 / GateFace；服务 Smsvc、GakaTakaService
+//   红蜘蛛 3000soft / Red Spider / 红蜘蛛；服务名是待验证项，命中算加分不算确认
+//   联想传奇 Parasaga / cyberclass / 联想传奇；服务 SECService
+//   Veyon veyon；服务 VeyonService；发布者 Veyon Solutions
+static const wchar_t* const kGakatakaColdKeys[] = { L"gakataka", L"伽卡他卡", L"咖卡他卡", L"gateface" };
+static const wchar_t* const kGakatakaColdServices[] = { L"Smsvc", L"GakaTakaService" };
+static const EduColdHint kGakatakaCold = {
+	kGakatakaColdKeys, _countof(kGakatakaColdKeys),
+	kGakatakaColdServices, _countof(kGakatakaColdServices), L"Student.exe" };
+
+static const wchar_t* const kRedSpiderColdKeys[] = { L"3000soft", L"red spider", L"红蜘蛛" };
+static const wchar_t* const kRedSpiderColdServices[] = { L"RedSpiderService", L"RedSpiderGuard", L"RedSpiderUpdate" };
+static const EduColdHint kRedSpiderCold = {
+	kRedSpiderColdKeys, _countof(kRedSpiderColdKeys),
+	kRedSpiderColdServices, _countof(kRedSpiderColdServices), L"REDAgent.exe" };
+
+static const wchar_t* const kParasagaColdKeys[] = { L"parasaga", L"cyberclass", L"联想传奇", L"传奇电子教室" };
+static const wchar_t* const kParasagaColdServices[] = { L"SECService" };
+static const EduColdHint kParasagaCold = {
+	kParasagaColdKeys, _countof(kParasagaColdKeys),
+	kParasagaColdServices, _countof(kParasagaColdServices), L"Student.exe" };
+
+static const wchar_t* const kVeyonColdKeys[] = { L"veyon" };
+static const wchar_t* const kVeyonColdServices[] = { L"VeyonService" };
+static const EduColdHint kVeyonCold = {
+	kVeyonColdKeys, _countof(kVeyonColdKeys),
+	kVeyonColdServices, _countof(kVeyonColdServices), L"veyon-worker.exe" };
+
+static const EduColdHint kWeeBackCold = {
+	kWeeBackColdKeys, _countof(kWeeBackColdKeys),
+	kWeeBackColdServices, _countof(kWeeBackColdServices), L"mppgclient-ec.exe" };
+
 static const EduProduct kEduProducts[] = {
-	{ L"伽卡他卡", kGakatakaRules,  _countof(kGakatakaRules),  kGakatakaGuards,  _countof(kGakatakaGuards) },
-	{ L"红蜘蛛",   kRedSpiderRules, _countof(kRedSpiderRules), kRedSpiderGuards, _countof(kRedSpiderGuards) },
-	{ L"联想传奇", kParasagaRules,  _countof(kParasagaRules),  kParasagaGuards,  _countof(kParasagaGuards) },
-	{ L"Veyon",    kVeyonRules,     _countof(kVeyonRules),     kVeyonGuards,     _countof(kVeyonGuards) },
+	{ L"伽卡他卡", kGakatakaRules,  _countof(kGakatakaRules),  kGakatakaGuards,  _countof(kGakatakaGuards),  &kGakatakaCold },
+	{ L"红蜘蛛",   kRedSpiderRules, _countof(kRedSpiderRules), kRedSpiderGuards, _countof(kRedSpiderGuards), &kRedSpiderCold },
+	{ L"联想传奇", kParasagaRules,  _countof(kParasagaRules),  kParasagaGuards,  _countof(kParasagaGuards),  &kParasagaCold },
+	{ L"Veyon",    kVeyonRules,     _countof(kVeyonRules),     kVeyonGuards,     _countof(kVeyonGuards),     &kVeyonCold },
+	{ L"WeeBack",  kWeeBackRules,   _countof(kWeeBackRules),   kWeeBackGuards,   _countof(kWeeBackGuards),   &kWeeBackCold },
 };
 
 static const int kEduProductCount = _countof(kEduProducts);
@@ -182,26 +349,56 @@ inline bool EduCompanionPresent(const wchar_t* imagePath, const wchar_t* fileNam
 	return false;
 }
 
+// 文本里有没有该产品的厂商关键词（冷识别用，不区分大小写，子串）。
+inline bool EduColdKeywordMatch(const wchar_t* text, const EduColdHint* cold)
+{
+	if (text == nullptr || *text == L'\0' || cold == nullptr) return false;
+	for (int i = 0; i < cold->keywordCount; ++i)
+	{
+		const wchar_t* key = cold->keywords[i];
+		if (key && *key && EduPathContainsNoCase(text, key)) return true;
+	}
+	return false;
+}
+
+// 服务名是不是该产品登记过的已知服务（完整服务名，不区分大小写）。
+inline bool EduColdServiceMatch(const wchar_t* serviceName, const EduColdHint* cold)
+{
+	if (serviceName == nullptr || *serviceName == L'\0' || cold == nullptr) return false;
+	for (int i = 0; i < cold->serviceCount; ++i)
+	{
+		if (cold->services[i] && _wcsicmp(serviceName, cold->services[i]) == 0) return true;
+	}
+	return false;
+}
+
 // 命中返回产品名，否则 nullptr。
+//
+// 两轮匹配：第一轮只比带 pathHint / companion 的具体规则（跨所有产品），这样
+// 同名 exe（Student.exe 属于伽卡他卡也属于联想传奇）由路径/伴生分到正确的那家；
+// 第二轮才比「只认名字」的规则，作为兜底。规则取向是宁可错杀，所以兜底规则
+// 写得很宽（随便哪里的 Student.exe / Teacher.exe 都会归属到某个电子教室）。
 inline const wchar_t* EduCompatMatch(const wchar_t* exeName, const wchar_t* fullPath)
 {
 	if (!exeName || !fullPath) return nullptr;
-	for (int i = 0; i < kEduProductCount; ++i)
+	for (int pass = 0; pass < 2; ++pass)
 	{
-		const EduProduct& product = kEduProducts[i];
-		for (int r = 0; r < product.ruleCount; ++r)
+		for (int i = 0; i < kEduProductCount; ++i)
 		{
-			const EduProcessRule& rule = product.rules[r];
-			if (_wcsicmp(exeName, rule.exe) != 0) continue;
-			if (rule.pathHint && *rule.pathHint)
+			const EduProduct& product = kEduProducts[i];
+			for (int r = 0; r < product.ruleCount; ++r)
 			{
-				if (!EduPathContainsNoCase(fullPath, rule.pathHint)) continue;
+				const EduProcessRule& rule = product.rules[r];
+				if (_wcsicmp(exeName, rule.exe) != 0) continue;
+				const bool hasPath = rule.pathHint && *rule.pathHint;
+				const bool hasCompanion = rule.companion && *rule.companion;
+				const bool specific = hasPath || hasCompanion;
+				if (pass == 0 && !specific) continue;
+				if (pass == 1 && specific) continue;
+				if (hasPath && !EduPathContainsNoCase(fullPath, rule.pathHint)) continue;
+				if (!hasPath && hasCompanion && !EduCompanionPresent(fullPath, rule.companion)) continue;
+				return product.name;
 			}
-			else if (rule.companion && *rule.companion)
-			{
-				if (!EduCompanionPresent(fullPath, rule.companion)) continue;
-			}
-			return product.name;
 		}
 	}
 	return nullptr;
