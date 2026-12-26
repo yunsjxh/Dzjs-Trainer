@@ -4491,6 +4491,12 @@ constexpr wchar_t kAutoUnlockRemovableDisk[] =
 	L"SOFTWARE\\Policies\\Microsoft\\Windows\\RemovableStorageDevices\\{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}";
 constexpr wchar_t kAutoUnlockRemovableCd[] =
 	L"SOFTWARE\\Policies\\Microsoft\\Windows\\RemovableStorageDevices\\{53f56307-b6bf-11d0-94f2-00a0c91efb8b}";
+constexpr wchar_t kAutoUnlockChrome[] = L"SOFTWARE\\Policies\\Google\\Chrome";
+constexpr wchar_t kAutoUnlockEdge[] = L"SOFTWARE\\Policies\\Microsoft\\Edge";
+constexpr wchar_t kAutoUnlockFirefox[] = L"SOFTWARE\\Policies\\Mozilla\\Firefox";
+constexpr wchar_t kAutoUnlockIeZones3[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\3";
+constexpr wchar_t kAutoUnlockIeRestrictions[] = L"Software\\Policies\\Microsoft\\Internet Explorer\\Restrictions";
+constexpr wchar_t kAutoUnlockIeLegacy[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Internet Explorer";
 #define DZJS_AUTO_IFEO_KEY(exe) L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" exe
 #define DZJS_AUTO_POLICY_BOTH(path, name) \
 	{ HKEY_CURRENT_USER, path, name, 0, RegFixMode::RemoveValue }, \
@@ -4566,6 +4572,37 @@ static const RegFix kAutoUnlockFixes[] = {
 	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"sethc.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
 	// 机房管理助手把收藏夹链接栏开关写 1；假快捷方式和导航 .url 是文件，只在系统修复页删。
 	{ HKEY_CURRENT_USER, L"Software\\Microsoft\\Internet Explorer\\LinksBar", L"Enabled", 0, RegFixMode::SetDword },
+	// 浏览器策略：禁下载、禁另存、禁 F12、禁离线小游戏
+	{ HKEY_CURRENT_USER, kAutoUnlockIeZones3, L"1803", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockIeZones3, L"2200", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockIeRestrictions, L"NoBrowserSaveAs", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockIeRestrictions, L"NoBrowserSaveAs", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockIeLegacy, L"NoBrowserSaveAs", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockIeLegacy, L"NoBrowserSaveAs", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockChrome, L"DownloadRestrictions", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockChrome, L"DownloadRestrictions", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockChrome, L"SaveAs", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockChrome, L"SaveAs", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockEdge, L"DownloadRestrictions", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockEdge, L"DownloadRestrictions", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockEdge, L"SaveAs", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockEdge, L"SaveAs", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockFirefox, L"DisableDownloads", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockFirefox, L"DisableDownloads", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockFirefox, L"BlockAboutDownloads", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockFirefox, L"BlockAboutDownloads", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockChrome, L"DeveloperToolsAvailability", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockChrome, L"DeveloperToolsAvailability", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockEdge, L"DeveloperToolsAvailability", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockEdge, L"DeveloperToolsAvailability", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockFirefox, L"DeveloperToolsAvailability", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockFirefox, L"DeveloperToolsAvailability", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockFirefox, L"DisableDeveloperTools", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockFirefox, L"DisableDeveloperTools", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockChrome, L"AllowDinosaurEasterEgg", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockChrome, L"AllowDinosaurEasterEgg", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, kAutoUnlockEdge, L"AllowSurfGame", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockEdge, L"AllowSurfGame", 0, RegFixMode::RemoveValue },
 };
 #undef DZJS_AUTO_IFEO_KEY
 #undef DZJS_AUTO_POLICY_BOTH

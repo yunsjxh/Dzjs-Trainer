@@ -7557,6 +7557,11 @@ constexpr wchar_t kExplorerRunKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVer
 constexpr wchar_t kEdgePolicyKey[] = L"SOFTWARE\\Policies\\Microsoft\\Edge";
 constexpr wchar_t kStorePolicyKey[] = L"SOFTWARE\\Policies\\Microsoft\\WindowsStore";
 constexpr wchar_t kShowAllKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\Folder\\Hidden\\SHOWALL";
+constexpr wchar_t kChromePolicyKey[] = L"SOFTWARE\\Policies\\Google\\Chrome";
+constexpr wchar_t kFirefoxPolicyKey[] = L"SOFTWARE\\Policies\\Mozilla\\Firefox";
+constexpr wchar_t kIeZones3Key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\Zones\\3";
+constexpr wchar_t kIeRestrictionsKey[] = L"Software\\Policies\\Microsoft\\Internet Explorer\\Restrictions";
+constexpr wchar_t kIeLegacyPolicyKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Internet Explorer";
 // 映像劫持：别的程序可以把某个 exe 的调试器换掉，双击它就变成启动另一个程序，
 // 甚至直接返回、什么都不做。路径是 IFEO 键下一层子键，只能拼字面量，所以用宏。
 #define DZJS_IFEO_KEY(exe) L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" exe
@@ -7672,6 +7677,43 @@ const RepairEntry kRepairEntries[] = {
 		  { HKEY_CURRENT_USER, L"Software\\Microsoft\\IE\\Main", L"Start Page", 0, true },
 		  { HKEY_USERS, L".DEFAULT\\SOFTWARE\\Microsoft\\IE\\Main", L"Start Page", 0, true },
 		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Software\\Microsoft\\IE\\Main", L"Start Page", 0, true } } },
+	// 禁下载/禁另存：IE 是 Zones\3 的 1803(文件下载) 和 2200(自动提示)，加 NoBrowserSaveAs；
+	// Chrome/Edge 是 DownloadRestrictions 和 SaveAs；Firefox 是 DisableDownloads/BlockAboutDownloads。
+	{ L"IE 下载与另存", L"IE 里点下载或「另存为」没反应，菜单是灰的。",
+		{ { HKEY_CURRENT_USER, kIeZones3Key, L"1803", 0, true },
+		  { HKEY_CURRENT_USER, kIeZones3Key, L"2200", 0, true },
+		  { HKEY_CURRENT_USER, kIeRestrictionsKey, L"NoBrowserSaveAs", 0, true },
+		  { HKEY_LOCAL_MACHINE, kIeRestrictionsKey, L"NoBrowserSaveAs", 0, true },
+		  { HKEY_CURRENT_USER, kIeLegacyPolicyKey, L"NoBrowserSaveAs", 0, true },
+		  { HKEY_LOCAL_MACHINE, kIeLegacyPolicyKey, L"NoBrowserSaveAs", 0, true } } },
+	{ L"Chrome/Edge/Firefox 下载限制", L"浏览器下不了文件，也没有「另存为」。",
+		{ { HKEY_CURRENT_USER, kChromePolicyKey, L"DownloadRestrictions", 0, true },
+		  { HKEY_LOCAL_MACHINE, kChromePolicyKey, L"DownloadRestrictions", 0, true },
+		  { HKEY_CURRENT_USER, kChromePolicyKey, L"SaveAs", 0, true },
+		  { HKEY_LOCAL_MACHINE, kChromePolicyKey, L"SaveAs", 0, true },
+		  { HKEY_CURRENT_USER, kEdgePolicyKey, L"DownloadRestrictions", 0, true },
+		  { HKEY_LOCAL_MACHINE, kEdgePolicyKey, L"DownloadRestrictions", 0, true },
+		  { HKEY_CURRENT_USER, kEdgePolicyKey, L"SaveAs", 0, true },
+		  { HKEY_LOCAL_MACHINE, kEdgePolicyKey, L"SaveAs", 0, true },
+		  { HKEY_CURRENT_USER, kFirefoxPolicyKey, L"DisableDownloads", 0, true },
+		  { HKEY_LOCAL_MACHINE, kFirefoxPolicyKey, L"DisableDownloads", 0, true },
+		  { HKEY_CURRENT_USER, kFirefoxPolicyKey, L"BlockAboutDownloads", 0, true },
+		  { HKEY_LOCAL_MACHINE, kFirefoxPolicyKey, L"BlockAboutDownloads", 0, true } } },
+	{ L"浏览器开发者工具", L"F12 和「开发者工具」菜单全被策略关掉。",
+		{ { HKEY_CURRENT_USER, kChromePolicyKey, L"DeveloperToolsAvailability", 0, true },
+		  { HKEY_LOCAL_MACHINE, kChromePolicyKey, L"DeveloperToolsAvailability", 0, true },
+		  { HKEY_CURRENT_USER, kEdgePolicyKey, L"DeveloperToolsAvailability", 0, true },
+		  { HKEY_LOCAL_MACHINE, kEdgePolicyKey, L"DeveloperToolsAvailability", 0, true },
+		  { HKEY_CURRENT_USER, kFirefoxPolicyKey, L"DeveloperToolsAvailability", 0, true },
+		  { HKEY_LOCAL_MACHINE, kFirefoxPolicyKey, L"DeveloperToolsAvailability", 0, true },
+		  { HKEY_CURRENT_USER, kFirefoxPolicyKey, L"DisableDeveloperTools", 0, true },
+		  { HKEY_LOCAL_MACHINE, kFirefoxPolicyKey, L"DisableDeveloperTools", 0, true } } },
+	// 断网之后的离线小游戏：Chrome 恐龙、Edge 冲浪都靠这个策略关。
+	{ L"浏览器离线小游戏", L"断网时的恐龙和冲浪小游戏被禁了。",
+		{ { HKEY_CURRENT_USER, kChromePolicyKey, L"AllowDinosaurEasterEgg", 0, true },
+		  { HKEY_LOCAL_MACHINE, kChromePolicyKey, L"AllowDinosaurEasterEgg", 0, true },
+		  { HKEY_CURRENT_USER, kEdgePolicyKey, L"AllowSurfGame", 0, true },
+		  { HKEY_LOCAL_MACHINE, kEdgePolicyKey, L"AllowSurfGame", 0, true } } },
 	{ L"任务栏右键", L"右键任务栏是空的，从这里进任务管理器也不行。",
 		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoTrayContextMenu", 0, true },
 		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoTrayContextMenu", 0, true } } },
@@ -7753,7 +7795,7 @@ const RepairTool kRepairTools[] = {
 constexpr int kRepairToolCount = static_cast<int>(sizeof(kRepairTools) / sizeof(kRepairTools[0]));
 // 这两个数组的格数写死在 MainWindow.h 里（命中矩形要提前占位），条目数变了
 // 就会越界写，所以在这里卡住。
-static_assert(kRepairEntryCount == 32, "repairRowRects 是 32 格，改条目数要同步");
+static_assert(kRepairEntryCount == 36, "repairRowRects 是 36 格，改条目数要同步");
 static_assert(kRepairToolCount == 12, "repairToolRects 是 12 格，改工具数要同步");
 
 // 策略改完，外壳不会主动重读。广播一次比要求用户注销温和，超时就放弃 ——
