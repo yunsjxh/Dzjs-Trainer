@@ -266,4 +266,4 @@ WindowedPercent=70
 
 ## 许可证
 
-本项目采用 [MIT License](LICENSE)。使用、修改和分发时请保留原有版权与许可证声明。
+本项目采用 [GPL-3.0](LICENSE)（GNU General Public License v3.0）许可。可以自由使用、修改和分发，分发修改版或衍生作品时须同样以 GPL-3.0 开源并保留版权声明。上游 JiYu Trainer 的 MIT 许可与版权仍归原作者快乐的梦鱼所有。
