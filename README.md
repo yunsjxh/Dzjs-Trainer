@@ -284,4 +284,4 @@ WindowedPercent=70
 
 ---
 
-![界面预览](https://dzjstrainer.xn--9kq396ceqaq4si9m.cn/assets/overview-dark.png)
+![Star History](https://api.star-history.com/image?repos=yunsjxh/Dzjs-Trainer&type=Date&theme=dark&legend=top-left)
