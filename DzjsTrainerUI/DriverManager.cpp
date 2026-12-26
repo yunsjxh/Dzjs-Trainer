@@ -13,7 +13,10 @@
 // 全部都是只读枚举，只有点卸载时才动：停服务、禁启动、必要时按名卸载 minifilter。
 #include "stdafx.h"
 #include "DriverManager.h"
+#include "../DzjsTrainer/AppPublic.h"
 #include "../DzjsTrainer/DriverSignaturePolicy.h"
+
+extern JTApp* currentApp;
 
 #include <fltUser.h>
 #include <fwpmu.h>
@@ -917,6 +920,21 @@ void Scan(DmScanResult* result)
 	std::unordered_map<std::wstring, DWORD> states;
 	QueryRunningServices(&states);
 
+	// 本程序自己的主驱动：按服务名和映像路径认领（服务名是日期生成的随机串，
+	// 路径是程序目录下同一天随机名的 .sys）。两个都只作保护，不参与卸载判断。
+	const std::wstring ownServiceLower = Lower(
+		JTAppGetDriverServiceNameDirect() ? JTAppGetDriverServiceNameDirect() : L"");
+	std::wstring ownPathLower;
+	if (currentApp != nullptr) {
+		LPCWSTR ownPath = currentApp->GetPartFullPath(PART_DRIVER);
+		if (ownPath != nullptr && ownPath[0] != L'\0') ownPathLower = Lower(ownPath);
+	}
+	const auto isOwnDriver = [&](const std::wstring& serviceLower, const std::wstring& resolvedPath) {
+		if (!ownServiceLower.empty() && serviceLower == ownServiceLower) return true;
+		return !ownPathLower.empty() && !resolvedPath.empty() &&
+			Lower(resolvedPath) == ownPathLower;
+	};
+
 	std::unordered_map<std::wstring, std::vector<DmAttachment>> attachMap;
 	std::unordered_map<std::wstring, std::wstring> ndisComponents;
 	std::unordered_set<std::wstring> liveFilters;
@@ -998,10 +1016,14 @@ void Scan(DmScanResult* result)
 		if (ndis != ndisComponents.end()) driver.ndisComponentId = ndis->second;
 
 		ClassifySignature(&driver);
+		driver.isOwn = isOwnDriver(lowerName, driver.resolvedPath);
 		driver.purpose = InferPurpose(lowerName, driver.displayName, fileName, !driver.attachments.empty());
+		if (driver.isOwn) {
+			driver.purpose = L"本程序驱动 · 训练器自身内核驱动";
+		}
 		// 微软核心网络组件（tcpip / mpsdrv / HTTP / mrxsmb / WdNisDrv 等）也会导入
 		// fwpkclnt，但它们不是挂在栈上的过滤驱动，只对非微软签名驱动做这条推断。
-		if (driver.trust != DmTrust::Microsoft && driver.running && driver.attachments.empty() &&
+		if (!driver.isOwn && driver.trust != DmTrust::Microsoft && driver.running && driver.attachments.empty() &&
 			DriverImportsModule(driver.resolvedPath, L"fwpkclnt.sys")) {
 			// 已登记 provider 的由 QueryWfpFilters 处理；这里兜底自注册、无 serviceName 的 callout 驱动。
 			DmAttachment wfp;
@@ -1010,15 +1032,26 @@ void Scan(DmScanResult* result)
 			driver.attachments.push_back(std::move(wfp));
 			driver.purpose = InferPurpose(lowerName, driver.displayName, fileName, true);
 		}
-		if (const KnownDriver* known = FindKnownDriver(lowerName)) {
+		if (driver.isOwn) {
+			driver.vendor = L"Dzjs Trainer";
+		}
+		else if (const KnownDriver* known = FindKnownDriver(lowerName)) {
 			driver.vendor = known->vendor;
 		}
 		else {
 			driver.vendor = InferVendor(driver.signer, driver.resolvedPath);
 		}
-		// 有服务键的非微软驱动都给卸载入口；启动类型 / NDIS 绑定 / 类过滤引用
-		// 由 Unload 按类型先做解除再停，不再在列表里预判成「不可卸载」。
-		driver.canUnload = driver.trust != DmTrust::Microsoft;
+		if (driver.isOwn) {
+			// 禁止拆本程序驱动：界面不摆卸载/强拆按钮，这里也堵住卸载入口；
+			// 内核强拆接口另有自身 DriverObject 拒绝和令牌授权两层。
+			driver.canUnload = false;
+			driver.unloadBlock = L"本程序驱动受保护，禁止卸载/强拆";
+		}
+		else {
+			// 有服务键的非微软驱动都给卸载入口；启动类型 / NDIS 绑定 / 类过滤引用
+			// 由 Unload 按类型先做解除再停，不再在列表里预判成「不可卸载」。
+			driver.canUnload = driver.trust != DmTrust::Microsoft;
+		}
 		result->drivers.push_back(std::move(driver));
 	}
 	RegCloseKey(services);
@@ -1058,6 +1091,8 @@ void Scan(DmScanResult* result)
 		const int ga = groupOf(a);
 		const int gb = groupOf(b);
 		if (ga != gb) return ga < gb;
+		// 本程序驱动在同组里排最前，一眼能看到它被锁定保护。
+		if (a.isOwn != b.isOwn) return a.isOwn;
 		if (ga == 0) {
 			const bool am = a.trust == DmTrust::Microsoft;
 			const bool bm = b.trust == DmTrust::Microsoft;
@@ -1089,6 +1124,10 @@ bool Unload(const DmDriver& driver, std::wstring* message)
 	};
 	if (driver.service.empty()) {
 		setMessage(L"服务名为空");
+		return false;
+	}
+	if (driver.isOwn) {
+		setMessage(L"本程序驱动受保护，禁止卸载");
 		return false;
 	}
 	if (driver.trust == DmTrust::Microsoft) {

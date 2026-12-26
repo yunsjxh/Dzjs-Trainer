@@ -12582,6 +12582,7 @@ const wchar_t* ForceFailureHint(LONG status)
 	switch (static_cast<ULONG>(status)) {
 	case 0xC0000034UL: return L"找不到该驱动的 DriverObject（可能未加载或已卸载）";
 	case 0xC000003AUL: return L"找不到该驱动的对象路径";
+	case 0xC0000061UL: return L"强拆授权令牌无效（内核验签未通过）";
 	case 0xC0000022UL: return L"目标被拒绝强拆（系统关键驱动或本驱动自身）";
 	case 0xC000007AUL: return L"该驱动没有 DriverUnload 例程";
 	case 0xC0000184UL: return L"目标不是已加载的驱动映像";
@@ -12696,6 +12697,10 @@ void MainWindow::UnloadDriverAt(int driverIndex)
 	if (dmUnloadRunning || dmForceRunning) return;
 	if (driverIndex < 0 || driverIndex >= static_cast<int>(dmDrivers.size())) return;
 	const DmDriver driver = dmDrivers[static_cast<size_t>(driverIndex)];
+	if (driver.isOwn) {
+		ShowFastTip(L"本程序驱动受保护，禁止卸载");
+		return;
+	}
 	if (driver.trust == DmTrust::Microsoft || !driver.canUnload) return;
 	std::wstring prompt = L"确定卸载驱动 " + driver.service + L"？\n\n"
 		L"将先尝试停止该驱动，再删除它的服务注册（不可撤销）；"
@@ -12758,6 +12763,10 @@ void MainWindow::ForceUnloadDriverAt(int driverIndex)
 	if (dmForceRunning || dmUnloadRunning) return;
 	if (driverIndex < 0 || driverIndex >= static_cast<int>(dmDrivers.size())) return;
 	const DmDriver driver = dmDrivers[static_cast<size_t>(driverIndex)];
+	if (driver.isOwn) {
+		ShowFastTip(L"本程序驱动受保护，禁止强拆");
+		return;
+	}
 	if (driver.trust == DmTrust::Microsoft) return;
 	std::wstring prompt = L"确定对驱动 " + driver.service + L" 执行 DriverObject 强拆？\n\n"
 		L"这会绕过 SCM / FltMgr 的停止握手，由内核直接操作该驱动的 DriverObject：\n"
@@ -12766,7 +12775,8 @@ void MainWindow::ForceUnloadDriverAt(int driverIndex)
 		L"3. 删除残留的 DeviceObject，并把 DriverObject 标为临时对象\n"
 		L"4. 不删除服务注册，也不删除 .sys 文件\n\n"
 		L"驱动仍在处理 IRP、或仍有线程在驱动映像里运行时，强拆后可能立即蓝屏。\n"
-		L"仅用于 SCM / FltMgr 拒绝卸载的第三方驱动，操作不可撤销。\n";
+		L"仅用于 SCM / FltMgr 拒绝卸载的第三方驱动，操作不可撤销。\n"
+		L"内核会校验解锁令牌（ECDSA 签名，AES 加密内嵌），令牌无效直接拒绝。\n";
 	if (!driver.attachments.empty()) {
 		prompt += L"\n该驱动当前挂在设备栈上：" + driver.attachments[0].text + L"\n";
 	}
@@ -12808,9 +12818,14 @@ void MainWindow::FinishDriverForce(DmForceResult* result)
 	std::wstring message;
 	bool ok = false;
 	if (!r.ok) {
-		wchar_t buffer[96] = {};
-		swprintf_s(buffer, L"调用内核接口失败（错误 %lu）", r.lastError);
-		message = buffer;
+		if (r.lastError == ERROR_INVALID_DATA) {
+			message = L"解锁令牌缺失或无法解密，无法授权强拆";
+		}
+		else {
+			wchar_t buffer[96] = {};
+			swprintf_s(buffer, L"调用内核接口失败（错误 %lu）", r.lastError);
+			message = buffer;
+		}
 	}
 	else if (r.status >= 0 && r.stage >= 5UL) {
 		ok = true;
@@ -12958,8 +12973,8 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 
 			const float nameW = (std::max)(96.0f, (std::min)(178.0f, rowW * 0.34f));
 			TextSingleLine(g, driver.service.c_str(), rowX + 16, ry + 6, nameW, 20, 12, FontStyleBold, titleColor);
-			const bool hasUnload = driver.canUnload;
-			const bool hasForce = driver.trust != DmTrust::Microsoft;
+			const bool hasUnload = driver.canUnload && !driver.isOwn;
+			const bool hasForce = driver.trust != DmTrust::Microsoft && !driver.isOwn;
 			const bool twoButtons = hasUnload && hasForce;
 			const float purposeReserve = twoButtons ? 158.0f : ((hasUnload || hasForce) ? 104.0f : 18.0f);
 			const float detailReserve = twoButtons ? 136.0f : ((hasUnload || hasForce) ? 96.0f : 0.0f);
@@ -12969,7 +12984,10 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 				FontStyleBold, accent);
 
 			std::wstring detail;
-			if (driver.trust != DmTrust::Microsoft && !driver.canUnload && !driver.unloadBlock.empty()) {
+			if (driver.isOwn) {
+				detail = L"受保护：本程序驱动（禁止卸载/强拆） · ";
+			}
+			else if (driver.trust != DmTrust::Microsoft && !driver.canUnload && !driver.unloadBlock.empty()) {
 				detail = L"无法卸载：" + driver.unloadBlock + L" · ";
 			}
 			detail += L"签名：" + driver.signer;
@@ -13041,16 +13059,50 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 			FontStyleRegular, warnColor);
 	}
 
-	// 右侧概况卡
+	// 右侧：上半是「本程序驱动」单独状态面板，下半是扫描概况。
 	const float tx = x + leftW + 16.0f;
-	SoftShadow(g, RectF(tx, y, sideW, cardH), 12, d);
-	FillRound(g, RectF(tx, y, sideW, cardH), 12, C(d, 255, 255, 255, 33, 40, 37));
-	Text(g, L"扫描概况", tx + 22, y + 16, 200, 24, 14, FontStyleBold, titleColor);
-	dmRefreshRect = ToRect(RectF(tx + 18, y + 52, sideW - 36, 38));
-	PaintButton(g, RectF(tx + 18, y + 52, sideW - 36, 38),
+	const float ownH = 170.0f;
+	SoftShadow(g, RectF(tx, y, sideW, ownH), 12, d);
+	FillRound(g, RectF(tx, y, sideW, ownH), 12, C(d, 255, 255, 255, 33, 40, 37));
+	Text(g, L"本程序驱动", tx + 22, y + 14, 140, 24, 14, FontStyleBold, titleColor);
+	{
+		const DriverStatusInfo& status = CurrentDriverStatus();
+		const wchar_t* stateText = L"未安装";
+		Color stateColor = mutedColor;
+		if (status.handleOpen || status.serviceRunning) {
+			stateText = status.handleOpen ? L"已连接" : L"运行中";
+			stateColor = primary;
+		}
+		else if (status.serviceExists) {
+			stateText = L"已停止";
+			stateColor = warnColor;
+		}
+		Text(g, stateText, tx + sideW - 104.0f, y + 18, 80.0f, 18, 11, FontStyleBold, stateColor, StringAlignmentFar);
+		const std::wstring service = status.serviceName.empty() ? std::wstring(L"—") : status.serviceName;
+		TextSingleLine(g, L"服务名", tx + 22, y + 48, 60, 16, 10, FontStyleRegular, mutedColor);
+		TextSingleLine(g, service.c_str(), tx + 86, y + 45, sideW - 108, 20, 11, FontStyleBold, titleColor);
+		const wchar_t* rowLabel[3] = { L"卸载 / 强拆", L"自拆保护", L"守卫白名单" };
+		const wchar_t* rowValue[3] = { L"解锁令牌（ECDSA）", L"界面 + 内核禁止", L"加载时强制加入" };
+		for (int i = 0; i < 3; ++i) {
+			const float rowY = y + 74.0f + i * 24.0f;
+			TextSingleLine(g, rowLabel[i], tx + 22, rowY, 76, 16, 10, FontStyleRegular, mutedColor);
+			TextSingleLine(g, rowValue[i], tx + 100, rowY - 1.0f, sideW - 120, 18, 11, FontStyleBold,
+				i == 2 ? primary : titleColor);
+		}
+		TextSingleLine(g, L"令牌 AES-256 加密内嵌，内核验签后才执行", tx + 22, y + 146, sideW - 44, 16, 9.5f,
+			FontStyleRegular, mutedColor);
+	}
+
+	const float scanY = y + ownH + 12.0f;
+	const float scanH = (std::max)(240.0f, cardH - ownH - 12.0f);
+	SoftShadow(g, RectF(tx, scanY, sideW, scanH), 12, d);
+	FillRound(g, RectF(tx, scanY, sideW, scanH), 12, C(d, 255, 255, 255, 33, 40, 37));
+	Text(g, L"扫描概况", tx + 22, scanY + 16, 200, 24, 14, FontStyleBold, titleColor);
+	dmRefreshRect = ToRect(RectF(tx + 18, scanY + 52, sideW - 36, 38));
+	PaintButton(g, RectF(tx + 18, scanY + 52, sideW - 36, 38),
 		dmScanRunning ? L"正在扫描…" : L"重新扫描", kDriverRefresh, ButtonStyle::Tonal, 18, -1, !dmScanRunning);
 
-	float sy = y + 108.0f;
+	float sy = scanY + 108.0f;
 	auto statRow = [&](const wchar_t* label, int value, const Color& valueColor) {
 		wchar_t number[24] = {};
 		swprintf_s(number, L"%d", value);
@@ -13063,24 +13115,18 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 	statRow(L"微软官方签名", ms, mutedColor);
 	statRow(L"可卸载（非微软）", unloadable, titleColor);
 
-	sy += 12.0f;
+	sy += 10.0f;
 	Text(g, L"判定与操作", tx + 22, sy, 200, 22, 12, FontStyleBold, titleColor);
-	sy += 26.0f;
+	sy += 24.0f;
 	static const wchar_t* const kNotes[] = {
-		L"· 风险项 = 正在挂载的过滤驱动",
+		L"· 风险项 = 挂在设备栈上的过滤驱动",
 		L"  （minifilter / 类过滤 / NDIS / WFP）",
-		L"· 归属看 Authenticode 签名主体",
-		L"  和已确认的电子教室驱动表",
-		L"· 用途按名字特征推测，仅供参考",
-		L"· 卸载 = 停驱动 + 删服务注册",
-		L"  minifilter 先按名卸载；类过滤先",
-		L"  摘除类清单；NDIS 先解绑网卡",
-		L"· 停不下则标记删除，重启后移除",
-		L"  不删 .sys；微软签名项不卸载",
-		L"· 强拆 = 绕过 SCM/FltMgr，直接对",
-		L"  DriverObject 封入口、调",
-		L"  DriverUnload、删 DeviceObject",
-		L"  风险高，处理中或仍有线程时可能蓝屏",
+		L"· 归属看签名主体和已知电子教室驱动表",
+		L"· 卸载 = 停驱动 + 删服务注册，不删 .sys",
+		L"  类过滤先摘清单，NDIS 先解绑网卡",
+		L"· 强拆 = 绕过 SCM 直接拆 DriverObject",
+		L"  需解锁令牌授权；目标仍活动时可能蓝屏",
+		L"· 本程序驱动禁止卸载 / 强拆",
 	};
 	for (const wchar_t* line : kNotes) {
 		TextSingleLine(g, line, tx + 22, sy, sideW - 44, 16, 10, FontStyleRegular, mutedColor);

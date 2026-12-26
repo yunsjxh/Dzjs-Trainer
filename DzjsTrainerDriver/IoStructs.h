@@ -169,7 +169,8 @@ typedef struct tag_JDRV_GUARD_STATUS {
 } JDRV_GUARD_STATUS, *PJDRV_GUARD_STATUS;
 #pragma pack(pop)
 
-/* DriverObject 强拆：请求只带服务名或 DriverObject 名称，响应回填每一步的结果。 */
+/* DriverObject 强拆：请求带服务名（或 DriverObject 名称）和与 CTL_UNINIT 同一份
+ * 解锁令牌（ECDSA 签名，EXE 里 AES 加密内嵌），驱动验签通过才会执行；响应回填每一步的结果。 */
 #define JDRV_FORCE_UNLOAD_NAME_CHARS 64UL
 
 #define JDRV_FORCE_UNLOAD_STAGE_RESOLVED 1UL
@@ -188,6 +189,7 @@ typedef struct tag_JDRV_FORCE_UNLOAD_REQUEST {
     unsigned long flags;
     unsigned long reserved;
     unsigned short name[JDRV_FORCE_UNLOAD_NAME_CHARS];
+    JDRV_UNLOAD_TOKEN token;
 } JDRV_FORCE_UNLOAD_REQUEST, *PJDRV_FORCE_UNLOAD_REQUEST;
 
 typedef struct tag_JDRV_FORCE_UNLOAD_RESPONSE {

@@ -37,6 +37,7 @@ struct DmDriver {
 	DWORD start = 4;
 	DWORD serviceType = 0;
 	bool running = false;                 // SCM 回报当前状态是否 RUNNING
+	bool isOwn = false;                   // 本程序自己的主驱动：界面不提供卸载/强拆，接口也拒绝
 	bool canUnload = false;               // 非微软签名且有对应服务键时提供卸载
 	std::vector<DmAttachment> attachments; // 挂载点；非空 = 挂在设备栈/过滤栈上
 	std::wstring unloadBlock;             // 非空 = 无法卸载的原因（仅无服务键的随宿主组件）

@@ -328,8 +328,24 @@ DWORD WINAPI DriverGuardThreadProc(LPVOID)
 	if (currentApp != NULL) {
 		LPCWSTR ownDriver = currentApp->GetPartFullPath(PART_DRIVER);
 		if (ownDriver != NULL && ownDriver[0] != L'\0') {
-			// 自身驱动始终入白名单（自签证书，走 JiYu 例外规则）。
-		TryBuildEntry(ownDriver, &fastEntries, &seen, true, nullptr, &counters);
+			// 本程序驱动无条件入白名单：不走签名信任判断。换签名证书、测试签名或
+			// 信任链不过时，守卫也不能把要加载的主驱动拦在门外。放在最前面，
+			// 同名的后续枚举条目（已加载模块列表等）按 seen 去重后不会再漏。
+			const std::wstring ownName = Lowercase(BasenameOf(ownDriver));
+			const bool ownAdded = TryBuildEntry(
+				ownDriver, &fastEntries, &seen, false, nullptr, &counters);
+			if (currentLogger) {
+				if (ownAdded) {
+					currentLogger->LogInfo(
+						L"Driver guard own-driver whitelist entry added: name=%s",
+						ownName.c_str());
+				}
+				else {
+					currentLogger->LogError(
+						L"Driver guard own-driver whitelist entry failed: path=%s",
+						ownDriver);
+				}
+			}
 		}
 	}
 	EnumerateLoadedDrivers(&fastEntries, &seen, &counters);

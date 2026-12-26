@@ -10,6 +10,12 @@
 
 #include "Driver64.h"
 #include "DriverUnload64.h"
+#include "UnloadToken64.h"
+
+// 请求里 name 之后紧跟 144 字节解锁令牌，结构布局和用户态 IoStructs.h 一致。
+C_ASSERT(sizeof(JDRV_UNLOAD_TOKEN) == 144);
+C_ASSERT(FIELD_OFFSET(JDRV_FORCE_UNLOAD_REQUEST, token) == 144);
+C_ASSERT(sizeof(JDRV_FORCE_UNLOAD_REQUEST) == 288);
 
 #define JDRV_FU_POOL_TAG 'uFdJ'
 #define JDRV_FU_LOOKUP_TAG 'lFdJ'
@@ -547,6 +553,7 @@ JdrvForceUnloadDriver(
     )
 {
     WCHAR requested[JDRV_FORCE_UNLOAD_NAME_CHARS + 1];
+    JDRV_UNLOAD_TOKEN token;
     ULONG requestedChars = 0UL;
     const WCHAR* leafName;
     PDRIVER_OBJECT driverObject = NULL;
@@ -564,14 +571,15 @@ JdrvForceUnloadDriver(
         OutputLength < sizeof(JDRV_FORCE_UNLOAD_RESPONSE)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    if (Request->size < sizeof(JDRV_FORCE_UNLOAD_REQUEST) ||
+    if (Request->size != sizeof(JDRV_FORCE_UNLOAD_REQUEST) ||
         Request->version != JDRV_PROTOCOL_VERSION) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    // METHOD_BUFFERED 的请求和响应共用同一块 SystemBuffer：先拷名字，再清响应。
+    // METHOD_BUFFERED 的请求和响应共用同一块 SystemBuffer：先拷名字和令牌，再清响应。
     RtlCopyMemory(requested, Request->name, JDRV_FORCE_UNLOAD_NAME_CHARS * sizeof(WCHAR));
     requested[JDRV_FORCE_UNLOAD_NAME_CHARS] = L'\0';
+    RtlCopyMemory(&token, &Request->token, sizeof(token));
     while (requestedChars < JDRV_FORCE_UNLOAD_NAME_CHARS && requested[requestedChars] != L'\0') {
         requestedChars += 1UL;
     }
@@ -580,6 +588,17 @@ JdrvForceUnloadDriver(
     Response->size = sizeof(*Response);
     Response->version = JDRV_PROTOCOL_VERSION;
     *Information = sizeof(*Response);
+
+    // 同等级保护：强拆必须带 CTL_UNINIT 同一份 ECDSA 解锁令牌。没有令牌的
+    // 管理员进程只能拿到 STATUS_PRIVILEGE_NOT_HELD，碰不到任何 DriverObject。
+    status = JdrvValidateUnloadToken(&token, sizeof(token));
+    RtlSecureZeroMemory(&token, sizeof(token));
+    if (!NT_SUCCESS(status)) {
+        Response->status = STATUS_PRIVILEGE_NOT_HELD;
+        Response->detailStatus = status;
+        return STATUS_SUCCESS;
+    }
+
     if (requestedChars == 0UL || requestedChars >= JDRV_FORCE_UNLOAD_NAME_CHARS) {
         Response->status = STATUS_INVALID_PARAMETER;
         Response->detailStatus = STATUS_INVALID_PARAMETER;

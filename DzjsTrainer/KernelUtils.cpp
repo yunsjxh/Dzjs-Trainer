@@ -308,25 +308,42 @@ BOOL KFForceUnloadDriver(LPCWSTR driverName, KFForceUnloadResult* result)
 		SetLastError(ERROR_INVALID_HANDLE);
 		return FALSE;
 	}
+	// 同等级保护：强拆请求和主驱动卸载用同一份解锁令牌（ECDSA 签名，AES 加密内嵌），
+	// 驱动侧验签不过就返回 STATUS_PRIVILEGE_NOT_HELD。
+	JDRV_UNLOAD_TOKEN token = {};
+	if (!LoadEmbeddedUnloadToken(&token)) {
+		currentLogger->LogError(
+			L"Force unload token is missing, invalid, or cannot be decrypted"
+			L" (stage=%s detail=%lu extra=%lu)",
+			g_tokenFailure.stage,
+			g_tokenFailure.detail,
+			g_tokenFailure.extra);
+		SetLastError(ERROR_INVALID_DATA);
+		return FALSE;
+	}
 	JDRV_FORCE_UNLOAD_REQUEST request = {};
 	JDRV_FORCE_UNLOAD_RESPONSE response = {};
 	request.size = sizeof(request);
 	request.version = JDRV_PROTOCOL_VERSION;
+	memcpy(&request.token, &token, sizeof(token));
+	SecureZeroMemory(&token, sizeof(token));
 	wcsncpy_s(
 		reinterpret_cast<wchar_t*>(request.name),
 		JDRV_FORCE_UNLOAD_NAME_CHARS,
 		driverName,
 		_TRUNCATE);
 	DWORD returned = 0;
-	if (!DeviceIoControl(
-			hKDrv,
-			CTL_FORCE_UNLOAD_DRIVER,
-			&request,
-			sizeof(request),
-			&response,
-			sizeof(response),
-			&returned,
-			NULL)) {
+	const BOOL sent = DeviceIoControl(
+		hKDrv,
+		CTL_FORCE_UNLOAD_DRIVER,
+		&request,
+		sizeof(request),
+		&response,
+		sizeof(response),
+		&returned,
+		NULL);
+	SecureZeroMemory(&request.token, sizeof(request.token));
+	if (!sent) {
 		const DWORD error = GetLastError();
 		currentLogger->LogError(
 			L"DeviceIoControl CTL_FORCE_UNLOAD_DRIVER %s failed: %lu",
