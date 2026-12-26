@@ -7568,6 +7568,7 @@ struct RepairOp {
 	DWORD value;            // remove 为 false 时才写
 	bool remove;
 	bool removeKey = false; // true 时删整个子键（name 不用填），用于 IFEO 残留
+	const wchar_t* text = nullptr; // 非空时按 REG_SZ 写这个串（其余按 DWORD 写 value）
 };
 
 constexpr int kRepairOpMax = 16;
@@ -7634,6 +7635,12 @@ const RepairEntry kRepairEntries[] = {
 	{ L"Win 键", L"Win 键和 Win+R、Win+E 全都没反应。",
 		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoWinKeys", 0, true },
 		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoWinKeys", 0, true } } },
+	// 机房管理助手不看系统策略，自己在 HKCU\Software\jfglzs 下记一个字符串开关
+	// win_jian=on 拦掉 Win 键和任务栏右键；恢复就是写回 off，再把任务栏右键策略清零。
+	{ L"Win 键与任务栏右键", L"Win 键按了没反应，右键任务栏也弹不出菜单。",
+		{ { HKEY_CURRENT_USER, L"Software\\jfglzs", L"win_jian", 0, false, false, L"off" },
+		  { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoTrayContextMenu", 0, false },
+		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoTrayContextMenu", 0, false } } },
 	{ L"任务栏右键", L"右键任务栏是空的，从这里进任务管理器也不行。",
 		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoTrayContextMenu", 0, true },
 		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoTrayContextMenu", 0, true } } },
@@ -7702,7 +7709,7 @@ const RepairTool kRepairTools[] = {
 constexpr int kRepairToolCount = static_cast<int>(sizeof(kRepairTools) / sizeof(kRepairTools[0]));
 // 这两个数组的格数写死在 MainWindow.h 里（命中矩形要提前占位），条目数变了
 // 就会越界写，所以在这里卡住。
-static_assert(kRepairEntryCount == 24, "repairRowRects 是 24 格，改条目数要同步");
+static_assert(kRepairEntryCount == 25, "repairRowRects 是 25 格，改条目数要同步");
 static_assert(kRepairToolCount == 12, "repairToolRects 是 12 格，改工具数要同步");
 
 // 策略改完，外壳不会主动重读。广播一次比要求用户注销温和，超时就放弃 ——
@@ -7876,6 +7883,10 @@ int MainWindow::ApplyRepairEntry(int index, std::wstring* detail)
 		LONG status = ERROR_SUCCESS;
 		if (op.remove) {
 			status = RegDeleteValueW(handle, op.name);
+		} else if (op.text != nullptr) {
+			status = RegSetValueExW(handle, op.name, 0, REG_SZ,
+				reinterpret_cast<const BYTE*>(op.text),
+				static_cast<DWORD>((wcslen(op.text) + 1) * sizeof(wchar_t)));
 		} else {
 			const DWORD data = op.value;
 			status = RegSetValueExW(handle, op.name, 0, REG_DWORD,

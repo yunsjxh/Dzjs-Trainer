@@ -4471,13 +4471,14 @@ bool TrainerWorkerInternal::UnLoadAllVirus()
 //             盘符、右键菜单、桌面图标、扩展名、隐藏文件、显示设置、关机、
 //             Win 键、任务栏右键、添加删除程序、IFEO 劫持
 // 和「系统修复」页同一套键；只复位已经存在的值，不新建键。
-enum class RegFixMode { RemoveValue, SetDword };
+enum class RegFixMode { RemoveValue, SetDword, SetString };
 struct RegFix {
 	HKEY root;
 	const wchar_t* key;
 	const wchar_t* name;
 	DWORD value;          // SetDword 用
 	RegFixMode mode;
+	const wchar_t* text = nullptr; // SetString 用
 };
 constexpr wchar_t kAutoUnlockSysPolicy[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
 constexpr wchar_t kAutoUnlockExplorerPolicy[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
@@ -4543,6 +4544,8 @@ static const RegFix kAutoUnlockFixes[] = {
 	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"cmd.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
 	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"msconfig.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
 	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"control.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
+	// 机房管理助手自己的 Win 键/任务栏右键开关存在 HKCU\Software\jfglzs\win_jian（字符串 on/off）
+	{ HKEY_CURRENT_USER, L"Software\\jfglzs", L"win_jian", 0, RegFixMode::SetString, L"off" },
 };
 #undef DZJS_AUTO_IFEO_KEY
 #undef DZJS_AUTO_POLICY_BOTH
@@ -4576,11 +4579,24 @@ static int ApplyAutoUnlockRegFixes(const RegFix* fixes, int count)
 				currentType == REG_DWORD && current == fix.value) {
 				needChange = false;
 			}
+		} else if (fix.mode == RegFixMode::SetString && fix.text != nullptr) {
+			wchar_t current[64] = {};
+			DWORD currentSize = sizeof(current) - sizeof(wchar_t);
+			DWORD currentType = 0;
+			if (RegQueryValueExW(handle, fix.name, nullptr, &currentType,
+					reinterpret_cast<BYTE*>(current), &currentSize) == ERROR_SUCCESS &&
+				currentType == REG_SZ && wcscmp(current, fix.text) == 0) {
+				needChange = false;
+			}
 		}
 		if (needChange) {
 			LONG status = ERROR_SUCCESS;
 			if (fix.mode == RegFixMode::RemoveValue) {
 				status = RegDeleteValueW(handle, fix.name);
+			} else if (fix.mode == RegFixMode::SetString && fix.text != nullptr) {
+				status = RegSetValueExW(handle, fix.name, 0, REG_SZ,
+					reinterpret_cast<const BYTE*>(fix.text),
+					static_cast<DWORD>((wcslen(fix.text) + 1) * sizeof(wchar_t)));
 			} else {
 				const DWORD data = fix.value;
 				status = RegSetValueExW(handle, fix.name, 0, REG_DWORD,
