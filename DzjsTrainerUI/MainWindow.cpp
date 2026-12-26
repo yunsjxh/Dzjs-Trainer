@@ -327,10 +327,12 @@ constexpr wchar_t kCommunitySiteUrl[] = L"https://dzjstrainer.xn--9kq396ceqaq4si
 constexpr int kRepairAll = 159;
 constexpr int kRepairRowFirst = 160;
 constexpr int kRepairToolFirst = 180;
-// 「驱动管理」页：重新扫描按钮 192，可见行的卸载按钮 193..202（hoverProgress 220 格）。
+// 「驱动管理」页：重新扫描按钮 192、标题行右侧的刷新按钮 203，可见行的卸载按钮 193..202
+// （hoverProgress 220 格）。
 constexpr int kDriverRefresh = 192;
 constexpr int kDriverRowFirst = 193;
 constexpr int kDriverMaxRows = 10;
+constexpr int kDriverTitleRefresh = 203;
 // 总览页的五颗快捷卡。原来占 10..14，侧栏加上「赞助者」变成 11 项后，
 // 导航序号 10 和第一颗快捷卡撞号，键盘走 TargetRect 会取到错的矩形，
 // 于是整组挪到 140..144（致谢加到五行后，135..139 归致谢）。
@@ -9167,6 +9169,7 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 		found = repairToolRects[target - kRepairToolFirst];
 		break;
 	case kDriverRefresh: found = dmRefreshRect; break;
+	case kDriverTitleRefresh: found = dmTitleRefreshRect; break;
 	case kDriverRowFirst: case kDriverRowFirst + 1: case kDriverRowFirst + 2:
 	case kDriverRowFirst + 3: case kDriverRowFirst + 4: case kDriverRowFirst + 5:
 	case kDriverRowFirst + 6: case kDriverRowFirst + 7: case kDriverRowFirst + 8:
@@ -9274,6 +9277,7 @@ std::vector<int> MainWindow::FocusableTargets() const
 		break;
 	case Page::DriverMgr:
 		push(kDriverRefresh);
+		push(kDriverTitleRefresh);
 		// 只有能卸载的行才有按钮，没按钮的槽位 TargetRect 为空会被 push 跳过。
 		for (int slot = 0; slot < dmVisibleRowCount && slot < kDriverMaxRows; ++slot) {
 			push(kDriverRowFirst + slot);
@@ -9483,7 +9487,7 @@ void MainWindow::HandleClick(POINT point)
 	}
 	if (page == Page::DriverMgr) {
 		const int target = HitDriversPageAt(point);
-		if (target == kDriverRefresh) {
+		if (target == kDriverRefresh || target == kDriverTitleRefresh) {
 			StartDriverScan(true);
 			return;
 		}
@@ -12681,6 +12685,7 @@ int MainWindow::HitDriversPageAt(POINT point) const
 {
 	if (page != Page::DriverMgr) return -1;
 	if (Hit(dmRefreshRect, point)) return kDriverRefresh;
+	if (Hit(dmTitleRefreshRect, point)) return kDriverTitleRefresh;
 	for (int slot = 0; slot < kDriverMaxRows; ++slot) {
 		if (Hit(dmRowRects[slot], point)) return kDriverRowFirst + slot;
 	}
@@ -12708,6 +12713,9 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 	FillRound(g, RectF(x, y, leftW, cardH), 12, C(d, 255, 255, 255, 33, 40, 37));
 	DrawIcon(g, 16, x + 26, y + 20, primary, 20);
 	Text(g, L"驱动与过滤项", x + 56, y + 17, 200, 26, 16, FontStyleBold, titleColor);
+	dmTitleRefreshRect = ToRect(RectF(x + leftW - 100.0f, y + 14.0f, 82.0f, 28.0f));
+	PaintButton(g, RectF(x + leftW - 100.0f, y + 14.0f, 82.0f, 28.0f),
+		dmScanRunning ? L"扫描中…" : L"刷新", kDriverTitleRefresh, ButtonStyle::Tonal, 12, -1, !dmScanRunning);
 
 	int attached = 0, third = 0, ms = 0, unloadable = 0;
 	for (const DmDriver& driver : dmDrivers) {

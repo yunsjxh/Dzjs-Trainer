@@ -606,6 +606,7 @@ private:
 	bool dmActionFailed = false;
 	RECT dmListRect{};
 	RECT dmRefreshRect{};
+	RECT dmTitleRefreshRect{};           // 清单卡标题行右侧的刷新按钮
 	std::array<RECT, 10> dmRowRects{};   // 可见行的「卸载」按钮命中区（按可见槽位）
 	std::array<int, 10> dmRowDriver{};   // 槽位 -> dmDrivers 下标
 	int dmVisibleRowCount = 0;
