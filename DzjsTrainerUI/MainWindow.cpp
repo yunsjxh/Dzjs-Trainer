@@ -6283,7 +6283,7 @@ void MainWindow::PaintAbout(Graphics& g, int width, int height, int offsetY)
 	// 窗口宽度下这一排不越界（内容右边界是 x+w-42）。
 	aboutFeedbackRect = { static_cast<LONG>(x + 346), static_cast<LONG>(y + 153),
 		static_cast<LONG>(x + 476), static_cast<LONG>(y + 193) };
-	PaintButton(g, RectF(x + 346, y + 153, 130, 40), L"意见反馈", kAboutFeedback, ButtonStyle::Ghost, 20, 3);
+	PaintButton(g, RectF(x + 346, y + 153, 130, 40), L"问题上报", kAboutFeedback, ButtonStyle::Ghost, 20, 3);
 	// QQ 群：群号直接印在按钮上，不用点开才知道进的是哪个群。
 	aboutGroupRect = { static_cast<LONG>(x + 488), static_cast<LONG>(y + 153),
 		static_cast<LONG>(x + 634), static_cast<LONG>(y + 193) };
@@ -7218,7 +7218,7 @@ namespace
 		{
 			std::lock_guard<std::mutex> guard(job->mutex);
 			job->ok = ok;
-			job->message = ok ? L"反馈已提交" : (message.empty() ? L"提交失败" : message);
+			job->message = ok ? L"已上报" : (message.empty() ? L"提交失败" : message);
 		}
 		if (job->window) PostMessageW(job->window, WM_MY_FEEDBACK_DONE, 0, 0);
 		return ok ? 0 : 1;
@@ -8336,7 +8336,7 @@ void MainWindow::PaintFeedbackDialog(Graphics& g, int width, int height)
 	FillRound(g, geo.card, 28.0f, fade(container));
 
 	DrawIcon(g, 2, cardX + 24.0f, cardY + 26.0f, fade(primary), 24);
-	Text(g, L"意见反馈", cardX + 58.0f, cardY + 24.0f, cardW - 82.0f, 28.0f, 20, FontStyleBold,
+	Text(g, L"问题上报", cardX + 58.0f, cardY + 24.0f, cardW - 82.0f, 28.0f, 20, FontStyleBold,
 		fade(onSurface));
 	TextSingleLine(g, L"写清问题和复现步骤，日志、崩溃报告与系统信息会一并附上",
 		cardX + 24.0f, cardY + 58.0f, cardW - 48.0f, 18.0f, 12, FontStyleRegular,
@@ -8388,7 +8388,7 @@ void MainWindow::PaintFeedbackDialog(Graphics& g, int width, int height)
 	feedbackSubmitRect = ToRect(RectF(submitX, buttonY, submitW, 40.0f));
 	feedbackCancelRect = ToRect(RectF(cancelX, buttonY, cancelW, 40.0f));
 	PaintButton(g, RectF(submitX, buttonY, submitW, 40.0f),
-		feedbackSubmitting ? L"提交中…" : L"提交反馈", kFeedbackSubmit,
+		feedbackSubmitting ? L"提交中…" : L"提交上报", kFeedbackSubmit,
 		ButtonStyle::Primary, 20.0f, -1, !feedbackSubmitting);
 	PaintButton(g, RectF(cancelX, buttonY, cancelW, 40.0f), L"取消", kFeedbackCancel,
 		ButtonStyle::Ghost, 20.0f, -1, !feedbackSubmitting);
@@ -8648,7 +8648,7 @@ void MainWindow::OnFeedbackSubmitted()
 	feedbackStatus = message;
 	if (ok) {
 		CloseFeedbackDialog();
-		ShowFastTip(L"反馈已提交，谢谢");
+		ShowFastTip(L"问题已上报，谢谢");
 		return;
 	}
 	InvalidateRect(_hWnd, nullptr, FALSE);

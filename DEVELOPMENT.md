@@ -13,7 +13,7 @@
 | 目录 | 内容 |
 | --- | --- |
 | `DzjsTrainer/` | 主程序（x86）。`App.cpp` 负责装配，`TrainerWorker.cpp` 是后台工作线程，`DriverLoader.cpp` / `DriverGuard.cpp` 管驱动，`KernelUtils.cpp` 封装 IOCTL，`DllInjector/` 是注入器，`EduProducts.h` 是其他电子教室的目标表 |
-| `DzjsTrainerUI/` | 界面静态库，链进主程序。`MainWindow.cpp` 是自绘主窗口，`DriverServiceActions.cpp` 管驱动服务启停 |
+| `DzjsTrainerUI/` | 界面静态库，链进主程序。`MainWindow.cpp` 是自绘主窗口，`DriverManager.cpp` 负责驱动扫描和分类 |
 | `DzjsTrainerDriver/` | x64 WDM 驱动。`IoCtl.h` 是与用户态共享的协议定义 |
 | `DzjsTrainerHooks/` | 注入到目标进程的兼容层（Win32 / x64 两个配置）。`HookEngine.*` 是引擎，`HookRegistry.cpp` 是钩子表 |
 | `DzjsTrainerUpdater/` | `DzjsTrainerUpdater.vcxproj` 是静态库，`DzjsTrainerUpdaterExe.vcxproj` 是真正去联网的子进程 |
@@ -23,7 +23,7 @@
 | `update-server/` | 本地更新服务相关材料；正式服务端的部署与签发材料不随开源源码完整提供 |
 | `website/` | 站点静态资源 |
 
-依赖是单向的：`DzjsTrainer` 依赖 `DzjsTrainerUI` 和 `DzjsTrainerHooks`，反过来不成立。UI 通过 `TrainerWorkerCallback` 拿状态，不直接碰驱动。
+依赖是单向的：`DzjsTrainer` 依赖 `DzjsTrainerUI` 和 `DzjsTrainerHooks`，反过来不成立。概览页通过 `TrainerWorkerCallback` 获取状态。「驱动管理」页另起后台线程扫描，首次进入和手动刷新时更新列表。
 
 从整体上看，主程序负责协调，UI 负责显示和交互，驱动提供内核能力，Hooks 兼容层处理目标进程里的窗口、输入和显示行为。UI 是链接进主程序的静态库，不是独立运行的应用。
 
@@ -136,8 +136,9 @@ cl.exe /nologo /W3 /O2 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DWIN32 /Fe:x64\Rel
 | `x64\Release\DzjsTrainerHooks.dll` | x64 Hooks 工程 |
 | `x64\Release\DzjsTrainerInjector64.exe` | 上面的独立编译命令 |
 | `Release\TeacherEndpoint\JiYuTeacherGui.exe` | 外部教师端工程（见下） |
+| `Release\TeacherEndpoint\msvcp140.dll` | 与教师端配套的 64 位运行库 |
 
-`JiYuTeacherGui.exe` 是「网络工具」页里反控用的教师端界面，单独的 Ksword/FLTK 工程，源码不在本仓库。它和其它 BIN 资源一样被编进主程序（`IDR_TEACHER_GUI`），第一次点进去时释放到 `<exe目录>\TeacherEndpoint\`；磁盘上已经有一份就不再覆盖，换新版直接替换那个文件即可。这个文件缺失时 rc 会直接报找不到，和缺驱动、缺 hooks 一个性质。
+`JiYuTeacherGui.exe` 来自独立的 Ksword/FLTK 工程，源码不在本仓库。主程序将上面两个教师端文件分别嵌为 `IDR_TEACHER_GUI` 和 `IDR_TEACHER_CRT`，缺少任一文件都会导致资源编译失败。从「网络工具」启动教师端时，程序会按内嵌资源核对并更新 `TeacherEndpoint` 目录中的文件。
 
 
 再回到开发者 PowerShell，构建主解决方案：
@@ -160,7 +161,7 @@ MSBuild.exe DzjsTrainer.sln /t:Build /p:Configuration=Release /p:Platform=x86 "/
 | 找不到驱动工具集 | 检查 WDK 是否安装并与 VS 集成 |
 | 缺少指定 SDK | 安装匹配版本，或统一调整相关工程后重新验证 |
 | 找不到 `boost/asio.hpp` | 指定包含 `boost` 文件夹的 `BoostIncludeDir` |
-| 资源编译找不到 DLL、EXE 或 SYS | 检查上面三项额外资源及其输出路径 |
+| 资源编译找不到 DLL、EXE 或 SYS | 对照上表检查额外资源及其输出路径 |
 | `MSB4126` | 检查解决方案的 `x86` 与工程的 `Win32` 是否混用 |
 
 发布脚本依赖已经准备好的工具链和签名材料，不是从零安装依赖的一键脚本。
@@ -169,7 +170,7 @@ MSBuild.exe DzjsTrainer.sln /t:Build /p:Configuration=Release /p:Platform=x86 "/
 
 ### 用户态接口
 
-IOCTL 号是 `0x800`–`0x80D` 连续一段，全部 `METHOD_BUFFERED`，定义在 `DzjsTrainerDriver/IoCtl.h`，主程序侧走 `KernelUtils.cpp`。加新功能就在这段后面续号，不要重排——用户态和驱动可能不是同一版编译出来的。
+IOCTL 功能号范围为 `0x800`–`0x80E`，全部 `METHOD_BUFFERED`，定义在 `DzjsTrainerDriver/IoCtl.h`，主程序侧走 `KernelUtils.cpp`。加新功能就在这段后面续号，不要重排——用户态和驱动可能不是同一版编译出来的。
 
 `METHOD_BUFFERED` 的请求和响应共用同一块 `SystemBuffer`。处理函数里如果要先 `RtlZeroMemory` 响应，**必须先把请求字段取到局部变量**。心跳踩过这个坑：清零把 `Request->version` / `sequence` 一并抹掉，每次心跳都返回 `STATUS_REVISION_MISMATCH`，客户端 5 秒后停掉心跳，看门狗也跟着关了。
 
@@ -267,7 +268,7 @@ hooks 以资源形式编在主程序里，注入前必须先有磁盘路径。�
 
 - **只认 `B8G8R8A8_UNORM`**。duplication 纹理基本就这一种，别的格式记一行日志跳过。
 - **写纹理用的是宿主 device 的 immediate context**，而 D3D11 的 immediate context 不是线程安全的。宿主若在另一线程同时用它编码，理论上会撞；目前用一把自己的 SRW 锁把「Map → 填 → CopyResource」串起来，宿主那边串不了。
-- **`DxgiRewrite` 默认 0**：不安装通用 DXGI 钩子；`1` 安装并记录日志，`2` 安装并改写像素。确认目标使用这条路径后再选择相应档位。
+- **`DxgiRewrite` 默认 `2`**（自 v1.0.9 起）。所有宿主使用相同的默认值，已有 INI 中的显式设置优先。各档含义见[调试](#调试)。
 
 进程里没有 `dxgi.dll` 时不主动 `LoadLibraryW`：宿主不加载就说明它不走 DXGI，硬拉进来只会改模块列表。后台线程每 1.5 秒看一次 `GetModuleHandleW`，出现才装。
 
@@ -276,21 +277,21 @@ hooks 以资源形式编在主程序里，注入前必须先有磁盘路径。�
 
 ## 其他电子教室
 
-伽卡他卡、红蜘蛛、联想传奇、Veyon 走的是**另一条路**，不碰极域那套单进程语义。
+伽卡他卡、红蜘蛛、联想传奇、Veyon、WeeBack 和矩联电子教室（MatrixClass）共用产品表。自 v1.0.8.2 起，概览页也能根据卸载登记、服务和安装目录识别尚未运行的产品。验证时要分别检查「已安装」「待接管」「已接管」三种状态。
 
 极域这条线写死了：`StudentMain.exe` 一个 PID，注入状态、握手、`hkb:` 协议全绑在一起，主程序按 2 秒一次的定时器盯着它。这些产品没有这套东西，所以复用「进程注入」的通用宿主路径（`g_customHost`），装同一张 34 项钩子表。
 
-目标表在 `DzjsTrainer/EduProducts.h`，主程序和 Hooks 共用一份。每条规则是「进程名 + 路径特征」，两个都命中才作数。路径特征不是保险，是必要条件：`Student.exe` 这种名字满地都是，只按名字匹配等于给无关进程装钩子。
+目标表在 `DzjsTrainer/EduProducts.h`，主程序和 Hooks 共用一份。运行中的进程优先按路径和伴生文件匹配，部分规则允许仅按进程名识别。修改规则时要同时检查同名程序误判。
 
-**伽卡他卡是这条规则的例外，也是它起初整个没被认出来的原因。** 它在国内基本装在中文目录下（`D:\咖卡他卡安装\Student\`），`gakataka` 一个字母都匹配不上；主程序又叫 `Student.exe`，跟联想传奇撞名，不能放宽成只认名字。折中办法是「伴生文件」：`EduProcessRule` 多一个 `companion` 字段，路径特征留空时改看同目录（或上一级）里有没有另一个进程 —— `Student.exe` 和 `Smonitor.exe` 装在一起，认出其中一个就等于认出这一款。两个字段都为空表示只认名字，留给 `Smonitor.exe` 这种本身够独特的名字。
+**伽卡他卡是依赖伴生文件的例子。** 它在国内基本装在中文目录下（`D:\咖卡他卡安装\Student\`），`gakataka` 一个字母都匹配不上；主程序又叫 `Student.exe`，跟联想传奇撞名，不能放宽成只认名字。折中办法是「伴生文件」：`EduProcessRule` 多一个 `companion` 字段，路径特征留空时改看同目录（或上一级）里有没有另一个进程 —— `Student.exe` 和 `Smonitor.exe` 装在一起，认出其中一个就等于认出这一款。两个字段都为空表示只认名字，留给 `Smonitor.exe` 这种本身够独特的名字。
 
 守护那条规则现在自带 `isHost`：它是不是学生端本身，写在表里，不再靠「这个名字在不在 rules 里」推。伽卡他卡把 `Student.exe` 登记进来之后，`Smonitor.exe` 会被那个旧判据算成宿主，结束就变成杀守护进程 —— 正好是红蜘蛛那段要避免的事。
 
-Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-server.exe` 跑在 session 0，没有窗口，注进去没有任何可做的事，所以它只当守护（`guards` 里 `isHost = false`，按 exe 反查服务）；`veyon-worker.exe` 才是会话侧那个画广播画面的进程。`veyon-master.exe` 是讲台上的教师端控制台，不属于学生机，故意不登记。
+Veyon 的识别范围在 v1.0.8.2 有过调整。核对兼容性时，请分别检查 `kVeyonRules` 中的进程规则和 `kVeyonGuards` 中的服务规则。
 
 它的路径特征写的是 `\Veyon\`，不是 `veyon`。判据是「整条路径含这一串」，而路径必然含它自己的文件名，`veyon` 配 `veyon-worker.exe` 等于任何位置复制一份都能命中，路径检查整个作废。广播窗口标题只认 `Veyon Demo`（`plugins/demo/DemoClient.cpp` 里 `tr("Veyon Demo")`），写宽到 `Veyon` 会把它的其他小窗口也算成广播窗口，那些窗口会被补上 `WS_OVERLAPPEDWINDOW` 并被接管窗口过程。
 
-**这台机器上没有 Veyon 样本**，规则是按安装布局和源码写的。第一次在真机上跑，先看日志里那行「已自动注入 Veyon [PID …]」注到的是哪个进程；如果标题被翻译过、窗口化没生效，改 `VWindowTextIsGb` 里那串字就行。
+Veyon 的早期规则依据安装布局和源码编写。验证广播窗口时，请一并记录产品版本、界面语言和窗口标题。
 
 **命中产品表的宿主（`g_eduHost`）显示域与极域同口径，泛化的注入宿主不是。** 这条区别是整套适配的核心：
 
@@ -442,9 +443,11 @@ Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-serv
 - `EWX_LOGOFF` 的值是 0，判断「是不是注销」不能位测试，要先看有没有关机 / 重启 / 断电位。
 - 还没兜住的一种：关机由系统服务发起、且带着 force 时，用户态没有否决点。要封死得在内核里拦（SSDT / inline hook，本项目明确不做）。
 
-## 意见反馈
+## 问题上报
 
-关于页的「意见反馈」位于「检查更新」右侧。**问题描述**和**复现步骤**必填，联系方式可选。提交时会打包上传当天的运行日志和系统信息。
+关于页的「问题上报」位于「检查更新」右侧。**问题描述**和**复现步骤**必填，联系方式可选。提交时会附带系统版本、硬件信息和当前防护状态。
+
+`MainWindow.cpp` 中的 `AddLogFolderEntries` 从 `logs\` 收集附件，优先取当天主日志，再取错误报告、注入端日志和崩溃转储，也可能包含其他日期的文件。日志附件总大小上限为 7 MiB，单个转储限 4 MiB，超出剩余空间的转储会跳过。
 
 上传不在主程序里做。主进程里 WinHTTP/Schannel 起不来（`SEC_E_SECPKG_NOT_FOUND`），所以照旧借 `DzjsTrainerUpdater.exe` 子进程跑：`--feedback <包> --meta <文件> --result <文件> --no-elevate`，结果文件第一行 `ok` / `fail`，第二行起是服务端原话或失败原因。父进程等结果文件，最多 90 秒。
 
@@ -469,7 +472,7 @@ Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-serv
 
 ## 调试
 
-配置文件默认保存在 exe 旁边，例如 `DzjsTrainer.ini`。运行日志按天写入程序目录的 `logs\DzjsTrainer-YYYY-MM-DD.log`；该日志目录不可写时，改写到 `%LOCALAPPDATA%\DzjsTrainer\logs\`。旧版单文件 `DzjsTrainer.log` 已不再作为当前主日志写入。
+配置文件默认保存在 exe 旁边，例如 `DzjsTrainer.ini`。运行日志按天写入程序目录的 `logs\DzjsTrainer-YYYY-MM-DD.log`；该日志目录不可写时，改写到 `%LOCALAPPDATA%\DzjsTrainer\logs\`。主程序的错误报告和崩溃转储也放在 `logs\` 下。排查「一键修复」时，可搜索“系统修复：全量执行”查看成功、正常和失败的数量及失败项名称。
 
 `[JTSettings]` 下有几个开关，只在排查时用：
 
@@ -478,7 +481,7 @@ Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-serv
 | `HooksLimit=N` | 全量集只装前 N 个钩子，用来二分「哪个钩子把极域卡死」 |
 | `HooksTrace=1` | 打开逐次钩子调用跟踪，默认只做采样 |
 | `CaptureExclusion=0` | 关掉窗口的抓屏排除，本机截图/录像验证时才需要 |
-| `DxgiRewrite=0/1/2` | 默认 0 不安装通用 DXGI 钩子；1 安装并记录；2 安装并改写像素 |
+| `DxgiRewrite=0/1/2` | `0` 关闭，`1` 仅记录，`2` 改写画面（默认） |
 
 手动改配置前先正常退出并备份 INI，每次只调整一个条件，再重试同样的操作。界面显示“已接管”后，也要实际检查需要的功能；注入状态不能替代广播或媒体效果验证。
 
