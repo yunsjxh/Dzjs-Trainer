@@ -32,3 +32,8 @@ BOOL XLoadDriver();
 BOOL XCloseDriverHandle();
 
 BOOL XUnLoadDriver();
+
+// 往返一次 CTL_HEARTBEAT 的耗时（微秒），驱动没连上或请求失败返回 -1。
+// 给驱动管理页「通信延迟」用；不要在高频路径里调用，CurrentDriverStatus
+// 1.5 秒缓存里顺手采一次就够。
+int XMeasureDriverLatencyUs();

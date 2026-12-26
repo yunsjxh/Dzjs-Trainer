@@ -266,6 +266,45 @@ static DWORD WINAPI DriverHeartbeatThread(LPVOID)
 	return 0;
 }
 
+int XMeasureDriverLatencyUs()
+{
+	if (hKDrv == NULL || hKDrv == INVALID_HANDLE_VALUE) return -1;
+	if ((driverCapabilities & JDRV_CAPABILITY_HEARTBEAT) == 0UL) return -1;
+
+	JDRV_HEARTBEAT_REQUEST request = {};
+	JDRV_HEARTBEAT_RESPONSE response = {};
+	DWORD returned = 0;
+	request.size = sizeof(request);
+	request.version = JDRV_PROTOCOL_VERSION;
+	request.processId = GetCurrentProcessId();
+	request.sequence = static_cast<ULONG>(InterlockedIncrement(&driverHeartbeatSequence));
+
+	LARGE_INTEGER frequency = {};
+	LARGE_INTEGER start = {};
+	LARGE_INTEGER end = {};
+	QueryPerformanceFrequency(&frequency);
+	QueryPerformanceCounter(&start);
+	const BOOL succeeded = DeviceIoControl(
+		hKDrv,
+		CTL_HEARTBEAT,
+		&request,
+		sizeof(request),
+		&response,
+		sizeof(response),
+		&returned,
+		NULL);
+	QueryPerformanceCounter(&end);
+	if (!succeeded || frequency.QuadPart <= 0 || returned < sizeof(response) ||
+		response.version != JDRV_PROTOCOL_VERSION ||
+		response.accepted == 0UL ||
+		response.protocolVersion != JDRV_PROTOCOL_VERSION) {
+		return -1;
+	}
+	const long long elapsed = (end.QuadPart - start.QuadPart) * 1000000LL / frequency.QuadPart;
+	if (elapsed < 0) return -1;
+	return elapsed > 1000000LL ? 1000000 : static_cast<int>(elapsed);
+}
+
 static void StopDriverHeartbeat()
 {
 	if (hDriverHeartbeatStop) SetEvent(hDriverHeartbeatStop);

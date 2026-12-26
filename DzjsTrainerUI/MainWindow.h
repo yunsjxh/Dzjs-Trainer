@@ -119,6 +119,8 @@ private:
 		bool serviceExists = false;
 		bool serviceRunning = false;
 		std::wstring serviceName;
+		// 往返一次 CTL_HEARTBEAT 的耗时（微秒），-1 表示没连上或没测到。
+		int latencyUs = -1;
 		// 0 表示还没采样过。Paint 在 hover 动画里一秒会被叫几十次，
 		// 缓存 1.5 秒，加载/卸载之后调用 InvalidateDriverStatus() 直接作废。
 		unsigned long long sampledAt = 0;
@@ -608,6 +610,7 @@ private:
 	RECT dmListRect{};
 	RECT dmRefreshRect{};
 	RECT dmTitleRefreshRect{};           // 清单卡标题行右侧的刷新按钮
+	RECT dmOwnUnloadRect{};              // 「本程序驱动」面板里的卸载驱动按钮
 	std::array<RECT, 10> dmRowRects{};   // 可见行的「卸载」按钮命中区（按可见槽位）
 	std::array<int, 10> dmRowDriver{};   // 槽位 -> dmDrivers 下标
 	int dmVisibleRowCount = 0;

@@ -336,6 +336,7 @@ constexpr int kDriverRowFirst = 193;
 constexpr int kDriverMaxRows = 10;
 constexpr int kDriverTitleRefresh = 203;
 constexpr int kDriverForceFirst = 204;
+constexpr int kDriverOwnUnload = 214; // 「本程序驱动」面板里的卸载驱动按钮
 // 总览页的五颗快捷卡。原来占 10..14，侧栏加上「赞助者」变成 11 项后，
 // 导航序号 10 和第一颗快捷卡撞号，键盘走 TargetRect 会取到错的矩形，
 // 于是整组挪到 140..144（致谢加到五行后，135..139 归致谢）。
@@ -4617,6 +4618,7 @@ const MainWindow::DriverStatusInfo& MainWindow::CurrentDriverStatus()
 			CloseServiceHandle(manager);
 		}
 	}
+	driverStatus.latencyUs = driverStatus.handleOpen ? XMeasureDriverLatencyUs() : -1;
 	// sampledAt 用 0 当哨兵，开机 1.5 秒内 GetTickCount64 可能真的落在 0 附近。
 	driverStatus.sampledAt = now != 0 ? now : 1;
 	return driverStatus;
@@ -9178,6 +9180,7 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 		break;
 	case kDriverRefresh: found = dmRefreshRect; break;
 	case kDriverTitleRefresh: found = dmTitleRefreshRect; break;
+	case kDriverOwnUnload: found = dmOwnUnloadRect; break;
 	case kDriverRowFirst: case kDriverRowFirst + 1: case kDriverRowFirst + 2:
 	case kDriverRowFirst + 3: case kDriverRowFirst + 4: case kDriverRowFirst + 5:
 	case kDriverRowFirst + 6: case kDriverRowFirst + 7: case kDriverRowFirst + 8:
@@ -9292,6 +9295,7 @@ std::vector<int> MainWindow::FocusableTargets() const
 	case Page::DriverMgr:
 		push(kDriverRefresh);
 		push(kDriverTitleRefresh);
+		push(kDriverOwnUnload);
 		// 只有能卸载的行才有按钮，没按钮的槽位 TargetRect 为空会被 push 跳过。
 		for (int slot = 0; slot < dmVisibleRowCount && slot < kDriverMaxRows; ++slot) {
 			push(kDriverRowFirst + slot);
@@ -9504,6 +9508,24 @@ void MainWindow::HandleClick(POINT point)
 	}
 	if (page == Page::DriverMgr) {
 		const int target = HitDriversPageAt(point);
+		if (target == kDriverOwnUnload) {
+			if (!dmUnloadRunning && !dmForceRunning) {
+				const DriverStatusInfo& before = CurrentDriverStatus();
+				if (!before.handleOpen && !before.serviceRunning) {
+					ShowFastTip(L"驱动未加载");
+					return;
+				}
+				const bool unloaded = JTAppRunOperationDirect(AppOperationUnLoadDriver) != nullptr;
+				InvalidateDriverStatus();
+				const DriverStatusInfo& after = CurrentDriverStatus();
+				if (!after.handleOpen && !after.serviceRunning) ShowFastTip(L"驱动已卸载");
+				else ShowFastTip(unloaded ? L"驱动正在卸载，稍等再看" : L"驱动卸载失败");
+				InvalidateRect(_hWnd, nullptr, FALSE);
+				// 服务被停掉删掉后，左侧清单里的本程序驱动行也该跟着消失。
+				if (!dmScanRunning) StartDriverScan(true);
+			}
+			return;
+		}
 		if (target == kDriverRefresh || target == kDriverTitleRefresh) {
 			StartDriverScan(true);
 			return;
@@ -12867,6 +12889,7 @@ void MainWindow::FinishDriverForce(DmForceResult* result)
 int MainWindow::HitDriversPageAt(POINT point) const
 {
 	if (page != Page::DriverMgr) return -1;
+	if (Hit(dmOwnUnloadRect, point)) return kDriverOwnUnload;
 	if (Hit(dmRefreshRect, point)) return kDriverRefresh;
 	if (Hit(dmTitleRefreshRect, point)) return kDriverTitleRefresh;
 	for (int slot = 0; slot < kDriverMaxRows; ++slot) {
@@ -13061,7 +13084,7 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 
 	// 右侧：上半是「本程序驱动」单独状态面板，下半是扫描概况。
 	const float tx = x + leftW + 16.0f;
-	const float ownH = 170.0f;
+	const float ownH = 176.0f;
 	SoftShadow(g, RectF(tx, y, sideW, ownH), 12, d);
 	FillRound(g, RectF(tx, y, sideW, ownH), 12, C(d, 255, 255, 255, 33, 40, 37));
 	Text(g, L"本程序驱动", tx + 22, y + 14, 140, 24, 14, FontStyleBold, titleColor);
@@ -13078,19 +13101,41 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 			stateColor = warnColor;
 		}
 		Text(g, stateText, tx + sideW - 104.0f, y + 18, 80.0f, 18, 11, FontStyleBold, stateColor, StringAlignmentFar);
+
+		// 卸载驱动按钮：和防护策略页的主驱动开关同一套授权卸载。
+		const bool active = status.handleOpen || status.serviceRunning;
+		const RectF ownButton(tx + 18.0f, y + 46.0f, sideW - 36.0f, 36.0f);
+		dmOwnUnloadRect = ToRect(ownButton);
+		PaintButton(g, ownButton, L"卸载驱动", kDriverOwnUnload, ButtonStyle::Danger, 12, -1,
+			active && !dmUnloadRunning && !dmForceRunning);
+
 		const std::wstring service = status.serviceName.empty() ? std::wstring(L"—") : status.serviceName;
-		TextSingleLine(g, L"服务名", tx + 22, y + 48, 60, 16, 10, FontStyleRegular, mutedColor);
-		TextSingleLine(g, service.c_str(), tx + 86, y + 45, sideW - 108, 20, 11, FontStyleBold, titleColor);
-		const wchar_t* rowLabel[3] = { L"卸载 / 强拆", L"自拆保护", L"守卫白名单" };
-		const wchar_t* rowValue[3] = { L"解锁令牌（ECDSA）", L"界面 + 内核禁止", L"加载时强制加入" };
-		for (int i = 0; i < 3; ++i) {
-			const float rowY = y + 74.0f + i * 24.0f;
-			TextSingleLine(g, rowLabel[i], tx + 22, rowY, 76, 16, 10, FontStyleRegular, mutedColor);
-			TextSingleLine(g, rowValue[i], tx + 100, rowY - 1.0f, sideW - 120, 18, 11, FontStyleBold,
-				i == 2 ? primary : titleColor);
+		const bool installed = status.serviceExists || status.serviceRunning || status.handleOpen;
+		std::wstring latency = L"—";
+		const bool latencyOk = status.handleOpen && status.latencyUs >= 0;
+		if (latencyOk) {
+			WCHAR text[32] = {};
+			if (status.latencyUs < 1000) swprintf_s(text, L"%.2f ms", status.latencyUs / 1000.0);
+			else if (status.latencyUs < 10000) swprintf_s(text, L"%.1f ms", status.latencyUs / 1000.0);
+			else swprintf_s(text, L"%d ms", (status.latencyUs + 500) / 1000);
+			latency = text;
 		}
-		TextSingleLine(g, L"令牌 AES-256 加密内嵌，内核验签后才执行", tx + 22, y + 146, sideW - 44, 16, 9.5f,
-			FontStyleRegular, mutedColor);
+		const wchar_t* rowLabel[3] = { L"服务名", L"是否安装", L"通信延迟" };
+		const std::wstring rowValue[3] = {
+			service,
+			installed ? L"已安装" : L"未安装",
+			latency,
+		};
+		const Color rowColor[3] = {
+			titleColor,
+			installed ? primary : warnColor,
+			latencyOk ? primary : mutedColor,
+		};
+		for (int i = 0; i < 3; ++i) {
+			const float rowY = y + 94.0f + i * 26.0f;
+			TextSingleLine(g, rowLabel[i], tx + 22, rowY, 64, 16, 10, FontStyleRegular, mutedColor);
+			TextSingleLine(g, rowValue[i].c_str(), tx + 88, rowY - 1.0f, sideW - 110, 18, 11, FontStyleBold, rowColor[i]);
+		}
 	}
 
 	const float scanY = y + ownH + 12.0f;
