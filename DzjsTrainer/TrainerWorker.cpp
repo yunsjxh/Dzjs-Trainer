@@ -4564,6 +4564,8 @@ static const RegFix kAutoUnlockFixes[] = {
 	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\Software\\Microsoft\\IE\\Main", L"Start Page", 0, RegFixMode::RemoveValue },
 	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"Magnify.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
 	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"sethc.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
+	// 机房管理助手把收藏夹链接栏开关写 1；假快捷方式和导航 .url 是文件，只在系统修复页删。
+	{ HKEY_CURRENT_USER, L"Software\\Microsoft\\Internet Explorer\\LinksBar", L"Enabled", 0, RegFixMode::SetDword },
 };
 #undef DZJS_AUTO_IFEO_KEY
 #undef DZJS_AUTO_POLICY_BOTH

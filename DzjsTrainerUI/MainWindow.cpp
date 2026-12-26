@@ -7569,6 +7569,7 @@ struct RepairOp {
 	bool remove;
 	bool removeKey = false; // true 时删整个子键（name 不用填），用于 IFEO 残留
 	const wchar_t* text = nullptr; // 非空时按 REG_SZ 写这个串（其余按 DWORD 写 value）
+	const wchar_t* filePath = nullptr; // 非空时删这个文件（可带 %APPDATA% 等环境变量），不看 root/key
 };
 
 constexpr int kRepairOpMax = 16;
@@ -7704,6 +7705,16 @@ const RepairEntry kRepairEntries[] = {
 		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"shvlzm"), nullptr, 0, true, true },
 		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"Solitaire"), nullptr, 0, true, true },
 		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"winmine"), nullptr, 0, true, true } } },
+	// 机房管理助手清空快速启动/任务栏固定/收藏夹 links，再塞自己的假 IE 和导航 .url。
+	// 被清掉的原快捷方式找不回来，这里只删假文件并把 LinksBar 开关关掉。
+	{ L"假 IE 与导航快捷方式", L"任务栏固定栏和收藏夹 links 被清空，只剩假的 IE 和百度导航。",
+		{ { nullptr, nullptr, nullptr, 0, false, false, nullptr, L"%APPDATA%\\Microsoft\\Internet Explorer\\Quick Launch\\Internet Explore.lnk" },
+		  { nullptr, nullptr, nullptr, 0, false, false, nullptr, L"%APPDATA%\\Microsoft\\Internet Explorer\\Quick Launch\\zy\\Internet Explore.lnk" },
+		  { nullptr, nullptr, nullptr, 0, false, false, nullptr, L"%APPDATA%\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\Internet Explore.lnk" },
+		  { nullptr, nullptr, nullptr, 0, false, false, nullptr, L"%APPDATA%\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\zy\\Internet Explore.lnk" },
+		  { nullptr, nullptr, nullptr, 0, false, false, nullptr, L"%USERPROFILE%\\Favorites\\links\\zy\\百度搜索&网址导航.url" },
+		  { nullptr, nullptr, nullptr, 0, false, false, nullptr, L"%USERPROFILE%\\Favorites\\links\\百度搜索&网址导航.url" },
+		  { HKEY_CURRENT_USER, L"Software\\Microsoft\\Internet Explorer\\LinksBar", L"Enabled", 0, false } } },
 	// 劫持是「点开没反应」，不是「提示被禁用」，前面那些策略项一条都盖不住。
 	// 只清这几个常见目标的 Debugger 值，子键本身留着 —— 别的软件可能要靠它工作。
 	{ L"程序被劫持", L"任务管理器、regedit、cmd 点开没反应或弹出别的程序。",
@@ -7742,7 +7753,7 @@ const RepairTool kRepairTools[] = {
 constexpr int kRepairToolCount = static_cast<int>(sizeof(kRepairTools) / sizeof(kRepairTools[0]));
 // 这两个数组的格数写死在 MainWindow.h 里（命中矩形要提前占位），条目数变了
 // 就会越界写，所以在这里卡住。
-static_assert(kRepairEntryCount == 31, "repairRowRects 是 31 格，改条目数要同步");
+static_assert(kRepairEntryCount == 32, "repairRowRects 是 32 格，改条目数要同步");
 static_assert(kRepairToolCount == 12, "repairToolRects 是 12 格，改工具数要同步");
 
 // 策略改完，外壳不会主动重读。广播一次比要求用户注销温和，超时就放弃 ——
@@ -7876,6 +7887,17 @@ int MainWindow::ApplyRepairEntry(int index, std::wstring* detail)
 	DWORD lastError = ERROR_SUCCESS;
 	for (int i = 0; i < kRepairOpMax; ++i) {
 		const RepairOp& op = entry.ops[i];
+		if (op.filePath != nullptr) {
+			wchar_t path[MAX_PATH] = {};
+			if (!ExpandEnvironmentStringsW(op.filePath, path, MAX_PATH)) continue;
+			const DWORD attr = GetFileAttributesW(path);
+			if (attr == INVALID_FILE_ATTRIBUTES) continue;
+			++locked;
+			if (attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(path, attr & ~FILE_ATTRIBUTE_READONLY);
+			if (DeleteFileW(path) || GetLastError() == ERROR_FILE_NOT_FOUND) ++changed;
+			else lastError = GetLastError();
+			continue;
+		}
 		if (op.key == nullptr) continue;
 		if (!op.removeKey && op.name == nullptr) continue;
 		if (op.removeKey) {

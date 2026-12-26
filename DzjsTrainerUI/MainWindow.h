@@ -569,7 +569,7 @@ private:
 	// 「系统修复」页：把常见的策略锁一条条放开。逐条点，也可以一次全修。
 	// 不做预扫描 —— 用户来这一页是要「修」，点下去那一下顺手读一遍现状就够了。
 	// 条目比窗口能摆下的多，左边列表按首行索引滚动，格数只装可见行 + 绝对下标。
-	std::array<RECT, 31> repairRowRects{};
+	std::array<RECT, 32> repairRowRects{};
 	std::array<RECT, 12> repairToolRects{};
 	RECT repairAllRect{};
 	RECT repairListRect{};        // 列表可视区域，滚轮只在它里面生效
