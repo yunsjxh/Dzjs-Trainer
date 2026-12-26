@@ -7720,8 +7720,13 @@ const RepairEntry kRepairEntries[] = {
 	{ L"添加或删除程序", L"控制面板里卸载程序的入口不见了。",
 		{ { HKEY_CURRENT_USER, kUninstallPolicyKey, L"NoAddRemovePrograms", 0, true },
 		  { HKEY_LOCAL_MACHINE, kUninstallPolicyKey, L"NoAddRemovePrograms", 0, true } } },
-	{ L"U 盘写保护", L"U 盘能读不能写，往里拷东西就报错。",
-		{ { HKEY_LOCAL_MACHINE, kStoragePolicyKey, L"WriteProtect", 0, false } } },
+	{ L"U 盘写保护与禁用", L"U 盘能读不能写，或者插了完全没反应。",
+		{ { HKEY_LOCAL_MACHINE, kStoragePolicyKey, L"WriteProtect", 0, false },
+		  { HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\USBSTOR", L"Start", 3, false },
+		  { HKEY_LOCAL_MACHINE, L"SYSTEM\\ControlSet001\\Services\\USBSTOR", L"Start", 3, false },
+		  { HKEY_LOCAL_MACHINE, L"SYSTEM\\ControlSet002\\Services\\USBSTOR", L"Start", 3, false },
+		  { HKEY_LOCAL_MACHINE, L"SYSTEM\\ControlSet003\\Services\\USBSTOR", L"Start", 3, false },
+		  { HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\UASPStor", L"Start", 3, false } } },
 	{ L"任务视图按钮", L"任务栏上的任务视图图标被隐藏了。",
 		{ { HKEY_CURRENT_USER, kExplorerAdvancedKey, L"ShowTaskViewButton", 1, false } } },
 	{ L"任务栏搜索框", L"任务栏上的搜索框不见了。",
@@ -7757,6 +7762,17 @@ const RepairEntry kRepairEntries[] = {
 		  { nullptr, nullptr, nullptr, 0, false, false, nullptr, L"%USERPROFILE%\\Favorites\\links\\zy\\百度搜索&网址导航.url" },
 		  { nullptr, nullptr, nullptr, 0, false, false, nullptr, L"%USERPROFILE%\\Favorites\\links\\百度搜索&网址导航.url" },
 		  { HKEY_CURRENT_USER, L"Software\\Microsoft\\Internet Explorer\\LinksBar", L"Enabled", 0, false } } },
+	{ L"锁屏", L"按 Win+L 没反应，锁屏入口被策略关了。",
+		{ { HKEY_CURRENT_USER, kSysPolicyKey, L"DisableLockWorkstation", 0, true },
+		  { HKEY_LOCAL_MACHINE, kSysPolicyKey, L"DisableLockWorkstation", 0, true } } },
+	{ L"Windows 防火墙", L"防火墙三个配置档都被关掉了。",
+		{ { HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile", L"EnableFirewall", 1, false },
+		  { HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile", L"EnableFirewall", 1, false },
+		  { HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile", L"EnableFirewall", 1, false } } },
+	{ L"IPv6 被禁用", L"DisabledComponents 写成了 255，IPv6 栈整个关掉。",
+		{ { HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Tcpip6\\Parameters", L"DisabledComponents", 0, true } } },
+	{ L"触摸键盘图标", L"任务栏右下角的触摸键盘图标被隐藏了。",
+		{ { HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\TabletTip\\1.7", L"TipbandDesiredVisibility", 0, true } } },
 	// 劫持是「点开没反应」，不是「提示被禁用」，前面那些策略项一条都盖不住。
 	// 只清这几个常见目标的 Debugger 值，子键本身留着 —— 别的软件可能要靠它工作。
 	{ L"程序被劫持", L"任务管理器、regedit、cmd 点开没反应或弹出别的程序。",
@@ -7795,7 +7811,7 @@ const RepairTool kRepairTools[] = {
 constexpr int kRepairToolCount = static_cast<int>(sizeof(kRepairTools) / sizeof(kRepairTools[0]));
 // 这两个数组的格数写死在 MainWindow.h 里（命中矩形要提前占位），条目数变了
 // 就会越界写，所以在这里卡住。
-static_assert(kRepairEntryCount == 36, "repairRowRects 是 36 格，改条目数要同步");
+static_assert(kRepairEntryCount == 40, "repairRowRects 是 40 格，改条目数要同步");
 static_assert(kRepairToolCount == 12, "repairToolRects 是 12 格，改工具数要同步");
 
 // 策略改完，外壳不会主动重读。广播一次比要求用户注销温和，超时就放弃 ——

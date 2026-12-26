@@ -4603,6 +4603,13 @@ static const RegFix kAutoUnlockFixes[] = {
 	{ HKEY_LOCAL_MACHINE, kAutoUnlockChrome, L"AllowDinosaurEasterEgg", 0, RegFixMode::RemoveValue },
 	{ HKEY_CURRENT_USER, kAutoUnlockEdge, L"AllowSurfGame", 0, RegFixMode::RemoveValue },
 	{ HKEY_LOCAL_MACHINE, kAutoUnlockEdge, L"AllowSurfGame", 0, RegFixMode::RemoveValue },
+	// 锁屏、防火墙三档、IPv6、触摸键盘图标
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockSysPolicy, L"DisableLockWorkstation"),
+	{ HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile", L"EnableFirewall", 1, RegFixMode::SetDword },
+	{ HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile", L"EnableFirewall", 1, RegFixMode::SetDword },
+	{ HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile", L"EnableFirewall", 1, RegFixMode::SetDword },
+	{ HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Tcpip6\\Parameters", L"DisabledComponents", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, L"SOFTWARE\\Microsoft\\TabletTip\\1.7", L"TipbandDesiredVisibility", 0, RegFixMode::RemoveValue },
 };
 #undef DZJS_AUTO_IFEO_KEY
 #undef DZJS_AUTO_POLICY_BOTH
