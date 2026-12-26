@@ -6,7 +6,7 @@
 
 **Windows 电子教室工具 · 广播窗口化 · 系统修复 · x86 主程序 + x64 驱动**
 
-**当前版本：v1.0.8.2**
+**当前版本：v1.0.9**
 
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](#许可证)
 [![Release](https://img.shields.io/github/v/release/yunsjxh/Dzjs-Trainer?style=flat-square&color=green)](https://github.com/yunsjxh/Dzjs-Trainer/releases/latest)
@@ -150,7 +150,7 @@ WindowedPercent=70
 
 主程序支持 Windows 10 及以上版本。驱动使用 `ExAllocatePool2`，要求 Windows 10 2004（19041）或更新版本。更早的内核缺少此接口，即使启用测试模式也无法加载驱动。
 
-驱动提供可选的内核能力。驱动没加载上时，窗口化、进程注入和画面替换仍可工作，但对应的内核级进程操作、自我保护或 AV 扫描不可用。日志里会记录加载失败的原因。
+驱动提供可选的内核能力。驱动没加载上时，窗口化、进程注入和画面替换仍可工作，但对应的内核级进程操作与自我保护不可用。日志里会记录加载失败的原因。
 
 正式发布包使用已签名驱动，按项目的发布方式无需开启测试模式或关闭 Secure Boot。实际能否加载仍受 Windows 版本、签名信任和设备安全策略影响。
 
