@@ -4544,8 +4544,26 @@ static const RegFix kAutoUnlockFixes[] = {
 	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"cmd.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
 	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"msconfig.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
 	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"control.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
-	// 机房管理助手自己的 Win 键/任务栏右键开关存在 HKCU\Software\jfglzs\win_jian（字符串 on/off）
-	{ HKEY_CURRENT_USER, L"Software\\jfglzs", L"win_jian", 0, RegFixMode::SetString, L"off" },
+	// 机房管理助手写入的其他限制：扫描码表禁 Win、关 UAC、禁切换用户、关 Defender、
+	// 锁 IE 主页、IFEO 挂空放大镜/粘滞键。右键取得所有权是子键，只在系统修复页处理。
+	{ HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layout", L"Scancode Map", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockSysPolicy, L"EnableLUA", 1, RegFixMode::SetDword },
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockSysPolicy, L"HideFastUserSwitching", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender", L"DisableAntiSpyware", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender", L"DisableAntiVirus", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender", L"ServiceKeepAlive", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection", L"DisableRealtimeMonitoring", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\ Real-Time Protection", L" DisableRealtimeMonitoring", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\IE\\Main", L"Start Page", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, L"SOFTWARE\\Policies\\Microsoft\\IE\\Main", L"Start Page", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\IE\\MAIN", L"Start Page", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\IE\\Main", L"Start Page", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Baidu\\BaiduProtect\\LockIEStartPage", L"Start Page", 0, RegFixMode::RemoveValue },
+	{ HKEY_CURRENT_USER, L"Software\\Microsoft\\IE\\Main", L"Start Page", 0, RegFixMode::RemoveValue },
+	{ HKEY_USERS, L".DEFAULT\\SOFTWARE\\Microsoft\\IE\\Main", L"Start Page", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, L"SOFTWARE\\Software\\Microsoft\\IE\\Main", L"Start Page", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"Magnify.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"sethc.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
 };
 #undef DZJS_AUTO_IFEO_KEY
 #undef DZJS_AUTO_POLICY_BOTH

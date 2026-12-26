@@ -7641,6 +7641,36 @@ const RepairEntry kRepairEntries[] = {
 		{ { HKEY_CURRENT_USER, L"Software\\jfglzs", L"win_jian", 0, false, false, L"off" },
 		  { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoTrayContextMenu", 0, false },
 		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoTrayContextMenu", 0, false } } },
+	// 键盘布局表整张 Scancode Map 删掉才恢复；写进去的左右 Win 都被映射成空，注销/重启生效。
+	{ L"Win 键扫码映射", L"Win 键彻底按不出来，连 Win+L 都锁不了屏。",
+		{ { HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layout", L"Scancode Map", 0, true } } },
+	{ L"UAC 用户账户控制", L"提权再也不弹框，安全桌面被直接关掉。",
+		{ { HKEY_LOCAL_MACHINE, kSysPolicyKey, L"EnableLUA", 1, false } } },
+	{ L"切换用户入口", L"开始菜单关机旁边没有「切换用户」。",
+		{ { HKEY_LOCAL_MACHINE, kSysPolicyKey, L"HideFastUserSwitching", 0, true } } },
+	// 机器里多出来的「取得所有权」右键命令，整条 shell 子键删掉。
+	{ L"右键管理员取得所有权", L"右键菜单多出「取得所有权」，要管理员权限才能用。",
+		{ { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\*\\shell\\runas", nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\exefile\\shell\\runas2", nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\Directory\\shell\\runas", nullptr, 0, true, true },
+		  { HKEY_CURRENT_USER, L"Software\\Classes\\*\\shell\\runas", nullptr, 0, true, true },
+		  { HKEY_CURRENT_USER, L"Software\\Classes\\exefile\\shell\\runas2", nullptr, 0, true, true },
+		  { HKEY_CURRENT_USER, L"Software\\Classes\\Directory\\shell\\runas", nullptr, 0, true, true } } },
+	{ L"Windows Defender", L"自带杀毒被策略关死，还留了带空格的假键。",
+		{ { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender", L"DisableAntiSpyware", 0, true },
+		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender", L"DisableAntiVirus", 0, true },
+		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender", L"ServiceKeepAlive", 0, true },
+		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection", L"DisableRealtimeMonitoring", 0, true },
+		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\ Real-Time Protection", L" DisableRealtimeMonitoring", 0, true } } },
+	{ L"IE 主页被锁", L"IE 打开就是推广主页，选项里改不动。",
+		{ { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\IE\\Main", L"Start Page", 0, true },
+		  { HKEY_CURRENT_USER, L"SOFTWARE\\Policies\\Microsoft\\IE\\Main", L"Start Page", 0, true },
+		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\IE\\MAIN", L"Start Page", 0, true },
+		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\IE\\Main", L"Start Page", 0, true },
+		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Baidu\\BaiduProtect\\LockIEStartPage", L"Start Page", 0, true },
+		  { HKEY_CURRENT_USER, L"Software\\Microsoft\\IE\\Main", L"Start Page", 0, true },
+		  { HKEY_USERS, L".DEFAULT\\SOFTWARE\\Microsoft\\IE\\Main", L"Start Page", 0, true },
+		  { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Software\\Microsoft\\IE\\Main", L"Start Page", 0, true } } },
 	{ L"任务栏右键", L"右键任务栏是空的，从这里进任务管理器也不行。",
 		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoTrayContextMenu", 0, true },
 		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoTrayContextMenu", 0, true } } },
@@ -7681,7 +7711,10 @@ const RepairEntry kRepairEntries[] = {
 		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"regedit.exe"), L"Debugger", 0, true },
 		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"cmd.exe"), L"Debugger", 0, true },
 		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"msconfig.exe"), L"Debugger", 0, true },
-		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"control.exe"), L"Debugger", 0, true } } },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"control.exe"), L"Debugger", 0, true },
+		  // 放大镜、粘滞键被挂空调试器：辅助功能提权通道一起堵了。
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"Magnify.exe"), L"Debugger", 0, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"sethc.exe"), L"Debugger", 0, true } } },
 };
 #undef DZJS_IFEO_KEY
 constexpr int kRepairEntryCount = static_cast<int>(sizeof(kRepairEntries) / sizeof(kRepairEntries[0]));
@@ -7709,7 +7742,7 @@ const RepairTool kRepairTools[] = {
 constexpr int kRepairToolCount = static_cast<int>(sizeof(kRepairTools) / sizeof(kRepairTools[0]));
 // 这两个数组的格数写死在 MainWindow.h 里（命中矩形要提前占位），条目数变了
 // 就会越界写，所以在这里卡住。
-static_assert(kRepairEntryCount == 25, "repairRowRects 是 25 格，改条目数要同步");
+static_assert(kRepairEntryCount == 31, "repairRowRects 是 31 格，改条目数要同步");
 static_assert(kRepairToolCount == 12, "repairToolRects 是 12 格，改工具数要同步");
 
 // 策略改完，外壳不会主动重读。广播一次比要求用户注销温和，超时就放弃 ——
