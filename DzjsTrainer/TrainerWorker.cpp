@@ -16,6 +16,8 @@
 #include "EduProducts.h"
 #include <TlHelp32.h>
 #include <sddl.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <chrono>
 
 extern JTApp *currentApp;
@@ -198,6 +200,10 @@ void TrainerWorkerInternal::Start()
 
 		Dispatch([this] {
 			const ULONGLONG now = GetTickCount64();
+			// 打开即解除极域禁网（TDNetFilter 驱动）及 USB/可移动存储、常见系统策略限制；
+			// 之后周期复查防止被重新装回/写回。
+			AutoUnlockRestrictions();
+			_bgNextNetUnblock = now + 15000;
 			_bgActive.store(true);
 			_bgNextReset = now + 2000;
 			_bgNextCk = now + (setCkInterval > 0 ? setCkInterval : 3100);
@@ -311,6 +317,14 @@ void TrainerWorkerInternal::WorkerLoop()
 		if (_bgActive.load() && now >= _bgNextCk) {
 			_bgNextCk = now + (setCkInterval > 0 ? setCkInterval : 3100);
 			if (_Running.load()) RunCk();
+			PublishSnapshot();
+		}
+		// 极域可能被教师端重新下发/客户端自己把 TDNetFilter 装回来，或把 USB 策略写回去，
+		// 15 秒复查一次，发现被改回就继续解除（只改有变化的项，没有变化不写日志）。
+		now = GetTickCount64();
+		if (_Running.load() && _bgNextNetUnblock != 0 && now >= _bgNextNetUnblock) {
+			_bgNextNetUnblock = now + 15000;
+			AutoUnlockRestrictions();
 			PublishSnapshot();
 		}
 	}
@@ -4449,9 +4463,282 @@ bool TrainerWorkerInternal::UnLoadAllVirus()
 
 	return false;
 }
+// ---- 打开即解除极域等电子教室的本机限制 ----
+// 除网络过滤驱动 TDNetFilter 外，机房软件还常用注册表锁这些：
+//   USB 存储：USBSTOR Start=4（禁 U 盘）、WriteProtect=1（U 盘只读）、
+//             组策略“可移动存储访问”拒绝全部/拒绝读写执行
+//   系统策略：任务管理器、注册表编辑器、CMD、运行、控制面板、文件夹选项、
+//             盘符、右键菜单、桌面图标、扩展名、隐藏文件、显示设置、关机、
+//             Win 键、任务栏右键、添加删除程序、IFEO 劫持
+// 和「系统修复」页同一套键；只复位已经存在的值，不新建键。
+enum class RegFixMode { RemoveValue, SetDword };
+struct RegFix {
+	HKEY root;
+	const wchar_t* key;
+	const wchar_t* name;
+	DWORD value;          // SetDword 用
+	RegFixMode mode;
+};
+constexpr wchar_t kAutoUnlockSysPolicy[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
+constexpr wchar_t kAutoUnlockExplorerPolicy[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
+constexpr wchar_t kAutoUnlockCmdPolicy[] = L"SOFTWARE\\Policies\\Microsoft\\Windows\\System";
+constexpr wchar_t kAutoUnlockUninstallPolicy[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Uninstall";
+constexpr wchar_t kAutoUnlockExplorerAdvanced[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+constexpr wchar_t kAutoUnlockStoragePolicy[] = L"SYSTEM\\CurrentControlSet\\Control\\StorageDevicePolicies";
+constexpr wchar_t kAutoUnlockRemovable[] = L"SOFTWARE\\Policies\\Microsoft\\Windows\\RemovableStorageDevices";
+constexpr wchar_t kAutoUnlockRemovableDisk[] =
+	L"SOFTWARE\\Policies\\Microsoft\\Windows\\RemovableStorageDevices\\{53f5630d-b6bf-11d0-94f2-00a0c91efb8b}";
+constexpr wchar_t kAutoUnlockRemovableCd[] =
+	L"SOFTWARE\\Policies\\Microsoft\\Windows\\RemovableStorageDevices\\{53f56307-b6bf-11d0-94f2-00a0c91efb8b}";
+#define DZJS_AUTO_IFEO_KEY(exe) L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" exe
+#define DZJS_AUTO_POLICY_BOTH(path, name) \
+	{ HKEY_CURRENT_USER, path, name, 0, RegFixMode::RemoveValue }, \
+	{ HKEY_LOCAL_MACHINE, path, name, 0, RegFixMode::RemoveValue }
+#define DZJS_AUTO_POLICY_VALUE(path, name) \
+	{ HKEY_LOCAL_MACHINE, path, name, 0, RegFixMode::RemoveValue }
+#define DZJS_AUTO_REMOVABLE_DENY(base) \
+	{ HKEY_LOCAL_MACHINE, base, L"Deny_All", 0, RegFixMode::RemoveValue }, \
+	{ HKEY_LOCAL_MACHINE, base, L"Deny_Read", 0, RegFixMode::RemoveValue }, \
+	{ HKEY_LOCAL_MACHINE, base, L"Deny_Write", 0, RegFixMode::RemoveValue }, \
+	{ HKEY_LOCAL_MACHINE, base, L"Deny_Execute", 0, RegFixMode::RemoveValue }
+static const RegFix kAutoUnlockFixes[] = {
+	// USB 存储：Start 4=禁用，改回 3=按需启动（插盘时加载）
+	{ HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\USBSTOR", L"Start", 3, RegFixMode::SetDword },
+	{ HKEY_LOCAL_MACHINE, L"SYSTEM\\ControlSet001\\Services\\USBSTOR", L"Start", 3, RegFixMode::SetDword },
+	{ HKEY_LOCAL_MACHINE, L"SYSTEM\\ControlSet002\\Services\\USBSTOR", L"Start", 3, RegFixMode::SetDword },
+	{ HKEY_LOCAL_MACHINE, L"SYSTEM\\ControlSet003\\Services\\USBSTOR", L"Start", 3, RegFixMode::SetDword },
+	{ HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\UASPStor", L"Start", 3, RegFixMode::SetDword },
+	// U 盘写保护
+	{ HKEY_LOCAL_MACHINE, kAutoUnlockStoragePolicy, L"WriteProtect", 0, RegFixMode::SetDword },
+	// 组策略：可移动存储访问
+	DZJS_AUTO_REMOVABLE_DENY(kAutoUnlockRemovable),
+	DZJS_AUTO_REMOVABLE_DENY(kAutoUnlockRemovableDisk),
+	DZJS_AUTO_REMOVABLE_DENY(kAutoUnlockRemovableCd),
+	// 系统策略（当前用户 + 本机）
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockSysPolicy, L"DisableTaskMgr"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockSysPolicy, L"DisableRegistryTools"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockSysPolicy, L"NoDispCPL"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockCmdPolicy, L"DisableCMD"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoRun"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoControlPanel"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoFolderOptions"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoSetFolders"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoFileMenu"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoDrives"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoViewOnDrive"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoViewContextMenu"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoDesktop"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoClose"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoWinKeys"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoTrayContextMenu"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockExplorerPolicy, L"NoHidden"),
+	DZJS_AUTO_POLICY_BOTH(kAutoUnlockUninstallPolicy, L"NoAddRemovePrograms"),
+	// 资源管理器视图选项（这些是写值而不是删策略）
+	{ HKEY_CURRENT_USER, kAutoUnlockExplorerAdvanced, L"HideFileExt", 0, RegFixMode::SetDword },
+	{ HKEY_CURRENT_USER, kAutoUnlockExplorerAdvanced, L"Hidden", 1, RegFixMode::SetDword },
+	{ HKEY_CURRENT_USER, kAutoUnlockExplorerAdvanced, L"ShowSuperHidden", 1, RegFixMode::SetDword },
+	// IFEO 劫持
+	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"taskmgr.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"regedit.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"cmd.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"msconfig.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
+	{ HKEY_LOCAL_MACHINE, DZJS_AUTO_IFEO_KEY(L"control.exe"), L"Debugger", 0, RegFixMode::RemoveValue },
+};
+#undef DZJS_AUTO_IFEO_KEY
+#undef DZJS_AUTO_POLICY_BOTH
+#undef DZJS_AUTO_POLICY_VALUE
+#undef DZJS_AUTO_REMOVABLE_DENY
+
+static int ApplyAutoUnlockRegFixes(const RegFix* fixes, int count)
+{
+	int changed = 0;
+	for (int i = 0; i < count; ++i) {
+		const RegFix& fix = fixes[i];
+		if (fix.key == nullptr || fix.name == nullptr) continue;
+		REGSAM access = KEY_QUERY_VALUE | KEY_SET_VALUE;
+		if (fix.root == HKEY_LOCAL_MACHINE) access |= KEY_WOW64_64KEY;
+		HKEY handle = nullptr;
+		if (RegOpenKeyExW(fix.root, fix.key, 0, access, &handle) != ERROR_SUCCESS) continue;
+		DWORD type = 0;
+		DWORD size = 0;
+		const LONG query = RegQueryValueExW(handle, fix.name, nullptr, &type, nullptr, &size);
+		if (query != ERROR_SUCCESS && query != ERROR_MORE_DATA) {
+			RegCloseKey(handle);
+			continue;
+		}
+		bool needChange = true;
+		if (fix.mode == RegFixMode::SetDword) {
+			DWORD current = 0;
+			DWORD currentSize = sizeof(current);
+			DWORD currentType = 0;
+			if (RegQueryValueExW(handle, fix.name, nullptr, &currentType,
+					reinterpret_cast<BYTE*>(&current), &currentSize) == ERROR_SUCCESS &&
+				currentType == REG_DWORD && current == fix.value) {
+				needChange = false;
+			}
+		}
+		if (needChange) {
+			LONG status = ERROR_SUCCESS;
+			if (fix.mode == RegFixMode::RemoveValue) {
+				status = RegDeleteValueW(handle, fix.name);
+			} else {
+				const DWORD data = fix.value;
+				status = RegSetValueExW(handle, fix.name, 0, REG_DWORD,
+					reinterpret_cast<const BYTE*>(&data), sizeof(data));
+			}
+			if (status == ERROR_SUCCESS) ++changed;
+		}
+		RegCloseKey(handle);
+	}
+	return changed;
+}
+
 bool TrainerWorkerInternal::UnLoadNetFilterDriver()
 {
-	return MUnLoadDriverServiceWithMessage(L"TDNetFilter");
+	const int result = MRemoveDriverServiceQuiet(L"TDNetFilter");
+	if (result > 0) {
+		if (_lastNetUnblockCode != result)
+			currentLogger->LogInfo(L"已解除极域网络限制：停止并删除网络过滤驱动 TDNetFilter");
+		_lastNetUnblockCode = result;
+		return true;
+	}
+	if (result < 0) {
+		if (_lastNetUnblockCode != result)
+			currentLogger->LogWarn(L"解除极域网络限制失败：TDNetFilter 停止或删除未成功，稍后重试");
+		_lastNetUnblockCode = result;
+		return false;
+	}
+	_lastNetUnblockCode = result;
+	return false;
+}
+// ---- 清空 hosts 封禁条目 + 删除指向 0.0.0.0/127.0.0.1 的黑洞主机路由 ----
+// 电子教室除了过滤驱动，还常用两种本机封禁：
+//   1. hosts 写「域名 -> 127.0.0.1/0.0.0.0」，让目标域名解析失败或连回本机；
+//   2. route add IP mask 255.255.255.255 0.0.0.0（或 127.0.0.1），把单个 IP 的主机路由黑洞掉。
+// hosts 只清掉映射行（保留注释/空行），第一次改动前把原文件备份成 hosts.dzjsbak；
+// 路由只删 /32 主机路由、下一跳是 0.0.0.0 或 127.x 的非本机地址路由，
+// 本机网卡地址对应的 Local 路由和默认路由不动。
+static int ClearHostsBlockEntries()
+{
+	WCHAR sys[MAX_PATH] = {};
+	if (!GetSystemDirectoryW(sys, MAX_PATH)) return 0;
+	const std::wstring path = std::wstring(sys) + L"\\drivers\\etc\\hosts";
+	const DWORD attrs = GetFileAttributesW(path.c_str());
+	if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
+	const bool wasReadOnly = (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+	if (wasReadOnly) SetFileAttributesW(path.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+
+	HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE) {
+		if (wasReadOnly) SetFileAttributesW(path.c_str(), attrs);
+		return 0;
+	}
+	LARGE_INTEGER size = {};
+	if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 4 * 1024 * 1024) {
+		CloseHandle(file);
+		if (wasReadOnly) SetFileAttributesW(path.c_str(), attrs);
+		return 0;
+	}
+	std::string data(static_cast<size_t>(size.QuadPart), '\0');
+	DWORD read = 0;
+	if (!ReadFile(file, &data[0], static_cast<DWORD>(data.size()), &read, nullptr)) {
+		CloseHandle(file);
+		if (wasReadOnly) SetFileAttributesW(path.c_str(), attrs);
+		return 0;
+	}
+	data.resize(read);
+	std::string out;
+	out.reserve(data.size());
+	int removed = 0;
+	size_t start = 0;
+	while (start < data.size()) {
+		const size_t nl = data.find('\n', start);
+		const size_t end = (nl == std::string::npos) ? data.size() : nl + 1;
+		const std::string raw = data.substr(start, end - start);
+		std::string body = raw;
+		while (!body.empty() && (body.back() == '\n' || body.back() == '\r')) body.pop_back();
+		size_t a = 0;
+		while (a < body.size() && (body[a] == ' ' || body[a] == '\t')) ++a;
+		const bool isComment = a >= body.size() || body[a] == '#';
+		if (isComment) out += raw;
+		else ++removed;
+		if (nl == std::string::npos) break;
+		start = end;
+	}
+	if (removed == 0) {
+		CloseHandle(file);
+		if (wasReadOnly) SetFileAttributesW(path.c_str(), attrs);
+		return 0;
+	}
+	const std::wstring bak = path + L".dzjsbak";
+	if (GetFileAttributesW(bak.c_str()) == INVALID_FILE_ATTRIBUTES) {
+		HANDLE b = CreateFileW(bak.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (b != INVALID_HANDLE_VALUE) {
+			DWORD w = 0;
+			WriteFile(b, data.data(), static_cast<DWORD>(data.size()), &w, nullptr);
+			CloseHandle(b);
+		}
+	}
+	SetFilePointer(file, 0, nullptr, FILE_BEGIN);
+	SetEndOfFile(file);
+	DWORD written = 0;
+	WriteFile(file, out.data(), static_cast<DWORD>(out.size()), &written, nullptr);
+	FlushFileBuffers(file);
+	CloseHandle(file);
+	if (wasReadOnly) SetFileAttributesW(path.c_str(), attrs);
+	return removed;
+}
+
+static int RemoveBlackholeHostRoutes()
+{
+	int removed = 0;
+	PMIB_IPFORWARDTABLE table = nullptr;
+	DWORD size = 0;
+	if (GetIpForwardTable(nullptr, &size, TRUE) == ERROR_INSUFFICIENT_BUFFER && size > 0) {
+		table = reinterpret_cast<PMIB_IPFORWARDTABLE>(malloc(size));
+		if (table && GetIpForwardTable(table, &size, TRUE) == NO_ERROR) {
+			for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+				MIB_IPFORWARDROW row = table->table[i];
+				if (row.dwForwardMask != 0xFFFFFFFF) continue;                 // 只清 /32 主机路由
+				if (row.dwForwardProto == 2) continue;                         // MIB_IPPROTO_LOCAL：本机地址路由不动
+				const DWORD hop = row.dwForwardNextHop;                        // 网络字节序
+				if (hop != 0 && (hop & 0xFF) != 127) continue;                // 只认 0.0.0.0 / 127.x
+				if (DeleteIpForwardEntry(&row) == NO_ERROR) ++removed;
+			}
+		}
+	}
+	free(table);
+	return removed;
+}
+
+static void FlushDnsResolverCache()
+{
+	HMODULE dns = LoadLibraryW(L"dnsapi.dll");
+	if (!dns) return;
+	typedef BOOL(WINAPI *DnsFlushResolverCacheFn)();
+	auto fn = reinterpret_cast<DnsFlushResolverCacheFn>(GetProcAddress(dns, "DnsFlushResolverCache"));
+	if (fn) fn();
+	FreeLibrary(dns);
+}
+
+void TrainerWorkerInternal::AutoUnlockRestrictions()
+{
+	UnLoadNetFilterDriver();
+	const int changed = ApplyAutoUnlockRegFixes(kAutoUnlockFixes,
+		static_cast<int>(sizeof(kAutoUnlockFixes) / sizeof(kAutoUnlockFixes[0])));
+	if (changed > 0) {
+		currentLogger->LogInfo(L"已解除系统限制策略 %d 项（USB 存储/写保护、任务管理器、注册表、CMD 等）", changed);
+		SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"Policy"),
+			SMTO_ABORTIFHUNG, 600, nullptr);
+	}
+	const int hostsCleared = ClearHostsBlockEntries();
+	if (hostsCleared > 0)
+		currentLogger->LogInfo(L"已清空 hosts 封禁域名映射 %d 条（原文件备份为 hosts.dzjsbak）", hostsCleared);
+	const int routesRemoved = RemoveBlackholeHostRoutes();
+	if (routesRemoved > 0)
+		currentLogger->LogInfo(L"已删除封禁主机路由 %d 条（/32 指向 0.0.0.0/127.0.0.1）", routesRemoved);
+	if (hostsCleared > 0 || routesRemoved > 0) FlushDnsResolverCache();
 }
 bool TrainerWorkerInternal::UnLoadJiYuProtectDriver()
 {

@@ -10,6 +10,9 @@ BOOL MLoadKernelDriver(const wchar_t* lpszDriverName, const wchar_t* driverPath,
 //    szSvrName：服务名
 BOOL MUnLoadKernelDriver(const wchar_t* szSvrName);
 BOOL MUnLoadDriverServiceWithMessage(const wchar_t * szSvrName);
+// 静默停止并删除驱动服务（不弹窗）：1=已停止/已安排删除，0=服务不存在，-1=失败。
+// 供启动自动解除网络限制等后台流程使用。
+int MRemoveDriverServiceQuiet(const wchar_t * szSvrName);
 //打开驱动
 BOOL XOpenDriver(BOOL startGuard);
 //返回驱动是否加载
@@ -21,9 +24,6 @@ BOOL XTestDriverCanUse();
 // Randomized main-driver service name (date-based, generated independently
 // from the driver file name; see GenerateDateBasedServiceName in App.cpp)
 LPCWSTR XGetDriverServiceName();
-// Randomized AV kernel-driver service name (date-based, algorithm differs
-// from the main driver's; see GenerateDateBasedAvServiceName in App.cpp)
-LPCWSTR XGetAvDriverServiceName();
 
 BOOL XInitSelfProtect();
 

@@ -20,8 +20,8 @@
 #include <vector>
 #include "../DzjsTrainer/TrainerWorker.h"
 #include "../DzjsTrainer/Logger.h"
-#include "../DzjsTrainer/AvIntegrated.h"
 #include "../DzjsTrainerUpdater/DzjsTrainerUpdater.h"
+#include "DriverManager.h"
 // 更新探测的上下文。探测必须离开 UI 线程 —— 见 CheckForUpdate 里的说明。
 struct UpdateProbeContext {
 	HWND window = nullptr;
@@ -103,32 +103,12 @@ private:
 	std::deque<std::function<void()>> uiTasks;
 	struct TeacherBackend;
 	// 顺序即侧栏顺序，也即 Page 的整数值（导航用 static_cast<int>(page) 反查）。
-	// 「使用帮助」页已删除，位置由「进程注入」接替 —— Injection 放在第 6 位，
-	// 后面的 Network/Diagnostics/Logs/About 序号保持不变，少动就少出错。
-	// 「系统修复」插在设备诊断后面：它和诊断一样是排障用的，放一起顺手。
-	enum class Page { Overview, Protection, Replacement, Antivirus, Advanced, Injection, Network, Diagnostics, Repair, Logs, About, Community, Sponsors };
+	enum class Page { Overview, Protection, Replacement, Advanced, Injection, Network, Repair, DriverMgr, Logs, About, Community, Sponsors };
 
 	struct LogEntry {
 		std::wstring text;
 		LogLevel level;
 	};
-
-	struct DiagnosticDriver {
-		std::wstring name;
-		std::wstring path;
-		std::wstring rating;
-		std::wstring signer;
-		std::wstring service;
-		std::wstring evidence;
-		bool highRisk = false;
-		bool signedDriver = false;
-		bool needsReview = false;
-		bool ownedByJiYu = false;
-		bool canUnload = false;
-		std::wstring serviceName;
-	};
-
-	enum class DiagnosticsFilter { All, HighRisk, Signed, Review };
 
 	// 「防护策略」页右上角那块驱动状态。
 	// XDriverLoaded() 只说明本进程有没有打开设备句柄 —— 驱动被别的实例加载时
@@ -231,16 +211,6 @@ private:
 	HWND teacherStudentList = nullptr;
 	std::unique_ptr<TeacherBackend> teacherBackend;
 	std::vector<std::string> teacherDisplayedIps;
-	HANDLE avScanThread = nullptr;
-	HANDLE avScanCancelEvent = nullptr;
-	volatile LONG avScanRunning = 0;
-	AV_PROCESS_SCAN_SUMMARY avScanSummary{};
-	std::wstring avScanStatus = L"\u5c31\u7eea";
-	std::wstring avSignaturePath;
-	std::wstring avSignaturePattern;
-	ULONG avSignatureId = 0;
-	DWORD avSignatureSampleCount = 0;
-	DWORD avSignatureExactBytes = 0;
 	std::array<HWND, 3> advancedControls{};
 	// 快捷键框改成自绘：原生 HOTKEY 控件会自己画一圈直角黑边，和圆角卡片冲突。
 	// 值沿用 HOTKEY 控件的编码（HIBYTE = 修饰键位，LOBYTE = 虚拟键码），
@@ -334,9 +304,9 @@ private:
 	int hoverTarget = -1;
 	int pressTarget = -1;
 	// 交互元素比早期多得多（导航 13 + 页面按钮 + 诊断列表行 + 系统修复的 24 格），
-	// 原来 80 个槽，后来 152 也不够，2026-12-06 扩到 200。
+	// 原来 80 个槽，后来 152 也不够，2026-12-06 扩到 200，驱动管理页再扩到 220。
 	// 弹窗越来越多，槽位跟着扩；索引不做边界检查，加 id 时记得同步这里。
-	std::array<float, 200> hoverProgress{};
+	std::array<float, 220> hoverProgress{};
 	// 开关滑块的插值位置（0=关，1=开）。防护策略 7 个、高级配置 6 个，
 	// 两页分槽（0-7 / 8-15），否则翻页时滑块会串味。
 	std::array<float, 24> toggleMotion{};
@@ -416,7 +386,7 @@ private:
 	bool setDoNotShowTrayIcon = false;
 	int autoShutSec = 0;
 
-	std::array<RECT, 13> navRects{};
+	std::array<RECT, 12> navRects{};
 	std::array<RECT, 5> actionRects{};
 	std::array<RECT, 10> toggleRects{};
 	// 「强制窗口化」卡片里那颗百分比胶囊的命中区。点一下换下一档。
@@ -442,12 +412,6 @@ private:
 	RECT driverLoadRect{};
 	RECT driverUnloadRect{};
 	DriverStatusInfo driverStatus;
-	RECT avScanRect{};
-	RECT avImportRect{};
-	RECT avInputRect{};
-	RECT avCopyRect{};
-	RECT avUnloadRect{};
-	RECT avCancelRect{};
 	std::array<RECT, 2> advancedTabRects{};
 	std::array<RECT, 12> advancedToggleRects{};
 	std::array<RECT, 3> advancedKillRects{};
@@ -461,32 +425,11 @@ private:
 	RECT aboutExitRect{};
 	HWND aboutExitButton = nullptr;
 	RECT teacherLaunchRect{};
-	RECT diagnosticsScanRect{};
-	RECT diagnosticsListRect{};
-	RECT diagnosticsHideOwnRect{};
-	RECT diagnosticsUnloadRect{};
-	std::array<RECT, 4> diagnosticsFilterRects{};
-	std::array<RECT, 8> diagnosticsDriverRects{};
-	std::vector<DiagnosticDriver> diagnosticsDrivers;
-	std::vector<size_t> diagnosticsVisibleDrivers;
-	std::vector<std::wstring> diagnosticsClassFilters;
-	DiagnosticsFilter diagnosticsFilter = DiagnosticsFilter::All;
-	int diagnosticsSelectedDriver = -1;
-	int diagnosticsListOffset = 0;
-	int diagnosticsVisibleRowCount = 0;
-	int diagnosticsAdapterTotal = 0;
-	int diagnosticsAdapterUp = 0;
-	int diagnosticsUsbTotal = 0;
-	int diagnosticsUsbIssueCount = 0;
-	int diagnosticsProcessCandidates = 0;
-	bool diagnosticsRunning = false;
-	bool diagnosticsHideOwnDrivers = false;
 
 	static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 	static LRESULT CALLBACK KeyboardInputProc(int, WPARAM, LPARAM);
 	static LRESULT CALLBACK MouseInputProc(int, WPARAM, LPARAM);
 	static DWORD WINAPI InputHookThreadProc(LPVOID);
-	static DWORD WINAPI AvScanThreadProc(LPVOID);
 	static bool IsProtectedInputTarget(HWND, DWORD*);
 	static void NotifyInjectedInput(bool, DWORD);
 	static MainWindow* FromWindow(HWND hwnd);
@@ -495,11 +438,9 @@ private:
 	void Paint();
 	void PaintOverview(Gdiplus::Graphics& g, int width, int height, int offsetY);
 	void PaintProtection(Gdiplus::Graphics& g, int width, int height, int offsetY);
-	void PaintAntivirus(Gdiplus::Graphics& g, int width, int height, int offsetY);
 	void PaintLogs(Gdiplus::Graphics& g, int width, int height, int offsetY);
 	void PaintAdvanced(Gdiplus::Graphics& g, int width, int height, int offsetY);
 	void PaintNetwork(Gdiplus::Graphics& g, int width, int height, int offsetY);
-	void PaintDiagnostics(Gdiplus::Graphics& g, int width, int height, int offsetY);
 	void PaintAbout(Gdiplus::Graphics& g, int width, int height, int offsetY);
 	void PaintNavigation(Gdiplus::Graphics& g, int height);
 	void PaintHeader(Gdiplus::Graphics& g, int width);
@@ -645,6 +586,36 @@ private:
 	void RunRepair(int index);
 	void RunAllRepairs();
 	void OpenRepairTool(int index);
+	// 「驱动管理」页：全量枚举驱动服务 + 挂载点 + 签名归属，挂在设备栈上的全部按风险
+	// 展示并标出推测用途；非微软签名的项可一键卸载（停服务 + 禁用，重启不再加载）。
+	// 扫描在后台线程做，结果用 PostMessage(WM_DRIVER_SCAN_DONE) 交回 UI 线程。
+	struct DmItem {
+		bool header = false;
+		std::wstring title;   // 分组标题 / 分组说明（仅 header 用）
+		std::wstring sub;
+		int driver = -1;      // dmDrivers 下标（driver 行用）
+	};
+	std::vector<DmDriver> dmDrivers;
+	std::vector<DmItem> dmItems;
+	bool dmHasResult = false;
+	bool dmScanRunning = false;
+	std::wstring dmScanNote;
+	unsigned long long dmScanMs = 0;
+	std::wstring dmActionStatus;
+	bool dmActionFailed = false;
+	RECT dmListRect{};
+	RECT dmRefreshRect{};
+	std::array<RECT, 10> dmRowRects{};   // 可见行的「卸载」按钮命中区（按可见槽位）
+	std::array<int, 10> dmRowDriver{};   // 槽位 -> dmDrivers 下标
+	int dmVisibleRowCount = 0;
+	int dmTopItem = 0;
+	int dmMaxTop = 0;
+	void PaintDrivers(Gdiplus::Graphics& g, int width, int height, int offsetY);
+	int HitDriversPageAt(POINT point) const;
+	void StartDriverScan(bool force);
+	void FinishDriverScan(DmScanResult* result);
+	void ScrollDrivers(int notches);
+	void UnloadDriverAt(int driverIndex);
 	void OpenFeedbackDialog();
 	void CloseFeedbackDialog();
 	void EnsureFeedbackEdits();
@@ -689,13 +660,6 @@ private:
 	void PositionProcessPickerSearchEdit();
 	void SyncProcessPickerFilterFromEdit();
 	static LRESULT CALLBACK ProcessPickerSearchProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
-	void StartAvProcessScan();
-	void StopAvProcessScan();
-	void FinishAvProcessScan();
-	void ImportAvExeSignature();
-	void InputAvSignature();
-	void CopyAvSignature();
-	void UnloadAvDriver();
 	// 驱动状态框的数据源，带 1.5 秒缓存；点完加载/卸载调 Invalidate 立刻重采。
 	const DriverStatusInfo& CurrentDriverStatus();
 	void InvalidateDriverStatus() { driverStatus.sampledAt = 0; }
@@ -724,8 +688,6 @@ private:
 	void LoadAdvancedSettings();
 	void SaveAdvancedSettings();
 	void HandleNetworkCommand(int command);
-	void RunDeviceDiagnostics();
-	void UnloadSelectedDiagnosticDriver();
 	void AppendNetworkResult(LPCWSTR text);
 	void ShowPowerMenu();
 	// 概览页「结束电子教室」：弹出当前在跑的教室列表，按选中的那条结束。

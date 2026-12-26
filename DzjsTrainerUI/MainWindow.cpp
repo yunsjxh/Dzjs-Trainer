@@ -6,7 +6,6 @@
 #include "../DzjsTrainerUpdater/BuildStamp.h"
 #include "../DzjsTrainerUpdater/RunEnvironment.h"
 #include "../WindowCaptureProtection.h"
-#include "DriverServiceActions.h"
 #include "resource.h"
 #include "DzjsTrainerUI.h"
 #include "../DzjsTrainerUpdater/DzjsTrainerUpdater.h"
@@ -249,7 +248,6 @@ constexpr UINT WM_NATIVE_REFRESH = WM_APP + 41;
 // 后台 worker 线程的回调排队到 UI 线程执行（见 MainWindow::RunOnUi）。
 constexpr UINT WM_RUN_ON_UI = WM_APP + 70;
 constexpr UINT WM_BLOCKED_INJECTED_INPUT = WM_APP + 42;
-constexpr UINT WM_AV_SCAN_FINISHED = WM_APP + 43;
 // 更新探测在工作线程里完成后，用它把结果交回 UI 线程。
 constexpr UINT WM_UPDATE_PROBE_DONE = WM_APP + 44;
 // 内置更新的下载进度/结果回到 UI 线程用。
@@ -265,6 +263,8 @@ constexpr UINT WM_SPONSORS_DONE = WM_APP + 49;
 constexpr UINT WM_CHANGELOG_DONE = WM_APP + 50;
 // 教师端启动线程（释放内嵌文件 + CreateProcess）把结果交回 UI 线程。
 constexpr UINT WM_TEACHER_LAUNCH_DONE = WM_APP + 51;
+// 驱动管理页的后台扫描线程把 DmScanResult* 交回 UI 线程（由 UI 线程释放）。
+constexpr UINT WM_DRIVER_SCAN_DONE = WM_APP + 52;
 
 // 教师端启动/关闭/崩溃探针的跨 tick 状态。放文件级静态而不是 MainWindow 成员：
 // MainWindow.h 被 App.cpp 等多个编译单元包含，改类布局会让旧 .obj 按旧偏移
@@ -325,6 +325,10 @@ constexpr wchar_t kCommunitySiteUrl[] = L"https://dzjstrainer.xn--9kq396ceqaq4si
 constexpr int kRepairAll = 159;
 constexpr int kRepairRowFirst = 160;
 constexpr int kRepairToolFirst = 180;
+// 「驱动管理」页：重新扫描按钮 192，可见行的卸载按钮 193..202（hoverProgress 220 格）。
+constexpr int kDriverRefresh = 192;
+constexpr int kDriverRowFirst = 193;
+constexpr int kDriverMaxRows = 10;
 // 总览页的五颗快捷卡。原来占 10..14，侧栏加上「赞助者」变成 11 项后，
 // 导航序号 10 和第一颗快捷卡撞号，键盘走 TargetRect 会取到错的矩形，
 // 于是整组挪到 140..144（致谢加到五行后，135..139 归致谢）。
@@ -923,13 +927,6 @@ constexpr int IDC_TEACHER_STUDENTS = 43009;
 constexpr int IDC_ADV_HOTKEY_FAKE = 44001;
 constexpr int IDC_ADV_HOTKEY_SHOW = 44002;
 constexpr int IDC_ADV_INTERVAL = 44003;
-constexpr int IDC_AV_PROMPT_EDIT = 45001;
-constexpr int IDC_AV_PROMPT_OK = 45002;
-constexpr int IDC_AV_PROMPT_CANCEL = 45003;
-constexpr int IDC_AV_PROCESS_LIST = 45101;
-constexpr int IDC_AV_PROCESS_REFRESH = 45102;
-constexpr int IDC_AV_PROCESS_OK = 45103;
-constexpr int IDC_AV_PROCESS_CANCEL = 45104;
 constexpr int IDC_EXIT_CONFIRM_OK = 46002;
 constexpr int IDC_EXIT_CONFIRM_CANCEL = 46003;
 
@@ -1144,10 +1141,10 @@ void DrawNativeButton(const DRAWITEMSTRUCT* item, HFONT font, bool dark, COLORRE
 // 顺序必须与 MainWindow.h 的 Page 枚举逐项对齐（导航用 static_cast<int>(page) 反查）。
 // 「使用帮助」页已删除，第 6 项由「进程注入」接替。
 const wchar_t* kNavLabels[] = {
-	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u7cfb\u7edf\u4fee\u590d", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e\u8f6f\u4ef6", L"\u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
+	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u7cfb\u7edf\u4fee\u590d", L"\u9a71\u52a8\u7ba1\u7406", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e\u8f6f\u4ef6", L"\u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
 };
 const wchar_t* kPageTitles[] = {
-	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u7279\u5f81\u7801\u626b\u63cf", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u8bbe\u5907\u8bca\u65ad", L"\u7cfb\u7edf\u4fee\u590d", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e Dzjs Trainer", L"QQ \u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
+	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u7cfb\u7edf\u4fee\u590d", L"\u9a71\u52a8\u7ba1\u7406", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e Dzjs Trainer", L"QQ \u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
 };
 // 侧栏项数。三处循环（布局、悬停命中、点击命中）原本各写一个 11，
 // 删页时漏改任何一处都会让最后一项点不动 —— 收成一个常量，由数组长度推出，
@@ -1245,6 +1242,7 @@ const wchar_t* MaterialIconGlyph(int icon)
 	case 13: return L"\uE87D"; // favorite（赞助者）
 	case 14: return L"\uE7EF"; // group（交流群）
 	case 15: return L"\uE869"; // build（系统修复）
+	case 16: return L"\uE322"; // memory（驱动管理）
 	default: return nullptr;
 	}
 }
@@ -1356,6 +1354,17 @@ void DrawIcon(Graphics& g, int icon, float x, float y, const Color& color, float
 		g.DrawArc(&pen, X(9.5f), Y(1.5f), 8.5f * s, 8.5f * s, 120, 250);
 		g.DrawLine(&pen, X(15), Y(8.5f), X(18), Y(5.5f));
 		break;
+	case 16: // memory（驱动管理）：芯片外框 + 引脚
+		g.DrawRectangle(&pen, X(5), Y(5), 10 * s, 10 * s);
+		g.DrawRectangle(&pen, X(8), Y(8), 4 * s, 4 * s);
+		for (int pin = 0; pin < 3; ++pin) {
+			const float offset = 7.0f + pin * 3.0f;
+			g.DrawLine(&pen, X(offset), Y(2), X(offset), Y(5));
+			g.DrawLine(&pen, X(offset), Y(15), X(offset), Y(18));
+			g.DrawLine(&pen, X(2), Y(offset), X(5), Y(offset));
+			g.DrawLine(&pen, X(15), Y(offset), X(18), Y(offset));
+		}
+		break;
 	default: g.DrawEllipse(&pen, X(3), Y(3), 14 * s, 14 * s); break;
 	}
 }
@@ -1449,117 +1458,6 @@ void TextSingleLine(Graphics& g, const wchar_t* value, float x, float y, float w
 	if (!font) return;
 	SolidBrush brush(color);
 	g.DrawString(value ? value : L"", -1, font, RectF(x, y, width, height), ResolveTextFormatSingleLine(), &brush);
-}
-
-constexpr wchar_t kAvPromptClass[] = L"DzjsTrainerAvTextPrompt";
-struct AvTextPromptContext {
-	HWND owner = nullptr;
-	HWND window = nullptr;
-	HWND edit = nullptr;
-	HFONT font = nullptr;
-	std::wstring title;
-	std::wstring prompt;
-	std::wstring value;
-	bool accepted = false;
-};
-
-LRESULT CALLBACK AvTextPromptProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
-{
-	AvTextPromptContext* context = reinterpret_cast<AvTextPromptContext*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-	if (message == WM_NCCREATE) {
-		const CREATESTRUCTW* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		context = static_cast<AvTextPromptContext*>(create->lpCreateParams);
-		SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(context));
-		context->window = window;
-		JiYuWindowCapture::ApplyCapturePolicy(window);
-	}
-	if (!context) return DefWindowProcW(window, message, wParam, lParam);
-	switch (message) {
-	case WM_CREATE:
-		context->font = CreateAuxUiFont(window);
-		CreateWindowExW(0, L"STATIC", context->prompt.c_str(), WS_CHILD | WS_VISIBLE,
-			AuxPx(window, 18), AuxPx(window, 16), AuxPx(window, 444), AuxPx(window, 28),
-			window, nullptr, GetModuleHandleW(nullptr), nullptr);
-		context->edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", context->value.c_str(),
-			WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL,
-			AuxPx(window, 18), AuxPx(window, 50), AuxPx(window, 444), AuxPx(window, 170),
-			window, reinterpret_cast<HMENU>(IDC_AV_PROMPT_EDIT), GetModuleHandleW(nullptr), nullptr);
-		CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-			AuxPx(window, 276), AuxPx(window, 230), AuxPx(window, 88), AuxPx(window, 30),
-			window, reinterpret_cast<HMENU>(IDC_AV_PROMPT_OK), GetModuleHandleW(nullptr), nullptr);
-		CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-			AuxPx(window, 374), AuxPx(window, 230), AuxPx(window, 88), AuxPx(window, 30),
-			window, reinterpret_cast<HMENU>(IDC_AV_PROMPT_CANCEL), GetModuleHandleW(nullptr), nullptr);
-		ApplyAuxFont(window, context->font);
-		SetFocus(context->edit);
-		return 0;
-	case WM_COMMAND:
-		// IDOK / IDCANCEL 来自 IsDialogMessage：回车和 Esc 走的是这两个命令，
-		// 不接就等于那两个键完全没反应。
-		if (LOWORD(wParam) == IDC_AV_PROMPT_OK || LOWORD(wParam) == IDOK) {
-			wchar_t buffer[2048] = {};
-			GetWindowTextW(context->edit, buffer, _countof(buffer));
-			context->value = buffer;
-			context->accepted = true;
-			DestroyWindow(window);
-			return 0;
-		}
-		if (LOWORD(wParam) == IDC_AV_PROMPT_CANCEL || LOWORD(wParam) == IDCANCEL) { DestroyWindow(window); return 0; }
-		break;
-	case WM_CLOSE: DestroyWindow(window); return 0;
-	case WM_DESTROY:
-		if (context->font) {
-			DeleteObject(context->font);
-			context->font = nullptr;
-		}
-		return 0;
-	}
-	return DefWindowProcW(window, message, wParam, lParam);
-}
-
-bool PromptAvText(HWND owner, LPCWSTR title, LPCWSTR prompt, std::wstring* value)
-{
-	if (!value) return false;
-	static bool registered = false;
-	if (!registered) {
-		WNDCLASSEXW cls = {};
-		cls.cbSize = sizeof(cls);
-		cls.lpfnWndProc = AvTextPromptProc;
-		cls.hInstance = GetModuleHandleW(nullptr);
-		cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-		cls.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-		cls.lpszClassName = kAvPromptClass;
-		if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
-		registered = true;
-	}
-	AvTextPromptContext context;
-	context.owner = owner;
-	context.title = title ? title : L"输入";
-	context.prompt = prompt ? prompt : L"请输入：";
-	context.value = *value;
-	const int width = AuxPx(owner, 480);
-	const int height = AuxPx(owner, 305);
-	const POINT origin = AuxCenterOn(owner, width, height);
-	HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW | WS_EX_TOPMOST, kAvPromptClass,
-		context.title.c_str(), WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-		origin.x, origin.y, width, height, owner, nullptr, GetModuleHandleW(nullptr), &context);
-	if (!window) return false;
-	if (owner && IsWindowEnabled(owner)) EnableWindow(owner, FALSE);
-	ShowWindow(window, SW_SHOW);
-	UpdateWindow(window);
-	MSG message = {};
-	while (IsWindow(window) && GetMessageW(&message, nullptr, 0, 0) > 0) {
-		// 和其它几个选择器一致：Tab 在控件间走、Esc 发 IDCANCEL、回车发 IDOK。
-		// 多行编辑框自己会吃掉回车，所以这里不会把换行抢走。
-		if (!IsDialogMessageW(window, &message)) {
-			TranslateMessage(&message);
-			DispatchMessageW(&message);
-		}
-	}
-	if (owner && IsWindow(owner)) { EnableWindow(owner, TRUE); SetForegroundWindow(owner); }
-	if (!context.accepted) return false;
-	*value = context.value;
-	return true;
 }
 
 constexpr wchar_t kExitConfirmClass[] = L"DzjsTrainerExitConfirm";
@@ -2167,637 +2065,11 @@ bool ConfirmExit(HWND owner, bool darkMode)
 	return context.accepted;
 }
 
-constexpr wchar_t kAvProcessPickerClass[] = L"DzjsTrainerAvProcessPicker";
-struct AvProcessEntry {
-	std::wstring name;
-	DWORD processId = 0;
-};
-struct AvProcessPickerContext {
-	HWND owner = nullptr;
-	HWND window = nullptr;
-	HWND list = nullptr;
-	HWND status = nullptr;
-	HFONT font = nullptr;
-	std::vector<AvProcessEntry> entries;
-	DWORD selectedProcessId = 0;
-	std::wstring selectedName;
-	bool accepted = false;
-};
-
-void PopulateAvProcessPicker(AvProcessPickerContext* context)
-{
-	if (!context || !context->list) return;
-	context->entries.clear();
-	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-	if (snapshot != INVALID_HANDLE_VALUE) {
-		PROCESSENTRY32W entry = {};
-		entry.dwSize = sizeof(entry);
-		if (Process32FirstW(snapshot, &entry)) do {
-			if (entry.th32ProcessID != 0)
-				context->entries.push_back({ entry.szExeFile, entry.th32ProcessID });
-		} while (Process32NextW(snapshot, &entry));
-		CloseHandle(snapshot);
-	}
-	std::sort(context->entries.begin(), context->entries.end(), [](const AvProcessEntry& left, const AvProcessEntry& right) {
-		const int nameOrder = _wcsicmp(left.name.c_str(), right.name.c_str());
-		return nameOrder != 0 ? nameOrder < 0 : left.processId < right.processId;
-	});
-	ListView_DeleteAllItems(context->list);
-	for (size_t index = 0; index < context->entries.size(); ++index) {
-		LVITEMW item = {};
-		item.mask = LVIF_TEXT | LVIF_PARAM;
-		item.iItem = static_cast<int>(index);
-		item.pszText = const_cast<LPWSTR>(context->entries[index].name.c_str());
-		item.lParam = static_cast<LPARAM>(index);
-		const int row = ListView_InsertItem(context->list, &item);
-		wchar_t pid[24] = {};
-		swprintf_s(pid, L"%lu", static_cast<unsigned long>(context->entries[index].processId));
-		ListView_SetItemText(context->list, row, 1, pid);
-	}
-	wchar_t status[96] = {};
-	swprintf_s(status, L"共 %lu 个进程，选择后双击或点击确定", static_cast<unsigned long>(context->entries.size()));
-	SetWindowTextW(context->status, status);
-}
-
-bool AcceptAvProcessSelection(AvProcessPickerContext* context)
-{
-	if (!context || !context->list) return false;
-	const int selected = ListView_GetNextItem(context->list, -1, LVNI_SELECTED);
-	if (selected < 0) {
-		SetWindowTextW(context->status, L"请先选择一个运行中的进程");
-		return false;
-	}
-	LVITEMW item = {};
-	item.mask = LVIF_PARAM;
-	item.iItem = selected;
-	if (!ListView_GetItem(context->list, &item) || item.lParam < 0 ||
-		static_cast<size_t>(item.lParam) >= context->entries.size()) return false;
-	const AvProcessEntry& entry = context->entries[static_cast<size_t>(item.lParam)];
-	context->selectedProcessId = entry.processId;
-	context->selectedName = entry.name;
-	context->accepted = true;
-	DestroyWindow(context->window);
-	return true;
-}
-
-LRESULT CALLBACK AvProcessPickerProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
-{
-	AvProcessPickerContext* context = reinterpret_cast<AvProcessPickerContext*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-	if (message == WM_NCCREATE) {
-		const CREATESTRUCTW* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
-		context = static_cast<AvProcessPickerContext*>(create->lpCreateParams);
-		SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(context));
-		context->window = window;
-		JiYuWindowCapture::ApplyCapturePolicy(window);
-	}
-	if (!context) return DefWindowProcW(window, message, wParam, lParam);
-	switch (message) {
-	case WM_CREATE: {
-		context->font = CreateAuxUiFont(window);
-		context->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-			WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-			AuxPx(window, 16), AuxPx(window, 16), AuxPx(window, 572), AuxPx(window, 344),
-			window, reinterpret_cast<HMENU>(IDC_AV_PROCESS_LIST), GetModuleHandleW(nullptr), nullptr);
-		ListView_SetExtendedListViewStyle(context->list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
-		LVCOLUMNW column = {};
-		column.mask = LVCF_TEXT | LVCF_WIDTH;
-		column.cx = AuxPx(window, 420);
-		column.pszText = const_cast<LPWSTR>(L"进程名称");
-		ListView_InsertColumn(context->list, 0, &column);
-		column.cx = AuxPx(window, 120);
-		column.pszText = const_cast<LPWSTR>(L"PID");
-		ListView_InsertColumn(context->list, 1, &column);
-		context->status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE,
-			AuxPx(window, 16), AuxPx(window, 370), AuxPx(window, 280), AuxPx(window, 28),
-			window, nullptr, GetModuleHandleW(nullptr), nullptr);
-		CreateWindowExW(0, L"BUTTON", L"刷新", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-			AuxPx(window, 308), AuxPx(window, 366), AuxPx(window, 82), AuxPx(window, 32),
-			window, reinterpret_cast<HMENU>(IDC_AV_PROCESS_REFRESH), GetModuleHandleW(nullptr), nullptr);
-		CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-			AuxPx(window, 400), AuxPx(window, 366), AuxPx(window, 88), AuxPx(window, 32),
-			window, reinterpret_cast<HMENU>(IDC_AV_PROCESS_OK), GetModuleHandleW(nullptr), nullptr);
-		CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-			AuxPx(window, 498), AuxPx(window, 366), AuxPx(window, 88), AuxPx(window, 32),
-			window, reinterpret_cast<HMENU>(IDC_AV_PROCESS_CANCEL), GetModuleHandleW(nullptr), nullptr);
-		ApplyAuxFont(window, context->font);
-		PopulateAvProcessPicker(context);
-		SetFocus(context->list);
-		return 0;
-	}
-	case WM_COMMAND:
-		if (LOWORD(wParam) == IDC_AV_PROCESS_REFRESH) { PopulateAvProcessPicker(context); return 0; }
-		if (LOWORD(wParam) == IDC_AV_PROCESS_OK || LOWORD(wParam) == IDOK) { AcceptAvProcessSelection(context); return 0; }
-		if (LOWORD(wParam) == IDC_AV_PROCESS_CANCEL || LOWORD(wParam) == IDCANCEL) { DestroyWindow(window); return 0; }
-		break;
-	case WM_NOTIFY:
-		if (reinterpret_cast<NMHDR*>(lParam)->idFrom == IDC_AV_PROCESS_LIST &&
-			reinterpret_cast<NMHDR*>(lParam)->code == NM_DBLCLK) {
-			AcceptAvProcessSelection(context);
-			return 0;
-		}
-		break;
-	case WM_CLOSE: DestroyWindow(window); return 0;
-	case WM_DESTROY:
-		if (context->font) {
-			DeleteObject(context->font);
-			context->font = nullptr;
-		}
-		return 0;
-	}
-	return DefWindowProcW(window, message, wParam, lParam);
-}
-
-bool ChooseAvProcess(HWND owner, DWORD* processId, std::wstring* processName)
-{
-	if (!processId) return false;
-	static bool registered = false;
-	if (!registered) {
-		WNDCLASSEXW cls = {};
-		cls.cbSize = sizeof(cls);
-		cls.lpfnWndProc = AvProcessPickerProc;
-		cls.hInstance = GetModuleHandleW(nullptr);
-		cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-		cls.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-		cls.lpszClassName = kAvProcessPickerClass;
-		if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
-		registered = true;
-	}
-	AvProcessPickerContext context;
-	context.owner = owner;
-	const int width = AuxPx(owner, 620);
-	const int height = AuxPx(owner, 450);
-	const POINT origin = AuxCenterOn(owner, width, height);
-	HWND window = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW | WS_EX_TOPMOST, kAvProcessPickerClass,
-		L"选择运行进程", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-		origin.x, origin.y, width, height, owner, nullptr, GetModuleHandleW(nullptr), &context);
-	if (!window) return false;
-	if (owner && IsWindowEnabled(owner)) EnableWindow(owner, FALSE);
-	ShowWindow(window, SW_SHOW);
-	UpdateWindow(window);
-	MSG message = {};
-	while (IsWindow(window) && GetMessageW(&message, nullptr, 0, 0) > 0) {
-		if (!IsDialogMessageW(window, &message)) {
-			TranslateMessage(&message);
-			DispatchMessageW(&message);
-		}
-	}
-	if (owner && IsWindow(owner)) { EnableWindow(owner, TRUE); SetForegroundWindow(owner); }
-	if (!context.accepted) return false;
-	*processId = context.selectedProcessId;
-	if (processName) *processName = context.selectedName;
-	return true;
-}
-
-enum class SampleDialogResult {
-	Selected,
-	Cancelled,
-	Failed
-};
-
-constexpr wchar_t kSamplePickerClass[] = L"DzjsTrainerExeSamplePicker";
-constexpr int IDC_SAMPLE_PATH = 61001;
-constexpr int IDC_SAMPLE_GO = 61002;
-constexpr int IDC_SAMPLE_UP = 61003;
-constexpr int IDC_SAMPLE_LIST = 61004;
-constexpr int IDC_SAMPLE_STATUS = 61005;
-constexpr int IDC_SAMPLE_ALL = 61006;
-constexpr int IDC_SAMPLE_OK = 61007;
-constexpr int IDC_SAMPLE_CANCEL = 61008;
-
-struct SamplePickerEntry {
-	std::wstring name;
-	std::wstring path;
-	bool directory = false;
-};
-
-struct SampleDialogThreadContext {
-	HWND owner = nullptr;
-	HWND window = nullptr;
-	HWND pathEdit = nullptr;
-	HWND list = nullptr;
-	HWND status = nullptr;
-	HFONT font = nullptr;
-	std::wstring currentDirectory;
-	std::vector<SamplePickerEntry> entries;
-	std::vector<std::wstring> paths;
-	DWORD failure = ERROR_SUCCESS;
-	SampleDialogResult result = SampleDialogResult::Failed;
-};
-
-bool IsExeFileName(const std::wstring& name)
-{
-	const size_t dot = name.find_last_of(L'.');
-	return dot != std::wstring::npos && _wcsicmp(name.c_str() + dot, L".exe") == 0;
-}
-
 std::wstring JoinSamplePath(const std::wstring& directory, const std::wstring& name)
 {
 	if (directory.empty()) return name;
 	if (directory.back() == L'\\' || directory.back() == L'/') return directory + name;
 	return directory + L"\\" + name;
-}
-
-void SetSamplePickerStatus(SampleDialogThreadContext* context, LPCWSTR text)
-{
-	if (context && context->status) SetWindowTextW(context->status, text ? text : L"");
-}
-
-void UpdateSamplePickerSelectionStatus(SampleDialogThreadContext* context)
-{
-	if (!context || !context->list) return;
-	int checked = 0;
-	for (int index = 0; index < static_cast<int>(context->entries.size()); ++index) {
-		if (!context->entries[index].directory && ListView_GetCheckState(context->list, index))
-			++checked;
-	}
-	wchar_t message[96] = {};
-	if (checked > 16)
-		swprintf_s(message, L"已勾选 %d 个 EXE，将录入前 16 个", checked);
-	else if (checked != 0)
-		swprintf_s(message, L"已勾选 %d 个 EXE，最多录入 16 个", checked);
-	else
-		wcscpy_s(message, L"勾选一个或多个 EXE 样本");
-	SetSamplePickerStatus(context, message);
-}
-
-void PopulateSamplePickerList(SampleDialogThreadContext* context)
-{
-	if (!context || !context->list) return;
-	ListView_DeleteAllItems(context->list);
-	for (size_t index = 0; index < context->entries.size(); ++index) {
-		SamplePickerEntry& entry = context->entries[index];
-		LVITEMW item = {};
-		item.mask = LVIF_TEXT | LVIF_PARAM;
-		item.iItem = static_cast<int>(index);
-		item.pszText = const_cast<LPWSTR>(entry.name.c_str());
-		item.lParam = static_cast<LPARAM>(index);
-		const int row = ListView_InsertItem(context->list, &item);
-		ListView_SetItemText(context->list, row, 1,
-			const_cast<LPWSTR>(entry.directory ? L"文件夹" : L"应用程序"));
-		if (entry.directory) ListView_SetItemState(
-			context->list, row, 0, LVIS_STATEIMAGEMASK);
-	}
-	UpdateSamplePickerSelectionStatus(context);
-}
-
-bool NavigateSamplePicker(SampleDialogThreadContext* context, const std::wstring& requestedPath)
-{
-	if (!context) return false;
-	context->entries.clear();
-	context->failure = ERROR_SUCCESS;
-
-	if (requestedPath.empty()) {
-		wchar_t drives[512] = {};
-		const DWORD length = GetLogicalDriveStringsW(_countof(drives), drives);
-		if (length == 0 || length >= _countof(drives)) {
-			context->failure = GetLastError();
-			SetSamplePickerStatus(context, L"无法枚举本机磁盘");
-			return false;
-		}
-		for (const wchar_t* drive = drives; *drive; drive += wcslen(drive) + 1)
-			context->entries.push_back({ drive, drive, true });
-		context->currentDirectory.clear();
-		SetWindowTextW(context->pathEdit, L"此电脑");
-		PopulateSamplePickerList(context);
-		return true;
-	}
-
-	wchar_t fullPath[32768] = {};
-	const DWORD fullLength = GetFullPathNameW(
-		requestedPath.c_str(), _countof(fullPath), fullPath, nullptr);
-	if (fullLength == 0 || fullLength >= _countof(fullPath)) {
-		context->failure = GetLastError();
-		SetSamplePickerStatus(context, L"路径无效或过长");
-		return false;
-	}
-	const DWORD attributes = GetFileAttributesW(fullPath);
-	if (attributes == INVALID_FILE_ATTRIBUTES) {
-		context->failure = GetLastError();
-		SetSamplePickerStatus(context, L"路径不存在或当前无法访问");
-		return false;
-	}
-	if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-		if (!IsExeFileName(fullPath)) {
-			context->failure = ERROR_BAD_FORMAT;
-			SetSamplePickerStatus(context, L"只能录入 EXE 文件");
-			return false;
-		}
-		context->paths.assign(1, fullPath);
-		context->result = SampleDialogResult::Selected;
-		DestroyWindow(context->window);
-		return true;
-	}
-
-	std::wstring directory(fullPath);
-	while (directory.size() > 3 && (directory.back() == L'\\' || directory.back() == L'/'))
-		directory.pop_back();
-	std::wstring search = JoinSamplePath(directory, L"*");
-	WIN32_FIND_DATAW data = {};
-	HANDLE find = FindFirstFileW(search.c_str(), &data);
-	if (find == INVALID_HANDLE_VALUE) {
-		context->failure = GetLastError();
-		SetSamplePickerStatus(context, L"无法读取该目录");
-		return false;
-	}
-	do {
-		if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0)
-			continue;
-		const bool isDirectory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-		if (!isDirectory && !IsExeFileName(data.cFileName)) continue;
-		context->entries.push_back({
-			data.cFileName,
-			JoinSamplePath(directory, data.cFileName),
-			isDirectory
-		});
-	} while (FindNextFileW(find, &data));
-	FindClose(find);
-	std::sort(context->entries.begin(), context->entries.end(),
-		[](const SamplePickerEntry& left, const SamplePickerEntry& right) {
-			if (left.directory != right.directory) return left.directory > right.directory;
-			return CompareStringOrdinal(
-				left.name.c_str(), -1, right.name.c_str(), -1, TRUE) == CSTR_LESS_THAN;
-		});
-	context->currentDirectory = directory;
-	SetWindowTextW(context->pathEdit, directory.c_str());
-	PopulateSamplePickerList(context);
-	return true;
-}
-
-void CompleteSamplePickerSelection(SampleDialogThreadContext* context)
-{
-	if (!context || !context->list) return;
-	context->paths.clear();
-	for (int index = 0;
-		index < static_cast<int>(context->entries.size()) && context->paths.size() < 16;
-		++index) {
-		if (!context->entries[index].directory && ListView_GetCheckState(context->list, index)) {
-			context->paths.push_back(context->entries[index].path);
-		}
-	}
-	if (context->paths.empty()) {
-		SetSamplePickerStatus(context, L"请先勾选至少一个 EXE 样本");
-		return;
-	}
-	context->result = SampleDialogResult::Selected;
-	DestroyWindow(context->window);
-}
-
-LRESULT CALLBACK SamplePickerWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
-{
-	auto* context = reinterpret_cast<SampleDialogThreadContext*>(
-		GetWindowLongPtrW(window, GWLP_USERDATA));
-	if (message == WM_NCCREATE) {
-		context = reinterpret_cast<SampleDialogThreadContext*>(
-			reinterpret_cast<CREATESTRUCTW*>(lParam)->lpCreateParams);
-		SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(context));
-		if (context) context->window = window;
-		JiYuWindowCapture::ApplyCapturePolicy(window);
-	}
-	if (!context) return DefWindowProcW(window, message, wParam, lParam);
-
-	switch (message) {
-	case WM_CREATE:
-	{
-		context->font = CreateFontW(-AuxPx(window, 15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-			DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-			DEFAULT_PITCH, L"Microsoft YaHei UI");
-		context->pathEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-			WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
-			0, 0, 0, 0, window, reinterpret_cast<HMENU>(IDC_SAMPLE_PATH), nullptr, nullptr);
-		CreateWindowExW(0, L"BUTTON", L"转到", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-			0, 0, 0, 0, window, reinterpret_cast<HMENU>(IDC_SAMPLE_GO), nullptr, nullptr);
-		CreateWindowExW(0, L"BUTTON", L"上一级", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-			0, 0, 0, 0, window, reinterpret_cast<HMENU>(IDC_SAMPLE_UP), nullptr, nullptr);
-		context->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-			WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS,
-			0, 0, 0, 0, window, reinterpret_cast<HMENU>(IDC_SAMPLE_LIST), nullptr, nullptr);
-		context->status = CreateWindowExW(0, L"STATIC", L"",
-			WS_CHILD | WS_VISIBLE | SS_LEFT,
-			0, 0, 0, 0, window, reinterpret_cast<HMENU>(IDC_SAMPLE_STATUS), nullptr, nullptr);
-		CreateWindowExW(0, L"BUTTON", L"全选 EXE", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-			0, 0, 0, 0, window, reinterpret_cast<HMENU>(IDC_SAMPLE_ALL), nullptr, nullptr);
-		CreateWindowExW(0, L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-			0, 0, 0, 0, window, reinterpret_cast<HMENU>(IDC_SAMPLE_OK), nullptr, nullptr);
-		CreateWindowExW(0, L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-			0, 0, 0, 0, window, reinterpret_cast<HMENU>(IDC_SAMPLE_CANCEL), nullptr, nullptr);
-		EnumChildWindows(window, [](HWND child, LPARAM font) -> BOOL {
-			SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(font), TRUE);
-			return TRUE;
-		}, reinterpret_cast<LPARAM>(context->font));
-		ListView_SetExtendedListViewStyle(context->list,
-			LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_CHECKBOXES);
-		LVCOLUMNW column = {};
-		column.mask = LVCF_TEXT | LVCF_WIDTH;
-		column.cx = AuxPx(window, 510); column.pszText = const_cast<LPWSTR>(L"名称");
-		ListView_InsertColumn(context->list, 0, &column);
-		column.cx = AuxPx(window, 120); column.pszText = const_cast<LPWSTR>(L"类型");
-		ListView_InsertColumn(context->list, 1, &column);
-
-		wchar_t modulePath[32768] = {};
-		GetModuleFileNameW(nullptr, modulePath, _countof(modulePath));
-		wchar_t* slash = wcsrchr(modulePath, L'\\');
-		if (slash) *slash = L'\0';
-		NavigateSamplePicker(context, slash ? modulePath : L"");
-		return 0;
-	}
-	case WM_SIZE:
-	{
-		const int width = LOWORD(lParam);
-		const int height = HIWORD(lParam);
-		MoveWindow(context->pathEdit, AuxPx(window, 16), AuxPx(window, 16),
-			(std::max)(AuxPx(window, 160), width - AuxPx(window, 190)), AuxPx(window, 30), TRUE);
-		MoveWindow(GetDlgItem(window, IDC_SAMPLE_GO), width - AuxPx(window, 164), AuxPx(window, 16),
-			AuxPx(window, 68), AuxPx(window, 30), TRUE);
-		MoveWindow(GetDlgItem(window, IDC_SAMPLE_UP), width - AuxPx(window, 88), AuxPx(window, 16),
-			AuxPx(window, 72), AuxPx(window, 30), TRUE);
-		MoveWindow(context->list, AuxPx(window, 16), AuxPx(window, 58), width - AuxPx(window, 32),
-			(std::max)(AuxPx(window, 120), height - AuxPx(window, 136)), TRUE);
-		MoveWindow(context->status, AuxPx(window, 18), height - AuxPx(window, 66),
-			(std::max)(AuxPx(window, 120), width - AuxPx(window, 330)), AuxPx(window, 24), TRUE);
-		MoveWindow(GetDlgItem(window, IDC_SAMPLE_ALL), width - AuxPx(window, 306), height - AuxPx(window, 72),
-			AuxPx(window, 94), AuxPx(window, 32), TRUE);
-		MoveWindow(GetDlgItem(window, IDC_SAMPLE_OK), width - AuxPx(window, 202), height - AuxPx(window, 72),
-			AuxPx(window, 88), AuxPx(window, 32), TRUE);
-		MoveWindow(GetDlgItem(window, IDC_SAMPLE_CANCEL), width - AuxPx(window, 104), height - AuxPx(window, 72),
-			AuxPx(window, 88), AuxPx(window, 32), TRUE);
-		return 0;
-	}
-	case WM_DPICHANGED:
-	{
-		// 拖到另一块屏：字号和列宽都要换。几何不自己算 —— 交给 DefWindowProc
-		// 按系统建议的矩形改尺寸，随后那条 WM_SIZE 会用新 DPI 重排。
-		HFONT replacement = CreateFontW(-AuxPx(window, 15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-			DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-			DEFAULT_PITCH, L"Microsoft YaHei UI");
-		if (replacement) {
-			if (context->font) DeleteObject(context->font);
-			context->font = replacement;
-			ApplyAuxFont(window, context->font);
-		}
-		ListView_SetColumnWidth(context->list, 0, AuxPx(window, 510));
-		ListView_SetColumnWidth(context->list, 1, AuxPx(window, 120));
-		break;
-	}
-	case WM_COMMAND:
-		switch (LOWORD(wParam)) {
-		case IDC_SAMPLE_GO:
-		{
-			wchar_t path[32768] = {};
-			GetWindowTextW(context->pathEdit, path, _countof(path));
-			NavigateSamplePicker(context, wcscmp(path, L"此电脑") == 0 ? L"" : path);
-			return 0;
-		}
-		case IDC_SAMPLE_UP:
-			if (context->currentDirectory.empty() ||
-				(context->currentDirectory.size() >= 2 && context->currentDirectory.size() <= 3 &&
-					context->currentDirectory[1] == L':')) {
-				NavigateSamplePicker(context, L"");
-			}
-			else {
-				std::wstring parent = context->currentDirectory;
-				const size_t slash = parent.find_last_of(L"\\/");
-				if (slash == std::wstring::npos) NavigateSamplePicker(context, L"");
-				else NavigateSamplePicker(context, parent.substr(0, slash == 2 ? 3 : slash));
-			}
-			return 0;
-		case IDC_SAMPLE_ALL:
-		{
-			int checked = 0;
-			for (int index = 0; index < static_cast<int>(context->entries.size()); ++index) {
-				if (!context->entries[index].directory && checked < 16) {
-					ListView_SetCheckState(context->list, index, TRUE);
-					++checked;
-				}
-			}
-			UpdateSamplePickerSelectionStatus(context);
-			return 0;
-		}
-		case IDC_SAMPLE_OK:
-		case IDOK:
-			CompleteSamplePickerSelection(context);
-			return 0;
-		case IDC_SAMPLE_CANCEL:
-		case IDCANCEL:
-			context->result = SampleDialogResult::Cancelled;
-			DestroyWindow(window);
-			return 0;
-		}
-		break;
-	case WM_NOTIFY:
-		if (reinterpret_cast<NMHDR*>(lParam)->idFrom == IDC_SAMPLE_LIST) {
-			const NMHDR* header = reinterpret_cast<NMHDR*>(lParam);
-			if (header->code == NM_DBLCLK) {
-				const int index = reinterpret_cast<const NMITEMACTIVATE*>(lParam)->iItem;
-				if (index >= 0 && index < static_cast<int>(context->entries.size())) {
-					if (context->entries[index].directory)
-						NavigateSamplePicker(context, context->entries[index].path);
-					else
-						ListView_SetCheckState(context->list, index,
-							!ListView_GetCheckState(context->list, index));
-				}
-				return 0;
-			}
-			if (header->code == LVN_ITEMCHANGED) UpdateSamplePickerSelectionStatus(context);
-		}
-		break;
-	case WM_CLOSE:
-		context->result = SampleDialogResult::Cancelled;
-		DestroyWindow(window);
-		return 0;
-	case WM_DESTROY:
-		if (context->font) {
-			DeleteObject(context->font);
-			context->font = nullptr;
-		}
-		PostQuitMessage(0);
-		return 0;
-	}
-	return DefWindowProcW(window, message, wParam, lParam);
-}
-
-DWORD WINAPI ChooseExecutableSamplesThreadProc(LPVOID parameter)
-{
-	auto* context = static_cast<SampleDialogThreadContext*>(parameter);
-	if (!context) return ERROR_INVALID_PARAMETER;
-	WNDCLASSEXW windowClass = {};
-	windowClass.cbSize = sizeof(windowClass);
-	windowClass.lpfnWndProc = SamplePickerWindowProc;
-	windowClass.hInstance = JTAppGetInstanceDirect();
-	windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-	windowClass.hIcon = LoadIconW(windowClass.hInstance, MAKEINTRESOURCEW(IDI_APP));
-	windowClass.hIconSm = windowClass.hIcon;
-	windowClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-	windowClass.lpszClassName = kSamplePickerClass;
-	if (!RegisterClassExW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-		context->failure = GetLastError();
-		return context->failure;
-	}
-
-	RECT workArea = AuxWorkArea(context->owner);
-	RECT ownerRect = workArea;
-	if (context->owner) GetWindowRect(context->owner, &ownerRect);
-	const int width = AuxPx(context->owner, 760);
-	const int height = AuxPx(context->owner, 540);
-	const int x = (std::max)(workArea.left,
-		(std::min)(workArea.right - width, ownerRect.left + (ownerRect.right - ownerRect.left - width) / 2));
-	const int y = (std::max)(workArea.top,
-		(std::min)(workArea.bottom - height, ownerRect.top + (ownerRect.bottom - ownerRect.top - height) / 2));
-	HWND window = CreateWindowExW(
-		WS_EX_DLGMODALFRAME | WS_EX_APPWINDOW | WS_EX_TOPMOST,
-		kSamplePickerClass,
-		L"录入版本样本",
-		WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_SIZEBOX,
-		x, y, width, height,
-		nullptr, nullptr, windowClass.hInstance, context);
-	if (!window) {
-		context->failure = GetLastError();
-		return context->failure;
-	}
-	ShowWindow(window, SW_SHOW);
-	UpdateWindow(window);
-	SetForegroundWindow(window);
-	MSG message = {};
-	while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-		if (!IsDialogMessageW(window, &message)) {
-			TranslateMessage(&message);
-			DispatchMessageW(&message);
-		}
-	}
-	return ERROR_SUCCESS;
-}
-
-SampleDialogResult ChooseExecutableSamplesOnStaThread(
-	HWND owner,
-	std::vector<std::wstring>* paths,
-	DWORD* failure)
-{
-	if (!paths) {
-		if (failure) *failure = ERROR_INVALID_PARAMETER;
-		return SampleDialogResult::Failed;
-	}
-
-	SampleDialogThreadContext context;
-	context.owner = owner;
-	HANDLE thread = CreateThread(
-		nullptr, 0, ChooseExecutableSamplesThreadProc, &context, 0, nullptr);
-	if (!thread) {
-		const DWORD error = GetLastError();
-		if (failure) *failure = error;
-		return SampleDialogResult::Failed;
-	}
-
-	const BOOL ownerWasEnabled = owner && IsWindowEnabled(owner);
-	if (ownerWasEnabled) EnableWindow(owner, FALSE);
-	WaitForSingleObject(thread, INFINITE);
-	CloseHandle(thread);
-	if (ownerWasEnabled && IsWindow(owner)) {
-		EnableWindow(owner, TRUE);
-		SetForegroundWindow(owner);
-	}
-
-	*paths = std::move(context.paths);
-	if (failure) *failure = context.failure;
-	return context.result;
 }
 
 constexpr wchar_t kLogSavePickerClass[] = L"DzjsTrainerLogSavePicker";
@@ -4072,7 +3344,6 @@ MainWindow::~MainWindow()
 		currentLogger->SetLogOutPut(LogOutPutFile);
 		currentLogger->LogInfo(L"UI teardown started; logger restored to file output");
 	}
-	StopAvProcessScan();
 	// 退出路径：轮询定时器马上失效，教师端在这里做有界的收尾（最多等 150 ms）。
 	ShutdownEmbeddedTeacherGui();
 	// 崩溃探针若是后台线程已读完的，顺手释放；还在跑的那份留给进程退出回收，
@@ -4407,16 +3678,12 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			InvalidateRect(hwnd, nullptr, FALSE);
 			return 0;
 		}
-		if (self->page == Page::Diagnostics && PtInRect(&self->diagnosticsListRect, point) &&
-			!self->diagnosticsVisibleDrivers.empty()) {
-			const int notches = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
-			const int maxOffset = std::max(0, static_cast<int>(self->diagnosticsVisibleDrivers.size()) - self->diagnosticsVisibleRowCount);
-			self->diagnosticsListOffset = std::max(0, std::min(maxOffset, self->diagnosticsListOffset - notches * 3));
-			InvalidateRect(hwnd, nullptr, FALSE);
-			return 0;
-		}
 		if (self->page == Page::Repair && PtInRect(&self->repairListRect, point)) {
 			self->ScrollRepair(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+			return 0;
+		}
+		if (self->page == Page::DriverMgr && PtInRect(&self->dmListRect, point)) {
+			self->ScrollDrivers(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
 			return 0;
 		}
 		break;
@@ -4643,7 +3910,6 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 	case WM_USER: self->OnWmUser(wParam, lParam); return 0;
 	case WM_NATIVE_REFRESH: InvalidateRect(hwnd, nullptr, FALSE); return 0;
 	case WM_RUN_ON_UI: self->DrainUiTasks(); return 0;
-	case WM_AV_SCAN_FINISHED: self->FinishAvProcessScan(); return 0;
 	case WM_UPDATE_DOWNLOAD_STATE:
 		self->OnUpdateDownloadState(wParam, lParam);
 		return 0;
@@ -4747,6 +4013,12 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			self->FinishChangelogFetch(context->ok, context->body, context->error);
 			delete context;
 		}
+		return 0;
+	}
+	case WM_DRIVER_SCAN_DONE: {
+		// 扫描线程把结果整包投回来，由 UI 线程接管并释放。
+		DmScanResult* result = reinterpret_cast<DmScanResult*>(lParam);
+		self->FinishDriverScan(result);
 		return 0;
 	}
 	case WM_MY_SHUTDOWN_BLOCKED: {
@@ -4872,11 +4144,10 @@ void MainWindow::Paint()
 	case Page::Overview: PaintOverview(g, width, height, offset); break;
 	case Page::Protection: PaintProtection(g, width, height, offset); break;
 	case Page::Replacement: PaintProtection(g, width, height, offset); break;
-	case Page::Antivirus: PaintAntivirus(g, width, height, offset); break;
 	case Page::Advanced: PaintAdvanced(g, width, height, offset); break;
 	case Page::Network: PaintNetwork(g, width, height, offset); break;
-	case Page::Diagnostics: PaintDiagnostics(g, width, height, offset); break;
 	case Page::Repair: PaintRepair(g, width, height, offset); break;
+	case Page::DriverMgr: PaintDrivers(g, width, height, offset); break;
 	case Page::Logs: PaintLogs(g, width, height, offset); break;
 	case Page::About: PaintAbout(g, width, height, offset); break;
 	case Page::Community: PaintCommunity(g, width, height, offset); break;
@@ -4982,12 +4253,12 @@ void MainWindow::PaintNavigation(Graphics& g, int height)
 	Text(g, L"\u8bbe\u5907\u9632\u62a4\u4e2d\u5fc3", 76, 44, 128, 18, 11, FontStyleRegular, C(d, 67, 72, 70, 191, 200, 196));
 	Text(g, L"\u5de5\u4f5c\u533a", 24, 94, 150, 18, 11, FontStyleBold, C(d, 91, 97, 94, 164, 174, 169));
 
-	// 13 项按 45px 步进会一直排到左下角那张状态卡上，所以步进和条目高度
+	// 11 项按 45px 步进会一直排到左下角那张状态卡上，所以步进和条目高度
 	// 都跟着窗口高度收：760 高的默认窗口里是 41.5 / 38.5，刚好留出 30px。
 	const float step = (std::min)(45.0f,
 		(static_cast<float>(height) - 220.0f) / static_cast<float>(kNavCount));
 	const float itemH = (std::min)(40.0f, step - 3.0f);
-	const int navIcons[] = { 0, 1, 5, 5, 6, 6, 0, 2, 3, 15, 6, 14, 13 };
+	const int navIcons[] = { 0, 1, 5, 6, 6, 0, 3, 16, 15, 6, 14, 13 };
 	static_assert(sizeof(navIcons) / sizeof(navIcons[0]) == sizeof(kNavLabels) / sizeof(kNavLabels[0]),
 		"navIcons and kNavLabels must have the same length");
 	for (int i = 0; i < kNavCount; ++i) {
@@ -5614,91 +4885,6 @@ void MainWindow::PaintProtection(Graphics& g, int width, int height, int offsetY
 	}
 }
 
-void MainWindow::PaintAntivirus(Graphics& g, int width, int height, int offsetY)
-{
-	std::lock_guard<std::mutex> guard(stateMutex);
-	const float x = 248.0f;
-	const float y = 94.0f + offsetY;
-	const float w = static_cast<float>(width - 276);
-	const float h = static_cast<float>(height) - y - 20.0f;
-	const bool running = InterlockedCompareExchange(&avScanRunning, 0, 0) != 0;
-	const bool driverReady = AvIntegratedIsLoaded() != FALSE;
-	const Color primary = C(darkMode, 0, 107, 95, 130, 213, 199);
-	const Color titleColor = C(darkMode, 24, 30, 27, 226, 233, 229);
-	const Color secondary = C(darkMode, 91, 99, 95, 166, 177, 171);
-	const Color surface = C(darkMode, 248, 251, 249, 31, 37, 35);
-
-	SoftShadow(g, RectF(x, y, w, h), 12, darkMode);
-	FillRound(g, RectF(x, y, w, h), 12, C(darkMode, 255, 255, 255, 33, 40, 37));
-	Text(g, L"\u8fdb\u7a0b\u5185\u5b58\u7279\u5f81\u626b\u63cf", x + 24, y + 18, 320, 28, 16, FontStyleBold, titleColor);
-	Text(g, L"\u7531 JiYuAvKernel \u626b\u63cf\u6240\u6709\u8fdb\u7a0b\u7684\u53ef\u6267\u884c\u5185\u5b58\u533a\u57df\uff0c\u652f\u6301\u8de8\u7248\u672c\u901a\u914d\u7279\u5f81", x + 24, y + 48, w - 48, 20, 11, FontStyleRegular, secondary);
-
-	FillRound(g, RectF(x + 24, y + 78, w - 48, 86), 12, surface);
-	FillRound(g, RectF(x + 42, y + 98, 12, 12), 6,
-		driverReady ? primary : C(darkMode, 180, 72, 48, 232, 154, 123));
-	Text(g, driverReady ? L"JiYuAvKernel \u5df2\u8fde\u63a5" : L"JiYuAvKernel \u672a\u8fde\u63a5",
-		x + 66, y + 91, 240, 24, 12, FontStyleBold, titleColor);
-	Text(g, avScanStatus.c_str(), x + 42, y + 124, w - 84, 24, 11, FontStyleRegular, secondary);
-
-	auto drawButton = [&](RECT& target, float buttonX, float buttonW, LPCWSTR label, int hoverId, bool primaryButton) {
-		target = { static_cast<LONG>(buttonX), static_cast<LONG>(y + 178),
-			static_cast<LONG>(buttonX + buttonW), static_cast<LONG>(y + 220) };
-		PaintButton(g, RectF(buttonX, y + 178, buttonW, 42), label, hoverId,
-			primaryButton ? ButtonStyle::Primary : ButtonStyle::Tonal, 12);
-	};
-	// 六个按钮等宽，原来按内容比例给宽度，一排看下来参差不齐。
-	const float buttonGap = 10.0f;
-	const float buttonW = (w - 48.0f - buttonGap * 5.0f) / 6.0f;
-	drawButton(avScanRect, x + 24, buttonW, running ? L"\u626b\u63cf\u4e2d..." : L"\u626b\u63cf\u5168\u90e8\u8fdb\u7a0b", 45, true);
-	drawButton(avImportRect, avScanRect.right + buttonGap, buttonW, L"\u8fd0\u884c\u8fdb\u7a0b\u5f55\u5165", 46, false);
-	drawButton(avInputRect, avImportRect.right + buttonGap, buttonW, L"\u8f93\u5165\u7279\u5f81\u7801", 50, false);
-	drawButton(avCopyRect, avInputRect.right + buttonGap, buttonW, L"\u590d\u5236", 47, false);
-	drawButton(avUnloadRect, avCopyRect.right + buttonGap, buttonW, L"\u5378\u8f7d\u626b\u63cf\u9a71\u52a8", 49, false);
-	drawButton(avCancelRect, avUnloadRect.right + buttonGap, buttonW, L"\u505c\u6b62", 48, false);
-
-	const float metricsY = y + 238;
-	const float metricGap = 10.0f;
-	const float metricW = (w - 48.0f - metricGap * 3.0f) / 4.0f;
-	const wchar_t* metricLabels[] = { L"\u8fdb\u7a0b", L"\u5df2\u626b\u63cf", L"\u547d\u4e2d", L"\u8df3\u8fc7/\u5931\u8d25" };
-	const DWORD metricValues[] = { avScanSummary.processCount, avScanSummary.scannedCount, avScanSummary.detectionCount, avScanSummary.failedCount };
-	for (int index = 0; index < 4; ++index) {
-		const float cardX = x + 24 + index * (metricW + metricGap);
-		FillRound(g, RectF(cardX, metricsY, metricW, 74), 12, surface);
-		Text(g, metricLabels[index], cardX + 14, metricsY + 11, metricW - 28, 18, 10, FontStyleRegular, secondary);
-		WCHAR value[32] = {};
-		swprintf_s(value, L"%lu", static_cast<unsigned long>(metricValues[index]));
-		Text(g, value, cardX + 14, metricsY + 34, metricW - 28, 27, 17, FontStyleBold,
-			index == 2 && metricValues[index] != 0 ? C(darkMode, 176, 62, 43, 246, 164, 139) : titleColor);
-	}
-
-	const float signatureY = metricsY + 88;
-	FillRound(g, RectF(x + 24, signatureY, w - 48, 84), 12, surface);
-	WCHAR signatureCaption[128] = {};
-	swprintf_s(signatureCaption, L"\u6700\u8fd1\u5f55\u5165\u7684\u5185\u5b58\u7279\u5f81  |  %lu \u4e2a\u7248\u672c  |  %lu \u4e2a\u7cbe\u786e\u5b57\u8282",
-		static_cast<unsigned long>(avSignatureSampleCount), static_cast<unsigned long>(avSignatureExactBytes));
-	Text(g, signatureCaption, x + 40, signatureY + 11, w - 80, 18, 10, FontStyleRegular, secondary);
-	Text(g, avSignaturePath.empty() ? L"\u5c1a\u672a\u5f55\u5165\u8fd0\u884c\u65f6\u7279\u5f81" : avSignaturePath.c_str(),
-		x + 40, signatureY + 32, w - 80, 18, 10, FontStyleBold, titleColor);
-	Text(g, avSignaturePattern.empty() ? L"-" : avSignaturePattern.c_str(),
-		x + 40, signatureY + 54, w - 80, 18, 10, FontStyleRegular, primary);
-
-	const float resultY = signatureY + 98;
-	const float resultH = std::max(58.0f, y + h - resultY - 16.0f);
-	FillRound(g, RectF(x + 24, resultY, w - 48, resultH), 12, surface);
-	Text(g, L"\u626b\u63cf\u547d\u4e2d", x + 40, resultY + 12, 160, 20, 11, FontStyleBold, titleColor);
-	if (avScanSummary.findingCount == 0) {
-		Text(g, running ? L"\u6b63\u5728\u68c0\u67e5\u8fdb\u7a0b\u6620\u50cf..." : L"\u6682\u65e0\u547d\u4e2d\u8bb0\u5f55",
-			x + 40, resultY + 42, w - 80, 20, 11, FontStyleRegular, secondary);
-	}
-	else {
-		const DWORD visibleCount = std::min<DWORD>(avScanSummary.findingCount, AV_INTEGRATED_MAX_FINDINGS);
-		for (DWORD index = 0; index < visibleCount; ++index) {
-			Text(g, avScanSummary.findings[index], x + 40, resultY + 40 + index * 22.0f,
-				w - 80, 18, 10, FontStyleRegular, C(darkMode, 150, 52, 37, 244, 158, 132));
-		}
-	}
-}
-
 // 高级配置页的纵向节奏。绘制和原生控件的 MoveWindow 都从这里取，
 // 否则两边各写一套坐标，改一处就错位。
 // 底部那段（说明条 + 保存按钮）从卡片底边往上排，快捷键卡挂在说明条上方，
@@ -6058,7 +5244,7 @@ void MainWindow::PaintInjection(Gdiplus::Graphics& g, int width, int height, int
 }
 
 // ---- 进程选择器 -----------------------------------------------------------
-// 原先用 PromptAvText 弹原生输入框，让用户自己敲 PID 或进程名：敲错就得重来，
+// 原先用原生输入框让用户自己敲 PID 或进程名：敲错就得重来，
 // 而且那个框是直角灰底 + 系统标题栏，和这套圆角卡片是两套皮。
 // 现在改成窗口内自绘模态：搜索框 + 可滚动进程表 + 页脚动作区。
 
@@ -6948,500 +6134,6 @@ void MainWindow::PaintNetwork(Graphics& g, int width, int height, int offsetY)
 #endif
 }
 
-void MainWindow::PaintDiagnostics(Graphics& g, int width, int height, int offsetY)
-{
-	const float x = 248.0f;
-	const float y = 94.0f + offsetY;
-	const float w = static_cast<float>(width - 276);
-	const float h = static_cast<float>(height) - y - 20;
-	const Color surface = C(darkMode, 255, 255, 255, 33, 40, 37);
-	const Color field = C(darkMode, 248, 251, 249, 31, 37, 35);
-	const Color title = C(darkMode, 35, 42, 39, 222, 230, 226);
-	const Color secondary = C(darkMode, 91, 99, 95, 166, 177, 171);
-	SoftShadow(g, RectF(x, y, w, h), 12, darkMode);
-	FillRound(g, RectF(x, y, w, h), 12, surface);
-	Text(g, L"网络与 USB 阻断诊断", x + 20, y + 18, 330, 26, 17, FontStyleBold, title);
-	Text(g, L"选择驱动查看位置、签名、服务和筛选依据；手动卸载前会要求确认。", x + 20, y + 50, w - 190, 20, 11, FontStyleRegular, secondary);
-	diagnosticsHideOwnRect = { static_cast<LONG>(x + w - 326), static_cast<LONG>(y + 16),
-		static_cast<LONG>(x + w - 172), static_cast<LONG>(y + 50) };
-	PaintButton(g, RectF(x + w - 326, y + 16, 154, 34),
-		diagnosticsHideOwnDrivers ? L"显示本程序条目" : L"隐藏本程序条目", 92,
-		diagnosticsHideOwnDrivers ? ButtonStyle::Tonal : ButtonStyle::Ghost, 17);
-	diagnosticsScanRect = { static_cast<LONG>(x + w - 152), static_cast<LONG>(y + 16),
-		static_cast<LONG>(x + w - 20), static_cast<LONG>(y + 50) };
-	PaintButton(g, RectF(x + w - 152, y + 16, 132, 34),
-		diagnosticsRunning ? L"正在检查..." : L"开始诊断", 90, ButtonStyle::Primary, 17);
-
-	const float metricY = y + 78;
-	const float metricW = (w - 32 - 36) / 4.0f;
-	const std::array<std::pair<std::wstring, std::wstring>, 4> metrics = {{
-		{ L"网络适配器", std::to_wstring(diagnosticsAdapterUp) + L" / " + std::to_wstring(diagnosticsAdapterTotal) + L" 活动" },
-		{ L"USB 设备", std::to_wstring(diagnosticsUsbTotal) + L" 个，异常 " + std::to_wstring(diagnosticsUsbIssueCount) },
-		{ L"高风险驱动", std::to_wstring(std::count_if(diagnosticsDrivers.begin(), diagnosticsDrivers.end(), [](const DiagnosticDriver& item) { return item.highRisk; })) + L" 项" },
-		{ L"过滤器注册", std::to_wstring(diagnosticsClassFilters.size()) + L" 项" }
-	}};
-	for (size_t i = 0; i < metrics.size(); ++i) {
-		const float cardX = x + 16 + static_cast<float>(i) * (metricW + 12);
-		FillRound(g, RectF(cardX, metricY, metricW, 60), 12, field);
-		Text(g, metrics[i].first.c_str(), cardX + 14, metricY + 12, metricW - 28, 16, 10, FontStyleRegular, secondary);
-		Text(g, metrics[i].second.c_str(), cardX + 14, metricY + 32, metricW - 28, 18, 11, FontStyleBold, title);
-	}
-
-	const float panelY = metricY + 76;
-	const float listX = x + 16;
-	const float listW = std::max(330.0f, (w - 48) * 0.56f);
-	const float detailX = listX + listW + 16;
-	const float detailW = x + w - 16 - detailX;
-	const float panelH = std::max(150.0f, y + h - panelY - 16);
-	FillRound(g, RectF(listX, panelY, listW, panelH), 12, field);
-	FillRound(g, RectF(detailX, panelY, detailW, panelH), 12, field);
-	diagnosticsListRect = { static_cast<LONG>(listX), static_cast<LONG>(panelY),
-		static_cast<LONG>(listX + listW), static_cast<LONG>(panelY + panelH) };
-	Text(g, L"已加载驱动", listX + 16, panelY + 14, 130, 20, 12, FontStyleBold, title);
-	Text(g, std::to_wstring(diagnosticsDrivers.size()).c_str(), listX + listW - 48, panelY + 15, 32, 18, 11, FontStyleBold, secondary, StringAlignmentFar);
-
-	const std::array<const wchar_t*, 4> filterNames = { L"全部", L"高风险", L"已签名", L"待核查" };
-	const float filterY = panelY + 42;
-	const float filterW = (listW - 32 - 18) / 4.0f;
-	for (size_t i = 0; i < filterNames.size(); ++i) {
-		const float buttonX = listX + 16 + static_cast<float>(i) * (filterW + 6);
-		diagnosticsFilterRects[i] = { static_cast<LONG>(buttonX), static_cast<LONG>(filterY), static_cast<LONG>(buttonX + filterW), static_cast<LONG>(filterY + 28) };
-		const bool active = static_cast<int>(diagnosticsFilter) == static_cast<int>(i);
-		FillRound(g, RectF(buttonX, filterY + (pressTarget == static_cast<int>(93 + i) ? 1.0f : 0.0f), filterW, 28), 14,
-			active ? C(darkMode, 183, 232, 222, 42, 79, 72)
-				: Blend(C(darkMode, 235, 240, 237, 48, 56, 52), C(darkMode, 214, 232, 224, 56, 76, 69), hoverProgress[93 + static_cast<int>(i)]));
-		Text(g, filterNames[i], buttonX, filterY + 7, filterW, 16, 10, active ? FontStyleBold : FontStyleRegular,
-			active ? C(darkMode, 0, 81, 72, 177, 239, 228) : secondary, StringAlignmentCenter);
-	}
-
-	diagnosticsVisibleDrivers.clear();
-	for (size_t i = 0; i < diagnosticsDrivers.size(); ++i) {
-		const DiagnosticDriver& driver = diagnosticsDrivers[i];
-		const bool include = diagnosticsFilter == DiagnosticsFilter::All ||
-			(diagnosticsFilter == DiagnosticsFilter::HighRisk && driver.highRisk) ||
-			(diagnosticsFilter == DiagnosticsFilter::Signed && driver.signedDriver) ||
-			(diagnosticsFilter == DiagnosticsFilter::Review && driver.needsReview);
-		if (include && !(diagnosticsHideOwnDrivers && driver.ownedByJiYu))
-			diagnosticsVisibleDrivers.push_back(i);
-	}
-	for (RECT& rect : diagnosticsDriverRects) rect = {};
-	const float rowY = panelY + 82;
-	const int visibleRows = std::max(1, std::min(static_cast<int>(diagnosticsDriverRects.size()), static_cast<int>((panelH - 94) / 54)));
-	diagnosticsVisibleRowCount = visibleRows;
-	const int maxOffset = std::max(0, static_cast<int>(diagnosticsVisibleDrivers.size()) - visibleRows);
-	diagnosticsListOffset = std::max(0, std::min(diagnosticsListOffset, maxOffset));
-	if (diagnosticsDrivers.empty()) {
-		Text(g, L"点击“开始诊断”收集已加载驱动。", listX + 20, rowY + 16, listW - 40, 22, 11, FontStyleRegular, secondary);
-	}
-	else if (diagnosticsVisibleDrivers.empty()) {
-		Text(g, L"当前筛选没有匹配的驱动。", listX + 20, rowY + 16, listW - 40, 22, 11, FontStyleRegular, secondary);
-	}
-	else {
-		for (int row = 0; row < visibleRows && diagnosticsListOffset + row < static_cast<int>(diagnosticsVisibleDrivers.size()); ++row) {
-			const size_t driverIndex = diagnosticsVisibleDrivers[static_cast<size_t>(diagnosticsListOffset + row)];
-			const DiagnosticDriver& driver = diagnosticsDrivers[driverIndex];
-			const float itemY = rowY + row * 54.0f;
-			const bool selected = diagnosticsSelectedDriver == static_cast<int>(driverIndex);
-			const Color statusColor = driver.highRisk ? C(darkMode, 213, 83, 83, 244, 149, 149) :
-				(driver.needsReview ? C(darkMode, 184, 130, 23, 239, 198, 101) : C(darkMode, 0, 127, 112, 130, 213, 199));
-			FillRound(g, RectF(listX + 10, itemY, listW - 20, 46), 6,
-				selected ? C(darkMode, 218, 239, 233, 46, 65, 60)
-					: Blend(C(darkMode, 245, 248, 246, 43, 49, 46), C(darkMode, 232, 240, 236, 50, 58, 54), hoverProgress[100 + row]));
-			FillRound(g, RectF(listX + 22, itemY + 16, 12, 12), 6, statusColor);
-			Text(g, driver.name.c_str(), listX + 46, itemY + 8, listW - 170, 16, 11, FontStyleBold, title);
-			Text(g, driver.path.c_str(), listX + 46, itemY + 26, listW - 64, 14, 10, FontStyleRegular, secondary);
-			Text(g, driver.highRisk ? L"高风险" : (driver.needsReview ? L"核查" : L"已签名"), listX + listW - 90, itemY + 14, 58, 16, 10, FontStyleBold, statusColor, StringAlignmentFar);
-			diagnosticsDriverRects[static_cast<size_t>(row)] = { static_cast<LONG>(listX + 10), static_cast<LONG>(itemY), static_cast<LONG>(listX + listW - 10), static_cast<LONG>(itemY + 46) };
-		}
-		if (maxOffset > 0) {
-			const float trackY = rowY + 4;
-			const float trackH = visibleRows * 54.0f - 12;
-			const float thumbH = std::max(24.0f, trackH * visibleRows / static_cast<float>(diagnosticsVisibleDrivers.size()));
-			const float thumbY = trackY + (trackH - thumbH) * diagnosticsListOffset / static_cast<float>(maxOffset);
-			FillRound(g, RectF(listX + listW - 17, trackY, 4, trackH), 2, C(darkMode, 212, 220, 216, 69, 78, 74));
-			FillRound(g, RectF(listX + listW - 17, thumbY, 4, thumbH), 2, C(darkMode, 0, 107, 95, 130, 213, 199));
-			const std::wstring range = std::to_wstring(diagnosticsListOffset + 1) + L"-" +
-				std::to_wstring(std::min(static_cast<int>(diagnosticsVisibleDrivers.size()), diagnosticsListOffset + visibleRows)) +
-				L" / " + std::to_wstring(diagnosticsVisibleDrivers.size());
-			Text(g, range.c_str(), listX + listW - 110, panelY + 15, 56, 18, 10, FontStyleRegular, secondary, StringAlignmentFar);
-		}
-	}
-
-	Text(g, L"驱动详情", detailX + 18, panelY + 16, detailW - 36, 20, 12, FontStyleBold, title);
-	diagnosticsUnloadRect = {};
-	const DiagnosticDriver* selectedDriver = diagnosticsSelectedDriver >= 0 && diagnosticsSelectedDriver < static_cast<int>(diagnosticsDrivers.size())
-		? &diagnosticsDrivers[static_cast<size_t>(diagnosticsSelectedDriver)] : nullptr;
-	if (!selectedDriver) {
-		Text(g, L"从左侧选择一项驱动查看证据。", detailX + 18, panelY + 58, detailW - 36, 22, 11, FontStyleRegular, secondary);
-		Text(g, L"诊断只给出风险线索，不对驱动功能或意图下结论。", detailX + 18, panelY + 86, detailW - 36, 38, 11, FontStyleRegular, secondary);
-	}
-	else {
-		const Color detailStatus = selectedDriver->highRisk ? C(darkMode, 213, 83, 83, 244, 149, 149) :
-			(selectedDriver->needsReview ? C(darkMode, 184, 130, 23, 239, 198, 101) : C(darkMode, 0, 127, 112, 130, 213, 199));
-		FillRound(g, RectF(detailX + 18, panelY + 50, detailW - 36, 30), 6, C(darkMode, 245, 248, 246, 43, 49, 46));
-		Text(g, selectedDriver->rating.c_str(), detailX + 30, panelY + 58, detailW - 60, 16, 10, FontStyleBold, detailStatus);
-		diagnosticsUnloadRect = { static_cast<LONG>(detailX + detailW - 132), static_cast<LONG>(panelY + 88),
-			static_cast<LONG>(detailX + detailW - 18), static_cast<LONG>(panelY + 120) };
-		PaintButton(g, RectF(detailX + detailW - 132, panelY + 88, 114, 32),
-			selectedDriver->canUnload ? L"停止并卸载" : L"不可操作", 91,
-			ButtonStyle::Danger, 16, -1, selectedDriver->canUnload);
-		const std::array<std::pair<const wchar_t*, const std::wstring*>, 5> fields = {{
-			{ L"文件名", &selectedDriver->name }, { L"发布者", &selectedDriver->signer },
-			{ L"加载路径", &selectedDriver->path }, { L"服务", &selectedDriver->service },
-			{ L"筛选依据", &selectedDriver->evidence }
-		}};
-		for (size_t i = 0; i < fields.size(); ++i) {
-			const float fieldY = panelY + 132 + static_cast<float>(i) * 52;
-			Text(g, fields[i].first, detailX + 18, fieldY, detailW - 36, 15, 10, FontStyleBold, secondary);
-			Text(g, fields[i].second->c_str(), detailX + 18, fieldY + 19, detailW - 36, 28, 10, FontStyleRegular, title);
-		}
-	}
-}
-
-namespace {
-
-std::wstring FormatWin32Error(DWORD error)
-{
-	wchar_t message[256] = {};
-	FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
-		error, 0, message, static_cast<DWORD>(_countof(message)), nullptr);
-	std::wstring result = message;
-	while (!result.empty() && (result.back() == L'\r' || result.back() == L'\n' || result.back() == L' ')) result.pop_back();
-	return result;
-}
-
-std::wstring GetDevicePropertyString(HDEVINFO info, SP_DEVINFO_DATA* data, DWORD property)
-{
-	wchar_t buffer[512] = {};
-	DWORD type = 0;
-	DWORD size = sizeof(buffer);
-	if (SetupDiGetDeviceRegistryPropertyW(info, data, property, &type,
-		reinterpret_cast<PBYTE>(buffer), size, &size) && buffer[0] != L'\0') return buffer;
-	return L"(未知设备)";
-}
-
-bool IsCandidateProcessName(const std::wstring& name)
-{
-	std::wstring lower = name;
-	std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t value) {
-		return static_cast<wchar_t>(towlower(value));
-	});
-	static const wchar_t* terms[] = { L"filter", L"block", L"usb", L"ndis", L"vpn", L"firewall", L"protect" };
-	for (const wchar_t* term : terms) if (lower.find(term) != std::wstring::npos) return true;
-	return false;
-}
-
-std::wstring Lowercase(std::wstring value)
-{
-	std::transform(value.begin(), value.end(), value.begin(), [](wchar_t c) {
-		return static_cast<wchar_t>(towlower(c));
-	});
-	return value;
-}
-
-bool ContainsAny(const std::wstring& value, std::initializer_list<const wchar_t*> terms)
-{
-	for (const wchar_t* term : terms)
-		if (value.find(term) != std::wstring::npos) return true;
-	return false;
-}
-
-bool IsNetworkOrUsbDriver(const std::wstring& path)
-{
-	const std::wstring lower = Lowercase(path);
-	return ContainsAny(lower, { L"ndis", L"net", L"tcpip", L"wfp", L"filter", L"vpn", L"usb", L"usbhub", L"usbccgp" });
-}
-
-bool IsCurrentUserProfilePath(const std::wstring& path)
-{
-	WCHAR userProfile[MAX_PATH] = {};
-	if (!GetEnvironmentVariableW(L"USERPROFILE", userProfile, _countof(userProfile))) return false;
-	return Lowercase(path).rfind(Lowercase(userProfile), 0) == 0;
-}
-
-bool IsWindowsImage(const std::wstring& path)
-{
-	WCHAR windowsDirectory[MAX_PATH] = {};
-	if (!GetWindowsDirectoryW(windowsDirectory, _countof(windowsDirectory))) return true;
-	std::wstring root = Lowercase(windowsDirectory);
-	std::wstring normalized = Lowercase(path);
-	std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
-	return normalized.rfind(root + L"\\", 0) == 0;
-}
-
-bool IsMicrosoftPublisher(const std::wstring& publisher)
-{
-	return Lowercase(publisher).find(L"microsoft") != std::wstring::npos;
-}
-
-std::wstring ResolveKernelDriverPath(const std::wstring& rawPath)
-{
-	std::wstring path = rawPath;
-	if (path.rfind(L"\\SystemRoot\\", 0) == 0) {
-		WCHAR windowsDirectory[MAX_PATH] = {};
-		if (GetWindowsDirectoryW(windowsDirectory, _countof(windowsDirectory)))
-			return std::wstring(windowsDirectory) + path.substr(wcslen(L"\\SystemRoot"));
-	}
-	if (path.rfind(L"\\??\\", 0) == 0) path.erase(0, 4);
-	if (path.rfind(L"\\Device\\", 0) != 0) return path;
-
-	WCHAR drives[512] = {};
-	const DWORD length = GetLogicalDriveStringsW(_countof(drives), drives);
-	for (const WCHAR* drive = drives; drive && *drive; drive += wcslen(drive) + 1) {
-		WCHAR deviceName[1024] = {};
-		std::wstring driveName(drive, 2);
-		if (!QueryDosDeviceW(driveName.c_str(), deviceName, _countof(deviceName))) continue;
-		const size_t deviceLength = wcslen(deviceName);
-		if (_wcsnicmp(path.c_str(), deviceName, deviceLength) == 0)
-			return driveName + path.substr(deviceLength);
-	}
-	return path;
-}
-
-std::wstring GetDriverPathForFileAccess(const std::wstring& displayPath)
-{
-	BOOL wow64 = FALSE;
-	if (!IsWow64Process(GetCurrentProcess(), &wow64) || !wow64) return displayPath;
-
-	WCHAR windowsDirectory[MAX_PATH] = {};
-	if (!GetWindowsDirectoryW(windowsDirectory, _countof(windowsDirectory))) return displayPath;
-	const std::wstring system32Prefix = Lowercase(std::wstring(windowsDirectory) + L"\\System32\\");
-	const std::wstring lowerPath = Lowercase(displayPath);
-	if (lowerPath.rfind(system32Prefix, 0) != 0) return displayPath;
-	return std::wstring(windowsDirectory) + L"\\Sysnative\\" + displayPath.substr(system32Prefix.size());
-}
-
-std::wstring DriverFileName(const std::wstring& path)
-{
-	const size_t separator = path.find_last_of(L"\\/");
-	return separator == std::wstring::npos ? path : path.substr(separator + 1);
-}
-
-enum class SignatureState { Valid, Unsigned, Unknown };
-
-struct SignatureEvidence {
-	SignatureState state = SignatureState::Unknown;
-	LONG status = 0;
-	std::wstring publisher;
-};
-
-SignatureEvidence VerifyDriverSignature(const std::wstring& path)
-{
-	// QueryDriverSignature checks both embedded and Windows catalog signatures.
-	// A directory such as System32 is not itself treated as a trust signal.
-	wchar_t publisher[256] = {};
-	LONG status = E_FAIL;
-	const BOOL verified = QueryDriverSignature(path.c_str(), publisher, _countof(publisher), &status);
-	if (verified) return { SignatureState::Valid, status, publisher };
-	if (status == TRUST_E_NOSIGNATURE && publisher[0] == L'\0')
-		return { SignatureState::Unsigned, status, publisher };
-	return { SignatureState::Unknown, status, publisher };
-}
-
-std::wstring FindMappedDriverServices(const std::wstring& fileName, std::wstring* firstServiceName)
-{
-	if (firstServiceName) firstServiceName->clear();
-	SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE | SC_MANAGER_CONNECT);
-	if (!manager) return L"服务映射不可读";
-	DWORD needed = 0, returned = 0, resume = 0;
-	EnumServicesStatusExW(manager, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_STATE_ALL,
-		nullptr, 0, &needed, &returned, &resume, nullptr);
-	if (GetLastError() != ERROR_MORE_DATA || needed == 0) {
-		CloseServiceHandle(manager);
-		return L"未找到匹配服务";
-	}
-	std::vector<BYTE> buffer(needed);
-	resume = 0;
-	if (!EnumServicesStatusExW(manager, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_STATE_ALL,
-		buffer.data(), static_cast<DWORD>(buffer.size()), &needed, &returned, &resume, nullptr)) {
-		CloseServiceHandle(manager);
-		return L"服务枚举失败";
-	}
-	const auto* entries = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buffer.data());
-	const std::wstring target = Lowercase(fileName);
-	std::wstring matches;
-	for (DWORD index = 0; index < returned; ++index) {
-		SC_HANDLE service = OpenServiceW(manager, entries[index].lpServiceName, SERVICE_QUERY_CONFIG);
-		if (!service) continue;
-		DWORD configSize = 0;
-		QueryServiceConfigW(service, nullptr, 0, &configSize);
-		std::vector<BYTE> configBuffer(configSize);
-		const bool configured = configSize != 0 && QueryServiceConfigW(service,
-			reinterpret_cast<QUERY_SERVICE_CONFIGW*>(configBuffer.data()), configSize, &configSize) != FALSE;
-		if (configured) {
-			auto* config = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(configBuffer.data());
-			if (config->lpBinaryPathName && Lowercase(config->lpBinaryPathName).find(target) != std::wstring::npos) {
-				if (firstServiceName && firstServiceName->empty())
-					*firstServiceName = entries[index].lpServiceName;
-				if (!matches.empty()) matches += L", ";
-				matches += entries[index].lpServiceName;
-				matches += entries[index].ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING ? L"(运行)" : L"(未运行)";
-			}
-		}
-		CloseServiceHandle(service);
-	}
-	CloseServiceHandle(manager);
-	return matches.empty() ? L"未找到匹配服务" : matches;
-}
-
-void AppendClassFilterEvidence(std::vector<std::wstring>& results, LPCWSTR label, LPCWSTR classGuid)
-{
-	const std::wstring key = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + classGuid;
-	for (const wchar_t* valueName : { L"UpperFilters", L"LowerFilters" }) {
-		DWORD type = 0, bytes = 0;
-		if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), valueName, RRF_RT_REG_MULTI_SZ,
-			&type, nullptr, &bytes) != ERROR_SUCCESS || bytes < sizeof(wchar_t)) continue;
-		std::vector<wchar_t> values(bytes / sizeof(wchar_t) + 1, L'\0');
-		if (RegGetValueW(HKEY_LOCAL_MACHINE, key.c_str(), valueName, RRF_RT_REG_MULTI_SZ,
-			&type, values.data(), &bytes) != ERROR_SUCCESS) continue;
-		for (const wchar_t* current = values.data(); *current; current += wcslen(current) + 1)
-			results.push_back(std::wstring(L"[") + label + L"过滤器] " + valueName + L"=" + current + L"（已注册，需结合签名和服务路径核验）");
-	}
-}
-
-}
-
-void MainWindow::RunDeviceDiagnostics()
-{
-	if (diagnosticsRunning) return;
-	diagnosticsRunning = true;
-	diagnosticsDrivers.clear();
-	diagnosticsVisibleDrivers.clear();
-	diagnosticsClassFilters.clear();
-	diagnosticsSelectedDriver = -1;
-	diagnosticsListOffset = 0;
-	diagnosticsVisibleRowCount = 0;
-	diagnosticsAdapterTotal = 0;
-	diagnosticsAdapterUp = 0;
-	diagnosticsUsbTotal = 0;
-	diagnosticsUsbIssueCount = 0;
-	diagnosticsProcessCandidates = 0;
-	InvalidateRect(_hWnd, nullptr, FALSE);
-
-	ULONG addressSize = 0;
-	DWORD addressStatus = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, nullptr, nullptr, &addressSize);
-	if (addressStatus == ERROR_BUFFER_OVERFLOW && addressSize != 0) {
-		std::vector<BYTE> buffer(addressSize);
-		auto* addresses = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
-		addressStatus = GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, nullptr, addresses, &addressSize);
-		if (addressStatus == NO_ERROR) {
-			for (auto* adapter = addresses; adapter; adapter = adapter->Next) {
-				++diagnosticsAdapterTotal;
-				if (adapter->OperStatus == IfOperStatusUp) ++diagnosticsAdapterUp;
-			}
-		}
-	}
-
-	HDEVINFO usbInfo = SetupDiGetClassDevsW(&GUID_DEVCLASS_USB, nullptr, nullptr, DIGCF_PRESENT);
-	if (usbInfo != INVALID_HANDLE_VALUE) {
-		SP_DEVINFO_DATA data = {};
-		data.cbSize = sizeof(data);
-		for (DWORD index = 0; SetupDiEnumDeviceInfo(usbInfo, index, &data); ++index) {
-			++diagnosticsUsbTotal;
-			ULONG problem = 0;
-			ULONG status = 0;
-			CONFIGRET cr = CM_Get_DevNode_Status(&status, &problem, data.DevInst, 0);
-			if (cr != CR_SUCCESS || (status & DN_HAS_PROBLEM) != 0) ++diagnosticsUsbIssueCount;
-		}
-		SetupDiDestroyDeviceInfoList(usbInfo);
-	}
-	AppendClassFilterEvidence(diagnosticsClassFilters, L"网络", L"{4d36e972-e325-11ce-bfc1-08002be10318}");
-	AppendClassFilterEvidence(diagnosticsClassFilters, L"USB", L"{36fc9e60-c465-11cf-8056-444553540000}");
-
-	LPVOID driverAddresses[1024] = {};
-	DWORD driverBytes = 0;
-	if (EnumDeviceDrivers(driverAddresses, sizeof(driverAddresses), &driverBytes)) {
-		const DWORD count = std::min<DWORD>(driverBytes / sizeof(LPVOID), _countof(driverAddresses));
-		for (DWORD index = 0; index < count; ++index) {
-			wchar_t path[MAX_PATH] = {};
-			if (!GetDeviceDriverFileNameW(driverAddresses[index], path, _countof(path))) continue;
-			const std::wstring resolvedPath = ResolveKernelDriverPath(path);
-			// Randomized driver names reveal little. A loaded driver from the current user's
-			// profile is always worth showing even when its name has no network/USB keyword.
-			const bool userWritablePath = IsCurrentUserProfilePath(resolvedPath);
-			if (!IsNetworkOrUsbDriver(resolvedPath) && !userWritablePath) continue;
-			const std::wstring fileAccessPath = GetDriverPathForFileAccess(resolvedPath);
-			const DWORD attributes = GetFileAttributesW(fileAccessPath.c_str());
-			const bool readableFile = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
-			const SignatureEvidence signature = readableFile ? VerifyDriverSignature(fileAccessPath) : SignatureEvidence{};
-			std::wstring rating;
-			if (userWritablePath) rating = L"高风险待核查：用户目录加载";
-			else if (signature.state == SignatureState::Unsigned) rating = L"高风险待核查：未找到有效签名";
-			else if (signature.state == SignatureState::Valid && IsMicrosoftPublisher(signature.publisher)) rating = L"已验证：Microsoft 签名";
-			else if (signature.state == SignatureState::Valid) rating = L"高风险待核查：第三方签名";
-			else rating = readableFile ? L"需人工核查：签名未能离线确认" : L"需人工核查：无法解析磁盘路径";
-			DiagnosticDriver driver;
-			driver.name = DriverFileName(resolvedPath);
-			driver.path = resolvedPath;
-			driver.rating = rating;
-			driver.signer = signature.publisher.empty() ? L"未识别" : signature.publisher;
-			driver.service = FindMappedDriverServices(driver.name, &driver.serviceName);
-		driver.ownedByJiYu =
-			(_wcsicmp(driver.serviceName.c_str(), JTAppGetDriverServiceNameDirect()) == 0) ||
-			(_wcsicmp(driver.serviceName.c_str(), JTAppGetAvServiceNameDirect()) == 0);
-		driver.canUnload = !driver.serviceName.empty() &&
-			!driver.ownedByJiYu &&
-			!IsWindowsImage(resolvedPath) && !IsMicrosoftPublisher(signature.publisher);
-			driver.highRisk = userWritablePath || signature.state == SignatureState::Unsigned ||
-				(signature.state == SignatureState::Valid && !IsMicrosoftPublisher(signature.publisher));
-			driver.signedDriver = signature.state == SignatureState::Valid;
-			driver.needsReview = signature.state == SignatureState::Unknown;
-			driver.evidence = userWritablePath ? L"已加载自当前用户目录；路径不作为签名信任依据" :
-				(IsNetworkOrUsbDriver(resolvedPath) ? L"文件路径或名称与网络/USB 相关；签名已单独校验" : L"已加载驱动候选；签名已单独校验");
-			diagnosticsDrivers.push_back(std::move(driver));
-		}
-	}
-
-	HANDLE processSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-	if (processSnapshot != INVALID_HANDLE_VALUE) {
-		PROCESSENTRY32W entry = {};
-		entry.dwSize = sizeof(entry);
-		if (Process32FirstW(processSnapshot, &entry)) do {
-			if (IsCandidateProcessName(entry.szExeFile)) {
-				++diagnosticsProcessCandidates;
-			}
-		} while (Process32NextW(processSnapshot, &entry));
-		CloseHandle(processSnapshot);
-	}
-
-	diagnosticsRunning = false;
-	if (currentLogger) currentLogger->LogInfo(L"设备诊断完成：%lu 项候选驱动", static_cast<unsigned long>(diagnosticsDrivers.size()));
-	InvalidateRect(_hWnd, nullptr, FALSE);
-}
-
-void MainWindow::UnloadSelectedDiagnosticDriver()
-{
-	if (diagnosticsSelectedDriver < 0 || diagnosticsSelectedDriver >= static_cast<int>(diagnosticsDrivers.size())) {
-		ShowFastTip(L"请先选择一个驱动");
-		return;
-	}
-	const DiagnosticDriver& driver = diagnosticsDrivers[static_cast<size_t>(diagnosticsSelectedDriver)];
-	if (!driver.canUnload || driver.serviceName.empty()) {
-		ShowFastTip(L"该条目不允许执行卸载");
-		return;
-	}
-	if (MessageBoxW(_hWnd, L"将先尝试正常停止并卸载；仅在失败时使用后备卸载。是否继续？",
-		L"驱动诊断", MB_YESNO | MB_ICONWARNING) != IDYES) return;
-	BOOL forced = FALSE;
-	DWORD errorCode = ERROR_SUCCESS;
-	const BOOL unloaded = UnloadSelectedDriverService(driver.serviceName.c_str(), &forced, &errorCode);
-	if (unloaded) {
-		if (currentLogger) currentLogger->LogInfo(L"诊断页卸载完成：service=%s mode=%s",
-			driver.serviceName.c_str(), forced ? L"后备" : L"正常");
-		ShowFastTip(forced ? L"正常流程失败，后备卸载已完成" : L"已正常停止并卸载");
-	}
-	else {
-		if (currentLogger) currentLogger->LogWarn(L"诊断页卸载失败：service=%s error=%lu",
-			driver.serviceName.c_str(), static_cast<unsigned long>(errorCode));
-		WCHAR message[160] = {};
-		swprintf_s(message, L"卸载失败，错误码 %lu", static_cast<unsigned long>(errorCode));
-		ShowFastTip(message);
-	}
-	// 卸载的可能是主驱动，防护策略页那块状态要跟着变，别等缓存过期。
-	InvalidateDriverStatus();
-	RunDeviceDiagnostics();
-}
-
 void MainWindow::PaintLogs(Graphics& g, int width, int height, int offsetY)
 {
 	std::lock_guard<std::mutex> guard(stateMutex);
@@ -7529,7 +6221,7 @@ void MainWindow::PaintAbout(Graphics& g, int width, int height, int offsetY)
 	PaintButton(g, RectF(x + 204, y + 153, 130, 40),
 		probing ? L"\u68c0\u67e5\u4e2d\u2026" : L"\u68c0\u67e5\u66f4\u65b0",
 		74, ButtonStyle::Tonal, 20, 2, !probing);
-	Text(g, L"\u9762\u5411 Windows \u8bbe\u5907\u7684\u672c\u5730\u9632\u62a4\u4e0e\u8fd0\u7ef4\u5de5\u5177\uff0c\u96c6\u4e2d\u63d0\u4f9b\u72b6\u6001\u76d1\u63a7\u3001\u8fdc\u7a0b\u884c\u4e3a\u63a7\u5236\u548c\u8bbe\u5907\u8bca\u65ad\u3002", x + 42, y + 215, w - 84, 38, 11, FontStyleRegular, bodyColor);
+	Text(g, L"\u9762\u5411 Windows \u8bbe\u5907\u7684\u672c\u5730\u9632\u62a4\u4e0e\u8fd0\u7ef4\u5de5\u5177\uff0c\u96c6\u4e2d\u63d0\u4f9b\u72b6\u6001\u76d1\u63a7\u548c\u8fdc\u7a0b\u884c\u4e3a\u63a7\u5236\u3002", x + 42, y + 215, w - 84, 38, 11, FontStyleRegular, bodyColor);
 
 	const float columnGap = 14.0f;
 	const float columnW = (w - 84.0f - columnGap) * 0.5f;
@@ -7543,8 +6235,7 @@ void MainWindow::PaintAbout(Graphics& g, int width, int height, int offsetY)
 	const float rightX = x + 42 + columnW + columnGap;
 	Text(g, L"\u8fd0\u884c\u65b9\u5f0f", rightX + 20, cardsY + 16, columnW - 40, 22, 12, FontStyleBold, titleColor);
 	Text(g, L"\u2022 \u539f\u751f Win32 \u754c\u9762\uff0c\u4f4e\u5360\u7528\u3001\u5feb\u901f\u54cd\u5e94", rightX + 20, cardsY + 46, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
-	Text(g, L"\u2022 JiYuAvKernel \u63d0\u4f9b\u8fdb\u7a0b\u7279\u5f81\u626b\u63cf\u4e0e\u8bbe\u5907\u8bca\u65ad", rightX + 20, cardsY + 74, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
-	Text(g, L"\u2022 \u9632\u62a4\u7b56\u7565\u53ef\u5728\u8fd0\u884c\u4e2d\u4fdd\u5b58\u5e76\u5e94\u7528", rightX + 20, cardsY + 102, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
+	Text(g, L"\u2022 \u9632\u62a4\u7b56\u7565\u53ef\u5728\u8fd0\u884c\u4e2d\u4fdd\u5b58\u5e76\u5e94\u7528", rightX + 20, cardsY + 74, columnW - 40, 20, 11, FontStyleRegular, bodyColor);
 
 	FillRound(g, RectF(x + 42, y + 386, w - 84, 64), 12, C(darkMode, 255, 243, 205, 64, 53, 28));
 	Text(g, L"\u4f7f\u7528\u63d0\u793a", x + 64, y + 398, 120, 22, 12, FontStyleBold, C(darkMode, 91, 66, 0, 255, 220, 141));
@@ -10154,336 +8845,6 @@ void MainWindow::PaintProcessPicker(Graphics& g, int width, int height)
 	}
 }
 
-DWORD WINAPI MainWindow::AvScanThreadProc(LPVOID parameter)
-{
-	MainWindow* self = static_cast<MainWindow*>(parameter);
-	AV_PROCESS_SCAN_SUMMARY summary = {};
-	const BOOL succeeded = AvIntegratedScanAllProcessMemory(self->avScanCancelEvent, &summary);
-	{
-		std::lock_guard<std::mutex> guard(self->stateMutex);
-		self->avScanSummary = summary;
-		if (!succeeded) {
-			self->avScanStatus = L"\u626b\u63cf\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5 AV \u9a71\u52a8\u8fde\u63a5\u548c\u7cfb\u7edf\u6743\u9650";
-		}
-		else if (summary.cancelled) {
-			self->avScanStatus = L"\u626b\u63cf\u5df2\u505c\u6b62";
-		}
-		else if (summary.detectionCount != 0) {
-			self->avScanStatus = L"\u626b\u63cf\u5b8c\u6210\uff0c\u53d1\u73b0\u7279\u5f81\u547d\u4e2d";
-		}
-		else {
-			self->avScanStatus = L"\u626b\u63cf\u5b8c\u6210\uff0c\u672a\u53d1\u73b0\u5df2\u5f55\u5165\u7279\u5f81";
-		}
-	}
-	InterlockedExchange(&self->avScanRunning, 0);
-	HWND window = self->_hWnd;
-	if (window) PostMessageW(window, WM_AV_SCAN_FINISHED, succeeded, 0);
-	return succeeded ? 0UL : 1UL;
-}
-
-void MainWindow::StartAvProcessScan()
-{
-	if (InterlockedCompareExchange(&avScanRunning, 0, 0) != 0) {
-		ShowFastTip(L"\u5168\u8fdb\u7a0b\u626b\u63cf\u6b63\u5728\u8fd0\u884c");
-		return;
-	}
-	StopAvProcessScan();
-	if (!AvIntegratedEnsureLoaded(JTAppGetAvDriverPathDirect())) {
-		ShowFastTip(L"JiYuAvKernel \u52a0\u8f7d\u5931\u8d25");
-		return;
-	}
-	avScanCancelEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	if (!avScanCancelEvent) {
-		ShowFastTip(L"\u65e0\u6cd5\u521b\u5efa\u626b\u63cf\u4efb\u52a1");
-		return;
-	}
-	{
-		std::lock_guard<std::mutex> guard(stateMutex);
-		ZeroMemory(&avScanSummary, sizeof(avScanSummary));
-		avScanStatus = L"\u6b63\u5728\u679a\u4e3e\u5e76\u626b\u63cf\u8fdb\u7a0b\u6620\u50cf...";
-	}
-	InterlockedExchange(&avScanRunning, 1);
-	avScanThread = CreateThread(nullptr, 0, AvScanThreadProc, this, 0, nullptr);
-	if (!avScanThread) {
-		InterlockedExchange(&avScanRunning, 0);
-		CloseHandle(avScanCancelEvent);
-		avScanCancelEvent = nullptr;
-		ShowFastTip(L"\u65e0\u6cd5\u542f\u52a8\u626b\u63cf\u7ebf\u7a0b");
-		return;
-	}
-	if (currentLogger) currentLogger->LogInfo(L"AV process memory scan started");
-	InvalidateRect(_hWnd, nullptr, FALSE);
-}
-
-void MainWindow::StopAvProcessScan()
-{
-	if (avScanCancelEvent) SetEvent(avScanCancelEvent);
-	if (avScanThread) {
-		WaitForSingleObject(avScanThread, INFINITE);
-		CloseHandle(avScanThread);
-		avScanThread = nullptr;
-	}
-	if (avScanCancelEvent) {
-		CloseHandle(avScanCancelEvent);
-		avScanCancelEvent = nullptr;
-	}
-	InterlockedExchange(&avScanRunning, 0);
-}
-
-void MainWindow::FinishAvProcessScan()
-{
-	StopAvProcessScan();
-	AV_PROCESS_SCAN_SUMMARY summary = {};
-	{
-		std::lock_guard<std::mutex> guard(stateMutex);
-		summary = avScanSummary;
-	}
-	if (currentLogger) {
-		currentLogger->LogInfo(
-			L"AV process memory scan finished: processes=%lu scanned=%lu detections=%lu failed=%lu cancelled=%d",
-			static_cast<unsigned long>(summary.processCount),
-			static_cast<unsigned long>(summary.scannedCount),
-			static_cast<unsigned long>(summary.detectionCount),
-			static_cast<unsigned long>(summary.failedCount),
-			summary.cancelled);
-		for (DWORD index = 0; index < summary.findingCount; ++index)
-			currentLogger->LogWarn(L"AV detection: %s", summary.findings[index]);
-	}
-	ShowFastTip(summary.detectionCount != 0 ? L"\u626b\u63cf\u5b8c\u6210\uff0c\u53d1\u73b0\u7279\u5f81\u547d\u4e2d" : L"\u626b\u63cf\u5b8c\u6210");
-	InvalidateRect(_hWnd, nullptr, FALSE);
-}
-
-void MainWindow::ImportAvExeSignature()
-{
-	DWORD selectedProcessId = 0;
-	std::wstring selectedProcessName;
-	if (!ChooseAvProcess(_hWnd, &selectedProcessId, &selectedProcessName)) return;
-	if (!AvIntegratedEnsureLoaded(JTAppGetAvDriverPathDirect())) { ShowFastTip(L"JiYuAvKernel 加载失败"); return; }
-	WCHAR pattern[256] = {};
-	ULONG signatureId = 0;
-	DWORD exactBytes = 0;
-	if (!AvIntegratedAddProcessPatternSignature(selectedProcessId, pattern, _countof(pattern), &signatureId, &exactBytes)) {
-		WCHAR message[160] = {};
-		swprintf_s(message, L"运行进程采样失败，错误码 %lu", static_cast<unsigned long>(GetLastError()));
-		ShowFastTip(message);
-		return;
-	}
-	{
-		std::lock_guard<std::mutex> guard(stateMutex);
-		WCHAR source[160] = {};
-		swprintf_s(source, L"%s  |  PID %lu（主模块内存）", selectedProcessName.c_str(), static_cast<unsigned long>(selectedProcessId));
-		avSignaturePath = source;
-		avSignaturePattern = pattern;
-		avSignatureId = signatureId;
-		avSignatureSampleCount = 1;
-		avSignatureExactBytes = exactBytes;
-		avScanStatus = L"已从运行进程主模块内存录入特征，已注册到 JiYuAvKernel";
-	}
-	ShowFastTip(L"运行进程内存特征已录入");
-	InvalidateRect(_hWnd, nullptr, FALSE);
-}
-
-void MainWindow::InputAvSignature()
-{
-	std::wstring text;
-	if (!PromptAvText(_hWnd, L"输入特征码", L"输入特征码（空格分隔，支持 ??、?A、A?）：", &text) || text.empty()) return;
-	if (!AvIntegratedEnsureLoaded(JTAppGetAvDriverPathDirect())) { ShowFastTip(L"JiYuAvKernel 加载失败"); return; }
-	ULONG signatureId = 0;
-	DWORD registeredCount = 0;
-	DWORD exactBytes = 0;
-	if (!AvIntegratedAddPatternSignatureTextBatch(text.c_str(), L"手工输入特征", &signatureId, &registeredCount, &exactBytes)) { ShowFastTip(L"特征码格式无效或注册失败"); return; }
-	{
-		std::lock_guard<std::mutex> guard(stateMutex);
-		WCHAR source[96] = {};
-		swprintf_s(source, L"手工输入特征码（%lu 条）", static_cast<unsigned long>(registeredCount));
-		avSignaturePath = source;
-		const size_t firstLineEnd = text.find_first_of(L"\r\n");
-		avSignaturePattern = text.substr(0, firstLineEnd == std::wstring::npos ? text.size() : firstLineEnd);
-		avSignatureId = signatureId;
-		avSignatureSampleCount = registeredCount;
-		avSignatureExactBytes = exactBytes;
-		avScanStatus = registeredCount > 1 ? L"多条手工特征已一次注册到 JiYuAvKernel" : L"手工特征已注册到 JiYuAvKernel";
-	}
-	ShowFastTip(registeredCount > 1 ? L"多条特征码已录入" : L"手工特征码已录入");
-	InvalidateRect(_hWnd, nullptr, FALSE);
-}
-
-/* Legacy file-sample implementation retained below for compatibility. */
-/*
-	if (InterlockedCompareExchange(&avScanRunning, 0, 0) != 0) {
-		ShowFastTip(L"\u8bf7\u5148\u505c\u6b62\u5168\u8fdb\u7a0b\u626b\u63cf");
-		return;
-	}
-	std::vector<std::wstring> paths;
-	{
-		std::lock_guard<std::mutex> guard(stateMutex);
-		avScanStatus = L"正在打开样本选择器...";
-	}
-	InvalidateRect(_hWnd, nullptr, FALSE);
-	UpdateWindow(_hWnd);
-	if (currentLogger) currentLogger->LogInfo(L"AV sample import button clicked; opening executable picker");
-
-	DWORD dialogFailure = ERROR_SUCCESS;
-	const SampleDialogResult dialogResult = ChooseExecutableSamplesOnStaThread(
-		_hWnd, &paths, &dialogFailure);
-	if (dialogResult == SampleDialogResult::Cancelled) {
-		{
-			std::lock_guard<std::mutex> guard(stateMutex);
-			avScanStatus = L"已取消录入版本样本";
-		}
-		ShowFastTip(L"已取消录入版本样本");
-		InvalidateRect(_hWnd, nullptr, FALSE);
-		return;
-	}
-	if (dialogResult == SampleDialogResult::Failed) {
-		WCHAR message[160] = {};
-		swprintf_s(message, L"无法启动自建样本选择器，错误码 0x%08lX",
-			static_cast<unsigned long>(dialogFailure));
-		{
-			std::lock_guard<std::mutex> guard(stateMutex);
-			avScanStatus = message;
-		}
-		if (currentLogger) currentLogger->LogError(
-			L"AV custom executable picker failed: 0x%08lX",
-			static_cast<unsigned long>(dialogFailure));
-		MessageBoxW(_hWnd, message, L"录入版本样本", MB_OK | MB_ICONERROR);
-		InvalidateRect(_hWnd, nullptr, FALSE);
-		return;
-	}
-	{
-		std::lock_guard<std::mutex> guard(stateMutex);
-		WCHAR status[96] = {};
-		swprintf_s(status, L"正在分析 %lu 个 EXE 样本...", static_cast<unsigned long>(paths.size()));
-		avScanStatus = status;
-	}
-	InvalidateRect(_hWnd, nullptr, FALSE);
-	UpdateWindow(_hWnd);
-
-	if (!AvIntegratedEnsureLoaded(JTAppGetAvDriverPathDirect())) {
-		const DWORD error = GetLastError();
-		WCHAR message[160] = {};
-		swprintf_s(message, L"JiYuAvKernel 加载失败，错误码 %lu", static_cast<unsigned long>(error));
-		{
-			std::lock_guard<std::mutex> guard(stateMutex);
-			avScanStatus = message;
-		}
-		if (currentLogger) currentLogger->LogError(L"AV sample import could not connect driver: %lu", static_cast<unsigned long>(error));
-		ShowFastTip(message);
-		InvalidateRect(_hWnd, nullptr, FALSE);
-		return;
-	}
-	std::vector<LPCWSTR> pathPointers;
-	for (const std::wstring& path : paths) pathPointers.push_back(path.c_str());
-	WCHAR pattern[256] = {};
-	ULONG signatureId = 0;
-	DWORD exactBytes = 0;
-	BOOL packedSample = FALSE;
-	if (!AvIntegratedAddExePatternSignature(
-			pathPointers.data(), static_cast<DWORD>(pathPointers.size()),
-			pattern, _countof(pattern), &signatureId, &exactBytes, &packedSample)) {
-		const DWORD error = GetLastError();
-		WCHAR message[192] = {};
-		swprintf_s(message, L"样本分析失败或没有稳定代码特征，错误码 %lu", static_cast<unsigned long>(error));
-		{
-			std::lock_guard<std::mutex> guard(stateMutex);
-			avScanStatus = message;
-		}
-		if (currentLogger) currentLogger->LogError(L"AV sample pattern generation failed: %lu", static_cast<unsigned long>(error));
-		ShowFastTip(message);
-		InvalidateRect(_hWnd, nullptr, FALSE);
-		return;
-	}
-	{
-		std::lock_guard<std::mutex> guard(stateMutex);
-		avSignaturePath = paths.front();
-		if (paths.size() > 1) {
-			WCHAR suffix[64] = {};
-			swprintf_s(suffix, L"  (+%lu \u4e2a\u7248\u672c)", static_cast<unsigned long>(paths.size() - 1));
-			avSignaturePath += suffix;
-		}
-		avSignaturePattern = pattern;
-		avSignatureId = signatureId;
-		avSignatureSampleCount = static_cast<DWORD>(paths.size());
-		avSignatureExactBytes = exactBytes;
-		avScanStatus = packedSample
-			? L"\u5df2\u5f55\u5165 UPX \u58f3\u5165\u53e3\u7279\u5f81\uff1b\u4ec5\u9002\u7528\u540c\u58f3\u7248\u672c\uff0c\u4e0d\u4ee3\u8868\u89e3\u5305\u540e\u7a0b\u5e8f\u4e3b\u4f53"
-			: paths.size() > 1
-				? L"\u8de8\u7248\u672c\u5185\u5b58\u7279\u5f81\u5df2\u5f55\u5165 JiYuAvKernel"
-				: L"\u5355\u6837\u672c\u5185\u5b58\u7279\u5f81\u5df2\u5f55\u5165\uff0c\u5efa\u8bae\u8865\u5145\u5176\u4ed6\u7248\u672c";
-	}
-	if (currentLogger) {
-		currentLogger->LogInfo(
-			L"AV memory pattern registered: id=%lu samples=%lu exactBytes=%lu pattern=%s",
-			static_cast<unsigned long>(signatureId),
-			static_cast<unsigned long>(paths.size()),
-			static_cast<unsigned long>(exactBytes),
-			pattern);
-	}
-	ShowFastTip(packedSample
-		? L"\u68c0\u6d4b\u5230 UPX \u58f3\uff0c\u5df2\u5f55\u5165\u58f3\u5165\u53e3\u7279\u5f81"
-		: paths.size() > 1 ? L"\u8de8\u7248\u672c\u5185\u5b58\u7279\u5f81\u5df2\u5f55\u5165" : L"\u5355\u6837\u672c\u7279\u5f81\u5df2\u5f55\u5165");
-	InvalidateRect(_hWnd, nullptr, FALSE);
-}
-*/
-
-void MainWindow::CopyAvSignature()
-{
-	std::wstring pattern;
-	{
-		std::lock_guard<std::mutex> guard(stateMutex);
-		pattern = avSignaturePattern;
-	}
-	if (pattern.empty()) {
-		ShowFastTip(L"\u5c1a\u65e0\u53ef\u590d\u5236\u7684\u7279\u5f81\u7801");
-		return;
-	}
-	if (!OpenClipboard(_hWnd)) {
-		ShowFastTip(L"\u526a\u8d34\u677f\u6253\u5f00\u5931\u8d25");
-		return;
-	}
-	EmptyClipboard();
-	const SIZE_T bytes = (pattern.size() + 1) * sizeof(wchar_t);
-	HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
-	if (memory) {
-		void* destination = GlobalLock(memory);
-		if (destination) {
-			memcpy(destination, pattern.c_str(), bytes);
-			GlobalUnlock(memory);
-			if (!SetClipboardData(CF_UNICODETEXT, memory)) GlobalFree(memory);
-		}
-		else GlobalFree(memory);
-	}
-	CloseClipboard();
-	ShowFastTip(L"\u5185\u5b58\u7279\u5f81\u7801\u5df2\u590d\u5236");
-}
-
-void MainWindow::UnloadAvDriver()
-{
-	StopAvProcessScan();
-	if (!AvIntegratedUnload()) {
-		const DWORD error = GetLastError();
-		WCHAR message[128] = {};
-		swprintf_s(message, L"JiYuAvKernel \u5378\u8f7d\u5931\u8d25\uff0c\u9519\u8bef\u7801 %lu",
-			static_cast<unsigned long>(error));
-		{
-			std::lock_guard<std::mutex> guard(stateMutex);
-			avScanStatus = message;
-		}
-		if (currentLogger) currentLogger->LogError(
-			L"AV kernel unload failed: %lu", static_cast<unsigned long>(error));
-		ShowFastTip(message);
-	}
-	else {
-		{
-			std::lock_guard<std::mutex> guard(stateMutex);
-			avScanStatus = L"JiYuAvKernel \u5df2\u5378\u8f7d\uff0c\u4e0b\u6b21\u626b\u63cf\u65f6\u4f1a\u81ea\u52a8\u52a0\u8f7d";
-		}
-		if (currentLogger) currentLogger->LogInfo(L"AV kernel unloaded from scan page");
-		ShowFastTip(L"JiYuAvKernel \u5df2\u5378\u8f7d");
-	}
-	InvalidateRect(_hWnd, nullptr, FALSE);
-}
-
 int MainWindow::HitTargetAt(POINT point)
 {
 	int target = -1;
@@ -10509,14 +8870,6 @@ int MainWindow::HitTargetAt(POINT point)
 	if ((page == Page::Protection || page == Page::Replacement) && Hit(advancedSettingsRect, point)) target = 42;
 	if (page == Page::Protection && Hit(driverLoadRect, point)) target = 43;
 	if (page == Page::Protection && Hit(driverUnloadRect, point)) target = 44;
-	if (page == Page::Antivirus) {
-		if (Hit(avScanRect, point)) target = 45;
-		if (Hit(avImportRect, point)) target = 46;
-		if (Hit(avInputRect, point)) target = 50;
-		if (Hit(avCopyRect, point)) target = 47;
-		if (Hit(avCancelRect, point)) target = 48;
-		if (Hit(avUnloadRect, point)) target = 49;
-	}
 	if (page == Page::Advanced) {
 		for (int i = 0; i < 12; ++i) if (Hit(advancedToggleRects[i], point)) target = 50 + i;
 		for (int i = 0; i < 3; ++i) if (Hit(advancedKillRects[i], point)) target = 64 + i;
@@ -10543,16 +8896,13 @@ int MainWindow::HitTargetAt(POINT point)
 		const int repairTarget = HitRepairPageAt(point);
 		if (repairTarget >= 0) target = repairTarget;
 	}
+	if (page == Page::DriverMgr) {
+		const int driverTarget = HitDriversPageAt(point);
+		if (driverTarget >= 0) target = driverTarget;
+	}
 	if (page == Page::Sponsors) {
 		if (Hit(sponsorSupportRect, point)) target = kSponsorSupport;
 		if (Hit(sponsorRefreshRect, point)) target = kSponsorRefresh;
-	}
-	if (page == Page::Diagnostics) {
-		if (Hit(diagnosticsScanRect, point)) target = 90;
-		if (Hit(diagnosticsUnloadRect, point)) target = 91;
-		if (Hit(diagnosticsHideOwnRect, point)) target = 92;
-		for (int i = 0; i < 4; ++i) if (Hit(diagnosticsFilterRects[i], point)) target = 93 + i;
-		for (int i = 0; i < 8; ++i) if (Hit(diagnosticsDriverRects[i], point)) target = 100 + i;
 	}
 	if ((page == Page::Protection || page == Page::Replacement) && Hit(temporaryVideoPreviewRect, point)) target = 85;
 	return target;
@@ -10591,16 +8941,7 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case 42: found = advancedSettingsRect; break;
 	case 43: found = driverLoadRect; break;
 	case 44: found = driverUnloadRect; break;
-	case 45: found = avScanRect; break;
-	case 46: found = avImportRect; break;
-	case 47: found = avCopyRect; break;
-	case 48: found = avCancelRect; break;
-	case 49: found = avUnloadRect; break;
-	case 50:
-		// 50 在特征扫描页是"输入特征码"，在高级配置页是第一个开关。
-		found = page == Page::Advanced ? advancedToggleRects[0] : avInputRect;
-		break;
-	case 51: case 52: case 53: case 54: case 55: case 56:
+	case 50: case 51: case 52: case 53: case 54: case 55: case 56:
 	case 57: case 58: case 59: case 60: case 61:
 		found = advancedToggleRects[target - 50];
 		break;
@@ -10632,6 +8973,13 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case 186: case 187: case 188: case 189: case 190: case 191:
 		found = repairToolRects[target - kRepairToolFirst];
 		break;
+	case kDriverRefresh: found = dmRefreshRect; break;
+	case kDriverRowFirst: case kDriverRowFirst + 1: case kDriverRowFirst + 2:
+	case kDriverRowFirst + 3: case kDriverRowFirst + 4: case kDriverRowFirst + 5:
+	case kDriverRowFirst + 6: case kDriverRowFirst + 7: case kDriverRowFirst + 8:
+	case kDriverRowFirst + 9:
+		found = dmRowRects[target - kDriverRowFirst];
+		break;
 	case 75: found = temporaryVideoEnableRect; break;
 	case 76: found = temporaryVideoImageModeRect; break;
 	case 77: found = temporaryVideoFileModeRect; break;
@@ -10639,14 +8987,6 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case 79: found = temporaryVideoFilePickerRect; break;
 	case 81: found = restoreTeacherViewRect; break;
 	case 85: found = temporaryVideoPreviewRect; break;
-	case 90: found = diagnosticsScanRect; break;
-	case 91: found = diagnosticsUnloadRect; break;
-	case 92: found = diagnosticsHideOwnRect; break;
-	case 93: case 94: case 95: case 96: found = diagnosticsFilterRects[target - 93]; break;
-	case 100: case 101: case 102: case 103:
-	case 104: case 105: case 106: case 107:
-		found = diagnosticsDriverRects[target - 100];
-		break;
 	default: return false;
 	}
 	if (IsRectEmpty(&found)) return false;
@@ -10704,9 +9044,6 @@ std::vector<int> MainWindow::FocusableTargets() const
 		push(81);
 		push(85);
 		break;
-	case Page::Antivirus:
-		push(45); push(46); push(50); push(47); push(49); push(48);
-		break;
 	case Page::Advanced:
 		push(70); push(71);
 		if (advancedTab == 0) {
@@ -10721,12 +9058,6 @@ std::vector<int> MainWindow::FocusableTargets() const
 		break;
 	case Page::Network:
 		push(72);
-		break;
-	case Page::Diagnostics:
-		push(92); push(90);
-		for (int i = 0; i < 4; ++i) push(93 + i);
-		push(91);
-		for (int i = 0; i < 8; ++i) push(100 + i);
 		break;
 	case Page::Logs:
 		push(40);
@@ -10747,6 +9078,13 @@ std::vector<int> MainWindow::FocusableTargets() const
 		for (int i = 0; i < repairVisibleRows && repairListOffset + i < kRepairEntryCount; ++i)
 			push(kRepairRowFirst + repairListOffset + i);
 		for (int i = 0; i < kRepairToolCount; ++i) push(kRepairToolFirst + i);
+		break;
+	case Page::DriverMgr:
+		push(kDriverRefresh);
+		// 只有能卸载的行才有按钮，没按钮的槽位 TargetRect 为空会被 push 跳过。
+		for (int slot = 0; slot < dmVisibleRowCount && slot < kDriverMaxRows; ++slot) {
+			push(kDriverRowFirst + slot);
+		}
 		break;
 	case Page::Sponsors:
 		push(kSponsorSupport); push(kSponsorRefresh);
@@ -10950,6 +9288,20 @@ void MainWindow::HandleClick(POINT point)
 			return;
 		}
 	}
+	if (page == Page::DriverMgr) {
+		const int target = HitDriversPageAt(point);
+		if (target == kDriverRefresh) {
+			StartDriverScan(true);
+			return;
+		}
+		if (target >= kDriverRowFirst && target < kDriverRowFirst + kDriverMaxRows) {
+			const int slot = target - kDriverRowFirst;
+			if (slot >= 0 && slot < kDriverMaxRows && dmRowDriver[slot] >= 0) {
+				UnloadDriverAt(dmRowDriver[slot]);
+			}
+			return;
+		}
+	}
 	if (page == Page::About && Hit(aboutUpdateRect, point)) {
 		CheckForUpdate(true);
 		return;
@@ -11109,19 +9461,6 @@ void MainWindow::HandleClick(POINT point)
 			return;
 		}
 	}
-	if (page == Page::Antivirus) {
-		if (Hit(avScanRect, point)) { StartAvProcessScan(); return; }
-		if (Hit(avImportRect, point)) { ImportAvExeSignature(); return; }
-		if (Hit(avInputRect, point)) { InputAvSignature(); return; }
-		if (Hit(avCopyRect, point)) { CopyAvSignature(); return; }
-		if (Hit(avUnloadRect, point)) { UnloadAvDriver(); return; }
-		if (Hit(avCancelRect, point)) {
-			if (InterlockedCompareExchange(&avScanRunning, 0, 0) != 0) StopAvProcessScan();
-			else ShowFastTip(L"\u5f53\u524d\u6ca1\u6709\u8fd0\u884c\u4e2d\u7684\u626b\u63cf");
-			InvalidateRect(_hWnd, nullptr, FALSE);
-			return;
-		}
-	}
 	if (page == Page::Advanced) {
 		for (int i = 0; i < 2; ++i) if (Hit(advancedTabRects[i], point)) {
 			advancedTab = i;
@@ -11172,36 +9511,6 @@ void MainWindow::HandleClick(POINT point)
 	if (page == Page::Network && Hit(networkProjectRect, point)) {
 		SysHlp::OpenUrl(L"https://github.com/yunsjxh/Third-party-JiYu-Teacher-Endpoint");
 		return;
-	}
-	if (page == Page::Diagnostics) {
-		if (Hit(diagnosticsHideOwnRect, point)) {
-			diagnosticsHideOwnDrivers = !diagnosticsHideOwnDrivers;
-			diagnosticsListOffset = 0;
-			InvalidateRect(_hWnd, nullptr, FALSE);
-			return;
-		}
-		if (Hit(diagnosticsUnloadRect, point)) {
-			UnloadSelectedDiagnosticDriver();
-			return;
-		}
-		if (Hit(diagnosticsScanRect, point)) {
-			RunDeviceDiagnostics();
-			return;
-		}
-		for (size_t i = 0; i < diagnosticsFilterRects.size(); ++i) {
-			if (!Hit(diagnosticsFilterRects[i], point)) continue;
-			diagnosticsFilter = static_cast<DiagnosticsFilter>(i);
-			diagnosticsListOffset = 0;
-			InvalidateRect(_hWnd, nullptr, FALSE);
-			return;
-		}
-		for (size_t row = 0; row < diagnosticsDriverRects.size(); ++row) {
-			const size_t visibleIndex = static_cast<size_t>(diagnosticsListOffset) + row;
-			if (!Hit(diagnosticsDriverRects[row], point) || visibleIndex >= diagnosticsVisibleDrivers.size()) continue;
-			diagnosticsSelectedDriver = static_cast<int>(diagnosticsVisibleDrivers[visibleIndex]);
-			InvalidateRect(_hWnd, nullptr, FALSE);
-			return;
-		}
 	}
 	if (page == Page::Logs && Hit(exportLogRect, point)) ExportLogs();
 }
@@ -11621,6 +9930,10 @@ void MainWindow::SelectPage(Page target)
 		focusTarget = -1;
 		hoverTarget = -1;
 		StartChangelogFetch(false);
+	}
+	// 驱动管理页：首次进入自动扫一次，结果留着后面复用，要刷新点页面上的按钮。
+	if (target == Page::DriverMgr) {
+		StartDriverScan(false);
 	}
 	// 网络页里有真实的子窗口（教师端宿主），高级配置页里有原生热键控件：
 	// 这些 HWND 不会跟着自绘内容一起平移，所以这两页直接跳过入场位移。
@@ -13876,7 +12189,6 @@ void MainWindow::OnWmUser(WPARAM, LPARAM lParam)
 void MainWindow::OnWmDestroy()
 {
 	if (currentLogger) currentLogger->LogInfo(L"Main window destroy started");
-	StopAvProcessScan();
 	ShutdownEmbeddedTeacherGui();
 	StopTeacherService();
 	RemoveInputOriginHooks();
@@ -13971,4 +12283,354 @@ int MainWindow::RunLoop()
 void MainWindow::Close()
 {
 	if (_hWnd) DestroyWindow(_hWnd);
+}
+
+// ---------------------------------------------------------------------------
+// 「驱动管理」页
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct DriverScanThreadParam {
+	HWND window = nullptr;
+};
+
+DWORD WINAPI DriverScanThreadProc(LPVOID parameter)
+{
+	std::unique_ptr<DriverScanThreadParam> param(static_cast<DriverScanThreadParam*>(parameter));
+	if (!param || !param->window) return 1;
+	auto* result = new DmScanResult();
+	DriverManager::Scan(result);
+	if (!PostMessageW(param->window, WM_DRIVER_SCAN_DONE, 0, reinterpret_cast<LPARAM>(result))) {
+		delete result;
+	}
+	return 0;
+}
+
+const wchar_t* DmGroupTitle(int group)
+{
+	switch (group) {
+	case 0: return L"风险 · 正在挂载的过滤驱动";
+	case 1: return L"其他第三方签名驱动（未挂载到设备栈）";
+	default: return L"微软官方签名驱动（未挂载到设备栈）";
+	}
+}
+
+} // namespace
+
+void MainWindow::StartDriverScan(bool force)
+{
+	if (!_hWnd || dmScanRunning) return;
+	if (!force && dmHasResult) return;
+	auto* param = new DriverScanThreadParam();
+	param->window = _hWnd;
+	HANDLE thread = CreateThread(nullptr, 0, DriverScanThreadProc, param, 0, nullptr);
+	if (!thread) {
+		delete param;
+		dmScanNote = L"无法启动扫描线程";
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	CloseHandle(thread);
+	dmScanRunning = true;
+	dmActionStatus.clear();
+	dmActionFailed = false;
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::FinishDriverScan(DmScanResult* result)
+{
+	dmScanRunning = false;
+	if (!result) {
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	dmScanMs = result->elapsedMs;
+	dmScanNote = result->scanNote;
+	dmDrivers = std::move(result->drivers);
+	delete result;
+	dmHasResult = true;
+
+	struct GroupCounts { int total = 0; int unloadable = 0; };
+	GroupCounts groups[3];
+	for (const DmDriver& driver : dmDrivers) {
+		const int group = !driver.attachments.empty() ? 0 : (driver.trust == DmTrust::Microsoft ? 2 : 1);
+		++groups[group].total;
+		if (driver.canUnload) ++groups[group].unloadable;
+	}
+
+	dmItems.clear();
+	int currentGroup = -1;
+	for (int i = 0; i < static_cast<int>(dmDrivers.size()); ++i) {
+		const DmDriver& driver = dmDrivers[static_cast<size_t>(i)];
+		const int group = !driver.attachments.empty() ? 0 : (driver.trust == DmTrust::Microsoft ? 2 : 1);
+		if (group != currentGroup) {
+			currentGroup = group;
+			DmItem header;
+			header.header = true;
+			header.title = DmGroupTitle(group);
+			std::wstring count = L"共 " + std::to_wstring(groups[group].total) + L" 项";
+			if (group == 0) {
+				header.sub = count + L" · 全部按风险处理" +
+					(groups[0].unloadable > 0
+						? L"，其中非微软签名 " + std::to_wstring(groups[0].unloadable) + L" 项可卸载"
+						: L"，均为微软官方组件");
+			}
+			else if (group == 1) {
+				header.sub = count + L" · 均不是微软签名" +
+					(groups[1].unloadable > 0 ? L"，" + std::to_wstring(groups[1].unloadable) + L" 项可卸载" : L"");
+			}
+			else {
+				header.sub = count + L" · 仅列出，不提供卸载";
+			}
+			dmItems.push_back(std::move(header));
+		}
+		DmItem row;
+		row.driver = i;
+		dmItems.push_back(std::move(row));
+	}
+	dmTopItem = 0;
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::ScrollDrivers(int notches)
+{
+	if (notches == 0 || dmMaxTop <= 0) return;
+	const int next = (std::max)(0, (std::min)(dmMaxTop, dmTopItem - notches * 2));
+	if (next == dmTopItem) return;
+	dmTopItem = next;
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::UnloadDriverAt(int driverIndex)
+{
+	if (driverIndex < 0 || driverIndex >= static_cast<int>(dmDrivers.size())) return;
+	const DmDriver driver = dmDrivers[static_cast<size_t>(driverIndex)];
+	if (driver.trust == DmTrust::Microsoft || !driver.canUnload) return;
+	const std::wstring prompt = L"确定卸载驱动 " + driver.service + L"？\n\n"
+		L"将尝试停止该驱动并设为禁用（Start=4，重启后不再加载）；"
+		L"类过滤会同步从 UpperFilters / LowerFilters 移除引用。\n\n"
+		L"用途推测：" + driver.purpose + L"\n"
+		L"如该驱动正被设备使用，停止可能失败或影响当前设备。是否继续？";
+	if (MessageBoxW(_hWnd, prompt.c_str(), L"驱动管理 · 卸载确认",
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+		return;
+	}
+	std::wstring message;
+	const bool ok = DriverManager::Unload(driver, &message);
+	dmActionStatus = (ok ? L"已卸载 " : L"卸载失败 ") + driver.service + L"：" + message;
+	dmActionFailed = !ok;
+	if (currentLogger) {
+		if (ok) currentLogger->LogInfo(L"driver manager: unloaded %s (%s)", driver.service.c_str(), message.c_str());
+		else currentLogger->LogWarn(L"driver manager: unload %s failed: %s", driver.service.c_str(), message.c_str());
+	}
+	ShowFastTip(dmActionStatus.c_str());
+	// 停完立即重扫，清单里该行的状态 / 分组跟着更新。
+	StartDriverScan(true);
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+int MainWindow::HitDriversPageAt(POINT point) const
+{
+	if (page != Page::DriverMgr) return -1;
+	if (Hit(dmRefreshRect, point)) return kDriverRefresh;
+	for (int slot = 0; slot < kDriverMaxRows; ++slot) {
+		if (Hit(dmRowRects[slot], point)) return kDriverRowFirst + slot;
+	}
+	return -1;
+}
+
+void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
+{
+	const float x = 248.0f;
+	const float y = 94.0f + offsetY;
+	const float w = static_cast<float>(width - 276);
+	const bool d = darkMode;
+	const Color titleColor = C(d, 30, 36, 33, 225, 233, 229);
+	const Color mutedColor = C(d, 116, 125, 120, 146, 158, 152);
+	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
+	const Color errorColor = C(d, 155, 45, 36, 244, 178, 165);
+	const Color warnColor = C(d, 146, 96, 14, 236, 189, 118);
+
+	const float cardH = static_cast<float>(height) - y - 20.0f;
+	const float sideW = 268.0f;
+	const float leftW = w - sideW - 16.0f;
+
+	// 左侧清单卡
+	SoftShadow(g, RectF(x, y, leftW, cardH), 12, d);
+	FillRound(g, RectF(x, y, leftW, cardH), 12, C(d, 255, 255, 255, 33, 40, 37));
+	DrawIcon(g, 16, x + 26, y + 20, primary, 20);
+	Text(g, L"驱动与过滤项", x + 56, y + 17, 200, 26, 16, FontStyleBold, titleColor);
+
+	int attached = 0, third = 0, ms = 0, unloadable = 0;
+	for (const DmDriver& driver : dmDrivers) {
+		if (!driver.attachments.empty()) ++attached;
+		else if (driver.trust == DmTrust::Microsoft) ++ms;
+		else ++third;
+		if (driver.canUnload) ++unloadable;
+	}
+	wchar_t summary[256] = {};
+	if (dmScanRunning) {
+		wcscpy_s(summary, L"正在扫描驱动、挂载点和签名…");
+	}
+	else if (!dmHasResult) {
+		wcscpy_s(summary, L"进入本页会自动扫描一次");
+	}
+	else {
+		swprintf_s(summary, L"挂载风险 %d · 其他第三方 %d · 微软官方 %d（共 %zu 项，耗时 %llu ms）",
+			attached, third, ms, dmDrivers.size(), dmScanMs);
+	}
+	TextSingleLine(g, summary, x + 56, y + 45, leftW - 78, 16, 10, FontStyleRegular, mutedColor);
+
+	const float rowTop = y + 76.0f;
+	const float bottomReserve = dmActionStatus.empty() ? 14.0f : 34.0f;
+	const float listH = (std::max)(80.0f, y + cardH - bottomReserve - rowTop);
+	dmListRect = ToRect(RectF(x + 18, rowTop, leftW - 44, listH));
+
+	for (RECT& rect : dmRowRects) rect = {};
+	for (int& slot : dmRowDriver) slot = -1;
+	dmVisibleRowCount = 0;
+	dmMaxTop = 0;
+
+	if (dmHasResult && !dmItems.empty()) {
+		auto itemHeight = [this](int index) -> float {
+			return dmItems[static_cast<size_t>(index)].header ? 40.0f : 56.0f;
+		};
+		// 从末尾往前累加：滚到底时首项最远能停在哪。
+		float tail = 0.0f;
+		int maxTop = 0;
+		const int itemCount = static_cast<int>(dmItems.size());
+		for (int i = itemCount - 1; i >= 0; --i) {
+			if (tail >= listH) { maxTop = i + 1; break; }
+			tail += itemHeight(i);
+		}
+		dmMaxTop = (std::max)(0, (std::min)(maxTop, (std::max)(0, itemCount - 1)));
+		dmTopItem = (std::max)(0, (std::min)(dmTopItem, dmMaxTop));
+
+		const float rowX = x + 18.0f;
+		const float rowW = leftW - 44.0f;
+		float ry = rowTop;
+		for (int i = dmTopItem; i < itemCount; ++i) {
+			const float ih = itemHeight(i);
+			if (ry + ih > rowTop + listH + 0.5f) break;
+			const DmItem& item = dmItems[static_cast<size_t>(i)];
+			if (item.header) {
+				TextSingleLine(g, item.title.c_str(), rowX + 6, ry + 2, rowW - 12, 18, 12, FontStyleBold, titleColor);
+				TextSingleLine(g, item.sub.c_str(), rowX + 6, ry + 20, rowW - 12, 16, 10, FontStyleRegular, mutedColor);
+				ry += ih;
+				continue;
+			}
+			const DmDriver& driver = dmDrivers[static_cast<size_t>(item.driver)];
+			const bool risk = !driver.attachments.empty();
+			const bool isThird = driver.trust != DmTrust::Microsoft;
+			const Color accent = risk ? (isThird ? errorColor : warnColor) : (isThird ? primary : mutedColor);
+			FillRound(g, RectF(rowX, ry, rowW, 50.0f), 10, C(d, 247, 250, 248, 42, 50, 47));
+			FillRound(g, RectF(rowX, ry + 12.0f, 4.0f, 26.0f), 2, accent);
+
+			const float nameW = (std::max)(96.0f, (std::min)(178.0f, rowW * 0.34f));
+			TextSingleLine(g, driver.service.c_str(), rowX + 16, ry + 6, nameW, 20, 12, FontStyleBold, titleColor);
+			const float purposeX = rowX + 16 + nameW + 8;
+			const float purposeW = rowW - (purposeX - rowX) - (driver.canUnload ? 104.0f : 18.0f);
+			TextSingleLine(g, driver.purpose.c_str(), purposeX, ry + 7, (std::max)(40.0f, purposeW), 20, 11,
+				FontStyleBold, accent);
+
+			std::wstring detail;
+			if (driver.trust != DmTrust::Microsoft && !driver.canUnload && !driver.unloadBlock.empty()) {
+				detail = L"不可卸载：" + driver.unloadBlock + L" · ";
+			}
+			detail += L"签名：" + driver.signer;
+			if (!driver.vendor.empty() && _wcsicmp(driver.vendor.c_str(), L"Microsoft") != 0) {
+				detail += L" · 归属：" + driver.vendor;
+			}
+			if (!driver.attachments.empty()) {
+				detail += L" · ";
+				for (size_t a = 0; a < driver.attachments.size(); ++a) {
+					if (a) detail += L"；";
+					detail += driver.attachments[a].text;
+				}
+			}
+			else if (!driver.running) {
+				detail += L" · 未运行";
+			}
+			if (!driver.resolvedPath.empty()) detail += L" · " + driver.resolvedPath;
+			else if (!driver.imagePath.empty()) detail += L" · " + driver.imagePath;
+			TextSingleLine(g, detail.c_str(), rowX + 16, ry + 28,
+				(std::max)(60.0f, rowW - 32.0f - (driver.canUnload ? 96.0f : 0.0f)), 16, 10, FontStyleRegular, mutedColor);
+
+			if (driver.canUnload && dmVisibleRowCount < kDriverMaxRows) {
+				const int slot = dmVisibleRowCount;
+				const RectF buttonRect(rowX + rowW - 92.0f, ry + 11.0f, 78.0f, 28.0f);
+				dmRowRects[slot] = ToRect(buttonRect);
+				dmRowDriver[slot] = item.driver;
+				++dmVisibleRowCount;
+				PaintButton(g, buttonRect, L"卸载", kDriverRowFirst + slot, ButtonStyle::Danger, 14, -1);
+			}
+			ry += ih;
+		}
+
+		if (dmMaxTop > 0) {
+			const float trackX = x + leftW - 13.0f;
+			const float trackY = rowTop + 4.0f;
+			const float trackH = listH - 8.0f;
+			const float fraction = static_cast<float>(dmTopItem) / static_cast<float>(dmMaxTop);
+			const float thumbH = (std::max)(24.0f, trackH * 10.0f / static_cast<float>(itemCount));
+			const float thumbY = trackY + (trackH - thumbH) * fraction;
+			FillRound(g, RectF(trackX, trackY, 4.0f, trackH), 2, C(d, 212, 220, 216, 69, 78, 74));
+			FillRound(g, RectF(trackX, thumbY, 4.0f, thumbH), 2, primary);
+		}
+	}
+	else if (dmHasResult) {
+		Text(g, L"没有枚举到驱动", x + 26, rowTop + 18, leftW - 52, 20, 12, FontStyleRegular, mutedColor);
+	}
+
+	if (!dmActionStatus.empty()) {
+		TextSingleLine(g, dmActionStatus.c_str(), x + 24, y + cardH - 27.0f, leftW - 48, 18, 10,
+			dmActionFailed ? FontStyleBold : FontStyleRegular, dmActionFailed ? errorColor : primary);
+	}
+	else if (!dmScanNote.empty()) {
+		TextSingleLine(g, dmScanNote.c_str(), x + 24, y + cardH - 27.0f, leftW - 48, 18, 10,
+			FontStyleRegular, warnColor);
+	}
+
+	// 右侧概况卡
+	const float tx = x + leftW + 16.0f;
+	SoftShadow(g, RectF(tx, y, sideW, cardH), 12, d);
+	FillRound(g, RectF(tx, y, sideW, cardH), 12, C(d, 255, 255, 255, 33, 40, 37));
+	Text(g, L"扫描概况", tx + 22, y + 16, 200, 24, 14, FontStyleBold, titleColor);
+	dmRefreshRect = ToRect(RectF(tx + 18, y + 52, sideW - 36, 38));
+	PaintButton(g, RectF(tx + 18, y + 52, sideW - 36, 38),
+		dmScanRunning ? L"正在扫描…" : L"重新扫描", kDriverRefresh, ButtonStyle::Tonal, 18, -1, !dmScanRunning);
+
+	float sy = y + 108.0f;
+	auto statRow = [&](const wchar_t* label, int value, const Color& valueColor) {
+		wchar_t number[24] = {};
+		swprintf_s(number, L"%d", value);
+		TextSingleLine(g, label, tx + 22, sy + 2, sideW - 84, 18, 11, FontStyleRegular, mutedColor);
+		Text(g, number, tx + sideW - 80, sy, 58, 20, 13, FontStyleBold, valueColor, StringAlignmentFar);
+		sy += 30.0f;
+	};
+	statRow(L"风险（挂载中的过滤驱动）", attached, errorColor);
+	statRow(L"其他第三方签名", third, primary);
+	statRow(L"微软官方签名", ms, mutedColor);
+	statRow(L"可卸载（非微软）", unloadable, titleColor);
+
+	sy += 12.0f;
+	Text(g, L"判定与操作", tx + 22, sy, 200, 22, 12, FontStyleBold, titleColor);
+	sy += 26.0f;
+	static const wchar_t* const kNotes[] = {
+		L"· 风险项 = 正在挂载的过滤驱动",
+		L"  （minifilter / 类过滤 / NDIS / WFP）",
+		L"· 归属看 Authenticode 签名主体",
+		L"  和已确认的电子教室驱动表",
+		L"· 用途按名字特征推测，仅供参考",
+		L"· 卸载 = 停服务 + 禁用(Start=4)",
+		L"  minifilter 先按名卸载；类过滤先",
+		L"  移出 Upper/LowerFilters 引用",
+		L"· Start=0/1 启动驱动、NDIS 网卡绑定",
+		L"  与微软签名项不提供卸载",
+	};
+	for (const wchar_t* line : kNotes) {
+		TextSingleLine(g, line, tx + 22, sy, sideW - 44, 16, 10, FontStyleRegular, mutedColor);
+		sy += 20.0f;
+	}
 }

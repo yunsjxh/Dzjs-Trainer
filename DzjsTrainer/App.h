@@ -97,7 +97,6 @@ private:
 	bool appCustomInjectUnload = false;
 
 	std::wstring fullDriverPath;
-	std::wstring fullAvDriverPath;
 	std::wstring fullHookerPath;
 	// 自定义进程注入：x64 hooks DLL 与 64 位注入助手（内嵌释放）
 	std::wstring fullHooker64Path;

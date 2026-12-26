@@ -11,7 +11,6 @@
 #include <Shlwapi.h>
 #include "DriverSignaturePolicy.h"
 #include "DriverGuard.h"
-#include "AvIntegrated.h"
 #include <winioctl.h>
 #include <sddl.h>
 #include "../DzjsTrainerDriver/IoCtl.h"
@@ -563,14 +562,6 @@ LPCWSTR XGetDriverServiceName()
 	return JTAppGetDriverServiceNameDirect();
 }
 
-// ---------------------------------------------------------------------------
-// AV 内核驱动服务名由 App 侧独立日期算法生成（算法与主驱动不同）。
-// ---------------------------------------------------------------------------
-LPCWSTR XGetAvDriverServiceName()
-{
-	return JTAppGetAvServiceNameDirect();
-}
-
 static BOOL ServiceBinaryPathInsideDirectory(SC_HANDLE service, const std::wstring& directory)
 {
 	std::wstring binaryPath;
@@ -674,14 +665,12 @@ static void XRemoveForeignTrainerDriverServices()
 	ENUM_SERVICE_STATUS_PROCESSW* services =
 		reinterpret_cast<ENUM_SERVICE_STATUS_PROCESSW*>(buffer.data());
 	LPCWSTR currentName = XGetDriverServiceName();
-	LPCWSTR currentAvName = XGetAvDriverServiceName();
 	std::vector<std::wstring> foreignNames;
 	BOOL foreignRunning = FALSE;
 	for (DWORD index = 0; index < serviceCount; ++index) {
 		const wchar_t* name = services[index].lpServiceName;
 		if (name == nullptr || name[0] == L'\0') continue;
 		if (currentName[0] != L'\0' && _wcsicmp(name, currentName) == 0) continue;
-		if (currentAvName[0] != L'\0' && _wcsicmp(name, currentAvName) == 0) continue;
 		SC_HANDLE service = OpenServiceW(serviceManager, name, SERVICE_ALL_ACCESS);
 		if (service == NULL) continue;
 		if (ServiceBinaryPathInsideDirectory(service, directory) && IsTrainerDriverImagePath(service)) {
@@ -704,9 +693,6 @@ static void XRemoveForeignTrainerDriverServices()
 			XCloseDriverHandle();
 		}
 	}
-	// 同理：仍在运行的旧 AV 内核驱动（昨日随机服务名或旧固定名）也需先经
-	// 其设备句柄授权卸载；仅当今名 AV 服务不是运行中的实例时才授权。
-	if (foreignRunning) AvIntegratedArmLegacyDriverForUnload();
 
 	for (size_t index = 0; index < foreignNames.size(); ++index) {
 		SC_HANDLE service = OpenServiceW(
@@ -941,8 +927,7 @@ BOOL MUnLoadKernelDriver(const wchar_t* szSvrName)
 	// and can leave the service name stuck in ERROR_SERVICE_MARKED_FOR_DELETE
 	// while another handle is alive; the next load can safely reuse a stopped
 	// kernel-driver service and update its binary path.
-	if ((szSvrName != nullptr && wcscmp(szSvrName, XGetDriverServiceName()) == 0) ||
-		(szSvrName != nullptr && wcscmp(szSvrName, XGetAvDriverServiceName()) == 0)) {
+	if (szSvrName != nullptr && wcscmp(szSvrName, XGetDriverServiceName()) == 0) {
 		if (stopError == ERROR_SERVICE_MARKED_FOR_DELETE) {
 			currentLogger->LogWarn(L"Driver service %s is already marked for deletion; reboot is required to clear the stale SCM object", szSvrName);
 			SetLastError(stopError);
@@ -1064,6 +1049,96 @@ BeforeLeave:
 	if (bDeleted) bRet = MRegForceDeleteServiceRegkey((LPWSTR)szSvrName);
 
 	return bRet;
+}
+// 极域等服务可能把服务 DACL 收紧到管理员无法停止/删除；补一条完全控制的
+// DACL 再重开（只在 OpenService 返回 ACCESS_DENIED 时走这一步）。
+static bool RelaxDriverServiceDacl(SC_HANDLE service)
+{
+	PSECURITY_DESCRIPTOR sd = NULL;
+	if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+		L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)S:(AU;FA;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;WD)",
+		SDDL_REVISION_1, &sd, NULL) || sd == NULL) {
+		return false;
+	}
+	const BOOL ok = SetServiceObjectSecurity(service, DACL_SECURITY_INFORMATION, sd);
+	LocalFree(sd);
+	return ok != FALSE;
+}
+int MRemoveDriverServiceQuiet(const wchar_t* szSvrName)
+{
+	if (szSvrName == NULL || szSvrName[0] == L'\0') return -1;
+	SC_HANDLE hServiceMgr = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+	if (hServiceMgr == NULL) {
+		const DWORD err = GetLastError();
+		if (currentLogger) currentLogger->LogWarn(L"静默卸载驱动 %s：OpenSCManager 失败 error=%lu", szSvrName, err);
+		return -1;
+	}
+	SC_HANDLE hService = OpenServiceW(hServiceMgr, szSvrName, SERVICE_ALL_ACCESS);
+	if (hService == NULL) {
+		DWORD err = GetLastError();
+		if (err == ERROR_ACCESS_DENIED) {
+			SC_HANDLE hAcl = OpenServiceW(hServiceMgr, szSvrName, READ_CONTROL | WRITE_DAC);
+			if (hAcl != NULL) {
+				const bool relaxed = RelaxDriverServiceDacl(hAcl);
+				CloseServiceHandle(hAcl);
+				if (relaxed) {
+					SetLastError(0);
+					hService = OpenServiceW(hServiceMgr, szSvrName, SERVICE_ALL_ACCESS);
+					err = hService ? ERROR_SUCCESS : GetLastError();
+				}
+			}
+		}
+		if (hService == NULL) {
+			CloseServiceHandle(hServiceMgr);
+			if (err == ERROR_SERVICE_DOES_NOT_EXIST) return 0;
+			if (err == ERROR_SERVICE_MARKED_FOR_DELETE) return 1;
+			if (currentLogger) currentLogger->LogWarn(L"静默卸载驱动 %s：OpenService 失败 error=%lu", szSvrName, err);
+			return -1;
+		}
+	}
+
+	SERVICE_STATUS status = {};
+	bool stopOk = false;
+	const bool queried = QueryServiceStatus(hService, &status) != FALSE;
+	if (queried && status.dwCurrentState == SERVICE_STOPPED) {
+		stopOk = true;
+	}
+	else {
+		SERVICE_STATUS ctrlStatus = {};
+		if (ControlService(hService, SERVICE_CONTROL_STOP, &ctrlStatus)) {
+			for (int i = 0; i < 30; ++i) {
+				SERVICE_STATUS q = {};
+				if (!QueryServiceStatus(hService, &q)) break;
+				if (q.dwCurrentState == SERVICE_STOPPED) { stopOk = true; break; }
+				Sleep(100);
+			}
+		}
+		else {
+			const DWORD stopErr = GetLastError();
+			if (stopErr == ERROR_SERVICE_NOT_ACTIVE) stopOk = true;
+			else if (currentLogger) currentLogger->LogWarn(L"静默卸载驱动 %s：停止失败 error=%lu", szSvrName, stopErr);
+		}
+	}
+
+	bool deleted = DeleteService(hService) != FALSE;
+	DWORD delErr = deleted ? ERROR_SUCCESS : GetLastError();
+	if (!deleted && delErr == ERROR_SERVICE_MARKED_FOR_DELETE) {
+		deleted = true;
+		delErr = ERROR_SUCCESS;
+	}
+	CloseServiceHandle(hService);
+	CloseServiceHandle(hServiceMgr);
+
+	if (!deleted) {
+		if (currentLogger) currentLogger->LogWarn(L"静默卸载驱动 %s：删除服务失败 error=%lu", szSvrName, delErr);
+		return -1;
+	}
+	if (!stopOk) {
+		if (currentLogger) currentLogger->LogWarn(L"静默卸载驱动 %s：服务已安排删除，但本次未能停止（进程占用或内核拒绝）", szSvrName);
+	}
+	MRegForceDeleteServiceRegkey((LPWSTR)szSvrName);
+	if (currentLogger) currentLogger->LogInfo(L"静默卸载驱动 %s：已停止=%d 已删除=1", szSvrName, stopOk ? 1 : 0);
+	return 1;
 }
 //打开驱动
 BOOL XOpenDriver(BOOL startGuard)

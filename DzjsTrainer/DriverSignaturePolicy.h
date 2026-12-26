@@ -1,6 +1,7 @@
-#pragma once
+﻿#pragma once
 
 #include <Windows.h>
+#include <string>
 
 enum DRIVER_TRUST_REASON {
     DRIVER_TRUST_UNTRUSTED = 0,
@@ -20,6 +21,14 @@ BOOL QueryDriverSignature(
     LPCWSTR driverPath,
     LPWSTR publisher,
     DWORD publisherCharacters,
+    LONG* trustStatus);
+
+// 比 QueryDriverSignature 多带回证书指纹，并且验签失败时也尽量把签名主体带回来
+// （驱动管理页要用它判断归属，自签名/证书链不受信的文件也能看到是谁签的）。
+BOOL QueryDriverSignatureDetails(
+    LPCWSTR driverPath,
+    std::wstring* publisher,
+    std::wstring* thumbprint,
     LONG* trustStatus);
 
 BOOL VerifyAllowedDriverSignature(

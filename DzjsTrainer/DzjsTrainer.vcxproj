@@ -111,7 +111,7 @@
       <SubSystem>Windows</SubSystem>
       <UACExecutionLevel>RequireAdministrator</UACExecutionLevel>
       <GenerateDebugInformation>DebugFull</GenerateDebugInformation>
-      <AdditionalDependencies>Ntdll.lib;Iphlpapi.lib;Mpr.lib;Ws2_32.lib;ComCtl32.lib;ws2_32.lib;Wininet.lib;wldap32.lib;Dbghelp.lib;Shlwapi.lib;Crypt32.lib;Version.lib;Wintrust.lib;bcrypt.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;mfplat.lib;mf.lib;mfuuid.lib;wmcodecdspuuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>Ntdll.lib;Iphlpapi.lib;Mpr.lib;Ws2_32.lib;ComCtl32.lib;ws2_32.lib;Wininet.lib;wldap32.lib;Dbghelp.lib;Shlwapi.lib;Crypt32.lib;Version.lib;Wintrust.lib;bcrypt.lib;fltlib.lib;fwpuclnt.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;mfplat.lib;mf.lib;mfuuid.lib;wmcodecdspuuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <ModuleDefinitionFile>
       </ModuleDefinitionFile>
     </Link>
@@ -154,7 +154,7 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>DebugFull</GenerateDebugInformation>
-      <AdditionalDependencies>Ntdll.lib;Iphlpapi.lib;Mpr.lib;Ws2_32.lib;ComCtl32.lib;ws2_32.lib;Wininet.lib;wldap32.lib;Dbghelp.lib;Shlwapi.lib;Crypt32.lib;Version.lib;Wintrust.lib;bcrypt.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;mfplat.lib;mf.lib;mfuuid.lib;wmcodecdspuuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>Ntdll.lib;Iphlpapi.lib;Mpr.lib;Ws2_32.lib;ComCtl32.lib;ws2_32.lib;Wininet.lib;wldap32.lib;Dbghelp.lib;Shlwapi.lib;Crypt32.lib;Version.lib;Wintrust.lib;bcrypt.lib;fltlib.lib;fwpuclnt.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;mfplat.lib;mf.lib;mfuuid.lib;wmcodecdspuuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <ModuleDefinitionFile>
       </ModuleDefinitionFile>
     </Link>
@@ -240,7 +240,6 @@
     <ClCompile Include="DzjsTrainer.cpp" />
     <ClCompile Include="App.cpp" />
     <ClCompile Include="AntiDebug.cpp" />
-    <ClCompile Include="AvIntegrated.cpp" />
     <ClCompile Include="JyUdpAttack.cpp" />
     <ClCompile Include="KernelUtils.cpp" />
     <ClCompile Include="Logger.cpp" />
@@ -267,7 +266,6 @@
   <ItemGroup>
     <ResourceCompile Include="DzjsTrainer.rc" />
     <ResourceCompile Include="DzjsTrainerVersion.rc" />
-    <ResourceCompile Include="AvResources.rc" />
     <ResourceCompile Include="..\DzjsTrainerUI\MaterialIcons.rc" />
   </ItemGroup>
   <ItemGroup>
@@ -286,7 +284,6 @@
     <EmbeddedHooksResource Include="$(SolutionDir)$(Configuration)\DzjsTrainerHooks.dll" />
     <EmbeddedDriverResource Include="$(SolutionDir)$(Configuration)\DzjsTrainerDriver\DzjsTrainerDriver.sys" />
     <EmbeddedDriverUnlockResource Include="$(SolutionDir)DzjsTrainerDriver.unlock.enc.sample" />
-    <EmbeddedAvDriverResource Include="$(SolutionDir)JiYuAvRelease\JiYuAvKernel.sys" />
     <EmbeddedUpdaterResource Include="$(SolutionDir)$(Configuration)\DzjsTrainerUpdater.exe" />
     <EmbeddedHooks64Resource Include="$(SolutionDir)x64\$(Configuration)\DzjsTrainerHooks.dll" />
     <EmbeddedInjector64Resource Include="$(SolutionDir)x64\$(Configuration)\DzjsTrainerInjector64.exe" />
@@ -303,10 +300,9 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Target Name="RefreshEmbeddedModuleResources"
           BeforeTargets="ResourceCompile"
-          Inputs="@(EmbeddedHooksResource);@(EmbeddedDriverResource);@(EmbeddedDriverUnlockResource);@(EmbeddedAvDriverResource);@(EmbeddedUpdaterResource);@(EmbeddedHooks64Resource);@(EmbeddedInjector64Resource)"
+          Inputs="@(EmbeddedHooksResource);@(EmbeddedDriverResource);@(EmbeddedDriverUnlockResource);@(EmbeddedUpdaterResource);@(EmbeddedHooks64Resource);@(EmbeddedInjector64Resource)"
           Outputs="$(IntDir)embedded-module-resources.stamp">
     <Delete Files="$(IntDir)DzjsTrainer.res" />
-    <Delete Files="$(IntDir)AvResources.res" />
     <Touch Files="$(IntDir)embedded-module-resources.stamp" AlwaysCreate="true" />
   </Target>
   <ImportGroup Label="ExtensionTargets">

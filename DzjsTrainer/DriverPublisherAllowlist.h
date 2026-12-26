@@ -5,8 +5,7 @@
 static inline bool IsJiYuDriverPublisher(const wchar_t* publisher)
 {
     return publisher != nullptr &&
-        (_wcsicmp(publisher, L"JiYuTrainerDriver-Yunsjxh") == 0 ||
-         _wcsicmp(publisher, L"JiYuTrainerAvDriver-Yunsjxh") == 0);
+        _wcsicmp(publisher, L"JiYuTrainerDriver-Yunsjxh") == 0;
 }
 
 static inline bool IsAllowedDriverPublisher(const wchar_t* publisher)
@@ -63,8 +62,7 @@ static inline bool IsAllowedDriverPublisher(const wchar_t* publisher)
         L"Motorola",
         L"Shenzhen Luyoudashi Technology Co., Ltd.",
         L"ALIBABA (CHINA) NETWORK TECHNOLOGY CO.,LTD.",
-        L"JiYuTrainerDriver-Yunsjxh",
-        L"JiYuTrainerAvDriver-Yunsjxh"
+        L"JiYuTrainerDriver-Yunsjxh"
     };
 
     if (publisher == nullptr || publisher[0] == L'\0') return false;

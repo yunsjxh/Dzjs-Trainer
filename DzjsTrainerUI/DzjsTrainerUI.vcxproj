@@ -188,8 +188,8 @@
   <ItemGroup>
     <ClInclude Include="BugReportWindow.h" />
     <ClInclude Include="DzjsTrainerUI.h" />
+    <ClInclude Include="DriverManager.h" />
     <ClInclude Include="MainWindow.h" />
-    <ClInclude Include="DriverServiceActions.h" />
     <ClInclude Include="messags.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="stdafx.h" />
@@ -203,8 +203,8 @@
   <ItemGroup>
     <ClCompile Include="BugReportWindow.cpp" />
     <ClCompile Include="DzjsTrainerUI.cpp" />
+    <ClCompile Include="DriverManager.cpp" />
     <ClCompile Include="MainWindow.cpp" />
-	<ClCompile Include="DriverServiceActions.cpp" />
 	<ClCompile Include="TeacherEndpoint\protocol.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
 	<ClCompile Include="TeacherEndpoint\preview_reassembler.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>
 	<ClCompile Include="TeacherEndpoint\image_fix.cpp"><PrecompiledHeader>NotUsing</PrecompiledHeader></ClCompile>

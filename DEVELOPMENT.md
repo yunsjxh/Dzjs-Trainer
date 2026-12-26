@@ -18,7 +18,6 @@
 | `DzjsTrainerHooks/` | 注入到目标进程的兼容层（Win32 / x64 两个配置）。`HookEngine.*` 是引擎，`HookRegistry.cpp` 是钩子表 |
 | `DzjsTrainerUpdater/` | `DzjsTrainerUpdater.vcxproj` 是静态库，`DzjsTrainerUpdaterExe.vcxproj` 是真正去联网的子进程 |
 | `GuardTerminator/` | 兜底结束进程的小工具 |
-| `JiYuAvKernel/`、`JiYuAvCtl/`、`JiYuAvShared/` | 辅助 AV 驱动及其控制端 |
 | `CaptureProbe/` | 抓屏路径验证器，不进解决方案，见下面的「验证工具」 |
 | `tools/` | 驱动签名、令牌生成、发布打包脚本 |
 | `update-server/` | 本地更新服务相关材料；正式服务端的部署与签发材料不随开源源码完整提供 |
@@ -93,9 +92,9 @@ flowchart TD
 - **Boost 只能外部提供。** `DzjsTrainerUI` 的 `TeacherEndpoint/` 用 asio，仓库不含 Boost 本体，通过 `-p:BoostIncludeDir=` 传入；路径不对会在编译前直接报错，不会编到一半才炸。
 - **`MSB6001` 要看完整错误。** 如果内层异常提到重复的 `Path` / `PATH`，换一个干净的开发者终端再试。可用 `[Environment]::GetEnvironmentVariables().Keys | Where-Object { $_ -match '(?i)^path$' }` 检查；其他情况按实际错误排查。
 
-构建顺序（手工分步时）：主驱动 x64、辅助 AV 驱动 → `DzjsTrainerHooks`（两个位数）→ `DzjsTrainerInjector64` → `DzjsTrainerUpdaterExe` → `DzjsTrainerUI` → `DzjsTrainer`。解决方案会处理其中已声明的工程依赖。
+构建顺序（手工分步时）：主驱动 x64 → `DzjsTrainerHooks`（两个位数）→ `DzjsTrainerInjector64` → `DzjsTrainerUpdaterExe` → `DzjsTrainerUI` → `DzjsTrainer`。解决方案会处理其中已声明的工程依赖。
 
-上面的解决方案依赖只覆盖已加入的工程。干净环境仍要先准备 x64 Hooks、独立的 64 位注入助手，以及 `JiYuAvRelease/JiYuAvKernel.sys`，否则主程序内嵌资源不齐。
+上面的解决方案依赖只覆盖已加入的工程。干净环境仍要先准备 x64 Hooks 和独立的 64 位注入助手，否则主程序内嵌资源不齐。
 
 主驱动单独构建时使用 `x64`：
 
@@ -122,7 +121,6 @@ Test-Path "$boostInclude\boost\asio.hpp"
 ```powershell
 $repoRoot = (Get-Location).Path + '\'
 MSBuild.exe DzjsTrainerHooks\DzjsTrainerHooks.vcxproj /t:Build /p:Configuration=Release /p:Platform=x64 "/p:SolutionDir=$repoRoot" /m
-MSBuild.exe JiYuAv.sln /t:Build /p:Configuration=Release /p:Platform=x64 /m
 ```
 
 64 位注入助手的 `build.sh` 包含本机绝对路径。换机器时，可以在 **x64 Native Tools Command Prompt for VS** 中切到仓库根目录，运行下面的 CMD 命令，沿用脚本的编译参数：
@@ -138,7 +136,6 @@ cl.exe /nologo /W3 /O2 /MT /EHsc /utf-8 /DUNICODE /D_UNICODE /DWIN32 /Fe:x64\Rel
 | --- | --- |
 | `x64\Release\DzjsTrainerHooks.dll` | x64 Hooks 工程 |
 | `x64\Release\DzjsTrainerInjector64.exe` | 上面的独立编译命令 |
-| `JiYuAvRelease\JiYuAvKernel.sys` | `JiYuAv.sln` |
 | `Release\TeacherEndpoint\JiYuTeacherGui.exe` | 外部教师端工程（见下） |
 
 `JiYuTeacherGui.exe` 是「网络工具」页里反控用的教师端界面，单独的 Ksword/FLTK 工程，源码不在本仓库。它和其它 BIN 资源一样被编进主程序（`IDR_TEACHER_GUI`），第一次点进去时释放到 `<exe目录>\TeacherEndpoint\`；磁盘上已经有一份就不再覆盖，换新版直接替换那个文件即可。这个文件缺失时 rc 会直接报找不到，和缺驱动、缺 hooks 一个性质。
@@ -176,8 +173,6 @@ MSBuild.exe DzjsTrainer.sln /t:Build /p:Configuration=Release /p:Platform=x86 "/
 IOCTL 号是 `0x800`–`0x80D` 连续一段，全部 `METHOD_BUFFERED`，定义在 `DzjsTrainerDriver/IoCtl.h`，主程序侧走 `KernelUtils.cpp`。加新功能就在这段后面续号，不要重排——用户态和驱动可能不是同一版编译出来的。
 
 `METHOD_BUFFERED` 的请求和响应共用同一块 `SystemBuffer`。处理函数里如果要先 `RtlZeroMemory` 响应，**必须先把请求字段取到局部变量**。心跳踩过这个坑：清零把 `Request->version` / `sequence` 一并抹掉，每次心跳都返回 `STATUS_REVISION_MISMATCH`，客户端 5 秒后停掉心跳，看门狗也跟着关了。
-
-`JiYuAvKernel` 的 `MajorFunction` 要整表填兜底处理函数，再覆盖已实现的三个。I/O 管理器不检查空槽位，`ReadFile` / `WriteFile` 打过来就是空指针调用，直接 bugcheck；主驱动用 `JdrvDispatchUnsupported` 兜底，AV 驱动别漏。
 
 ### 加载与校验
 
@@ -492,7 +487,6 @@ Veyon 是这套表里第一个「只有一半进程该注入」的：`veyon-serv
 
 - `CaptureProbe/`：14 项真实抓屏路径的验证器，输出 REPL / SOLID / PASS / CLEAN。**必须注入探针进程跑才有意义**，在别的进程里跑等于没测。它故意不按钩子的覆盖表挑路径，避免「表里有的都过、表里漏的都漏」。虚拟机或远程桌面里 DXGI 那几项失败是环境没有 Desktop Duplication，不是漏画面。
 - `DriverPublisherTests/`：发布者判定与 pin 的用例。
-- `JiYuAvPatternTests/`：AV 规则匹配的用例。
 - `EduProductsTests/`：产品表的用例。改 `EduProducts.h` 之后跑一遍，`MSBuild EduProductsTests\EduProductsTests.vcxproj /p:Configuration=Release /p:Platform=Win32`，退出码 0 才算过。它盯的是三件事：路径特征的大小写、同名 exe 在别处不该命中、以及「路径特征是 exe 名子串」这种把判据写废的情况（`veyon` 配 `veyon-worker.exe` 就是，路径里一定含文件名，等于恒真）。
 
 ## 发布构建

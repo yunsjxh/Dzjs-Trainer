@@ -370,6 +370,8 @@ private:
 	std::atomic<bool> _bgActive{ false };
 	ULONGLONG _bgNextReset = 0;
 	ULONGLONG _bgNextCk = 0;
+	ULONGLONG _bgNextNetUnblock = 0;   // 周期重查 TDNetFilter 是否被极域重新装回
+	int _lastNetUnblockCode = 1;       // 上次解除结果，避免反复写同一条日志
 	// 界面读用的快照（_snapMutex 保护；只做拷贝/读取，不在锁里做任何系统调用）。
 	struct SharedSnapshot {
 		std::wstring customInjectedList;
@@ -441,6 +443,8 @@ private:
 	bool ClearStaleHookModule(DWORD pid, LPCWSTR dllPath);
 	bool UnLoadAllVirus();
 	bool UnLoadNetFilterDriver();
+	// 打开即解除：停删 TDNetFilter + 复位 USB/可移动存储与常见系统限制策略
+	void AutoUnlockRestrictions();
 	bool UnLoadJiYuProtectDriver();
 
 	/*Window resolver*/

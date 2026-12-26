@@ -179,9 +179,6 @@
     <ClCompile Include="DriverSignaturePolicy.cpp">
       <Filter>源文件\Utils</Filter>
     </ClCompile>
-    <ClCompile Include="AvIntegrated.cpp">
-      <Filter>源文件\Utils</Filter>
-    </ClCompile>
     <ClCompile Include="RegHlp.cpp">
       <Filter>源文件\Utils</Filter>
     </ClCompile>

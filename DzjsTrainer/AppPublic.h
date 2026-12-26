@@ -20,7 +20,6 @@ extern unsigned g_sspiEarlyNegotiate;
 #define PART_LOG 1
 #define PART_HOOKER 3
 #define PART_DRIVER 4
-#define PART_AV_DRIVER 5
 // 「进程注入」：64 位目标进程要用 x64 版 hooks DLL + 64 位注入助手，
 // 两者都作为 BIN 资源内嵌，运行时释放到主程序同目录。
 #define PART_HOOKER64 6
@@ -135,12 +134,10 @@ extern "C" LPVOID JTAppRunOperationDirect(AppOperation op);
 extern "C" BOOL JTAppRequestRepositoryCleanupDirect();
 // Direct accessors used by the separately-built UI library. These avoid
 // depending on JTApp's virtual-table layout across library rebuilds.
-extern "C" LPCWSTR JTAppGetAvDriverPathDirect();
 extern "C" LPCWSTR JTAppGetIniPathDirect();
 extern "C" LPCWSTR JTAppGetCurrentDirDirect();
 extern "C" LPCWSTR JTAppGetSourceInstallerPathDirect();
 extern "C" LPCWSTR JTAppGetDriverServiceNameDirect();
-extern "C" LPCWSTR JTAppGetAvServiceNameDirect();
 
 // 教师端反控界面（JiYuTeacherGui.exe）内嵌在 exe 的 BIN 资源里，第一次用到时
 // 释放到 <exe目录>\TeacherEndpoint\。磁盘上已经有一份就原样返回，不覆盖。

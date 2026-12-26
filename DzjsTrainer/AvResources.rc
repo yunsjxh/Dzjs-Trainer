@@ -1,3 +1,0 @@
-#include "Resource.h"
-
-IDR_AV_DRIVER BIN "..\\JiYuAvRelease\\JiYuAvKernel.sys"

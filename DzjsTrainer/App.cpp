@@ -15,7 +15,6 @@
 #include "RepositoryCleanup.h"
 #include "RegHlp.h"
 #include "TxtUtils.h"
-#include "AvIntegrated.h"
 #include "../WindowCaptureProtection.h"
 
 #include <Shlwapi.h>
@@ -81,12 +80,6 @@ extern "C" TrainerWorker* JTAppGetTrainerWorkerDirect()
 {
 	auto app = static_cast<JTAppInternal*>(currentApp);
 	return app ? app->JTAppInternal::GetTrainerWorker() : nullptr;
-}
-
-extern "C" LPCWSTR JTAppGetAvDriverPathDirect()
-{
-	auto app = static_cast<JTAppInternal*>(currentApp);
-	return app ? app->JTAppInternal::GetPartFullPath(PART_AV_DRIVER) : nullptr;
 }
 
 // The UI used to rebuild the ini path itself and hard-coded the file name, which
@@ -483,81 +476,6 @@ std::wstring GenerateDateBasedServiceName()
 	return std::wstring(generated, 10);
 }
 
-// ---------------------------------------------------------------------------
-// AV 内核驱动命名：与主驱动不同的算法（防止同一命名特征同时命中两个驱动）。
-// 文件名：Jenkins one-at-a-time 混合日期 + splitmix32 展开，9 字符纯字母。
-// 服务名：wang hash 混合日期（打包顺序与主驱动不同）+ xorshift64* 展开，
-// 11 字符全字母数字。四种名字长度各异（8/9/10/11），天然互不冲突。
-// 同样按本地日期稳定生成、跨天切换，遗留服务由 DriverLoader 清扫回收。
-// ---------------------------------------------------------------------------
-const wchar_t kAvFileNameAlphabet[] = L"abcdefghjkmnpqrstuvwxyz";
-const wchar_t kAvServiceNameAlphabet[] = L"abcdefghijklmnopqrstuvwxyz0123456789";
-
-std::wstring GenerateDateBasedAvFileName()
-{
-	SYSTEMTIME localTime = {};
-	GetLocalTime(&localTime);
-	ULONG hash = 0x9E3779B9UL;
-	const BYTE dateBytes[] = {
-		static_cast<BYTE>(localTime.wYear & 0xFFU),
-		static_cast<BYTE>((localTime.wYear >> 8) & 0xFFU),
-		static_cast<BYTE>(localTime.wMonth & 0xFFU),
-		static_cast<BYTE>(localTime.wDay & 0xFFU),
-		0x41, 0x56
-	};
-	for (BYTE value : dateBytes) {
-		hash += value;
-		hash += hash << 10;
-		hash ^= hash >> 6;
-	}
-	hash += hash << 3;
-	hash ^= hash >> 11;
-	hash += hash << 15;
-
-	wchar_t generated[10] = {};
-	ULONG state = hash;
-	for (size_t index = 0; index < 9; ++index) {
-		state += 0x9E3779B9UL;
-		ULONG mixed = state;
-		mixed ^= mixed >> 16;
-		mixed *= 0x85EBCA6BUL;
-		mixed ^= mixed >> 13;
-		mixed *= 0xC2B2AE35UL;
-		mixed ^= mixed >> 16;
-		generated[index] = kAvFileNameAlphabet[
-			mixed % (_countof(kAvFileNameAlphabet) - 1)];
-	}
-	return std::wstring(generated, 9);
-}
-
-std::wstring GenerateDateBasedAvServiceName()
-{
-	SYSTEMTIME localTime = {};
-	GetLocalTime(&localTime);
-	ULONG key = (static_cast<ULONG>(localTime.wDay) << 24) |
-		(static_cast<ULONG>(localTime.wMonth) << 12) |
-		static_cast<ULONG>(localTime.wYear & 0x0FFFU);
-	key ^= 0xA5A5F00DUL;
-	key = ~key + (key << 15);
-	key ^= key >> 12;
-	key += key << 2;
-	key ^= key >> 4;
-	key *= 2057UL;
-	key ^= key >> 16;
-
-	wchar_t generated[12] = {};
-	unsigned long long state =
-		(static_cast<unsigned long long>(key) << 32) ^ 0x6A09E667F3BCC909ULL;
-	for (size_t index = 0; index < 11; ++index) {
-		state ^= state >> 12;
-		state ^= state << 25;
-		state ^= state >> 27;
-		generated[index] = kAvServiceNameAlphabet[static_cast<ULONG>(
-			(state * 0x2545F4914F6CDD1DULL) >> 32) % (_countof(kAvServiceNameAlphabet) - 1)];
-	}
-	return std::wstring(generated, 11);
-}
-
 std::wstring g_driverServiceName;
 std::wstring g_avDriverServiceName;
 }
@@ -567,13 +485,6 @@ extern "C" LPCWSTR JTAppGetDriverServiceNameDirect()
 	if (g_driverServiceName.empty())
 		g_driverServiceName = GenerateDateBasedServiceName();
 	return g_driverServiceName.c_str();
-}
-
-extern "C" LPCWSTR JTAppGetAvServiceNameDirect()
-{
-	if (g_avDriverServiceName.empty())
-		g_avDriverServiceName = GenerateDateBasedAvServiceName();
-	return g_avDriverServiceName.c_str();
 }
 
 JTAppInternal::JTAppInternal(HINSTANCE hInstance)
@@ -615,37 +526,7 @@ bool JTAppInternal::PrepareAndStartProtectionEarly()
 	LoadDriver();
 	if (!XDriverLoaded()) return false;
 
-	// The AV driver used to be staged and loaded after installation, leaving a
-	// startup window where only the primary driver was active. Prepare a missing
-	// image here and load the AV service before any worker or UI is created.
-	if (!ResourceMatchesFile(hInstance, MAKEINTRESOURCE(IDR_AV_DRIVER), L"BIN", fullAvDriverPath.c_str())) {
-		if (Path::Exists(fullAvDriverPath)) {
-			// A different existing image may still be mapped by a prior service.
-			// Leave replacement to CheckAndInstall instead of overwriting it early.
-			appLogger->LogWarn(L"启动前 AV 驱动镜像与资源不一致，延后至安装阶段处理：%s", fullAvDriverPath.c_str());
-		}
-		else {
-			std::wstring stagedAvPath = fullAvDriverPath + L".new";
-			DeleteFileW(stagedAvPath.c_str());
-			if (InstallResFile(hInstance, MAKEINTRESOURCE(IDR_AV_DRIVER), L"BIN", stagedAvPath.c_str()) != ExtractSuccess ||
-				!MoveFileExW(stagedAvPath.c_str(), fullAvDriverPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-				appLogger->LogWarn(L"启动前释放 AV 内核驱动失败：%s (%d)", fullAvDriverPath.c_str(), GetLastError());
-				DeleteFileW(stagedAvPath.c_str());
-				return false;
-			}
-			appLogger->LogInfo(L"启动前已释放 AV 内核驱动：%s", fullAvDriverPath.c_str());
-		}
-	}
-
-	if (!Path::Exists(fullAvDriverPath)) {
-		appLogger->LogWarn(L"启动前未找到 AV 内核驱动镜像：%s", fullAvDriverPath.c_str());
-		return false;
-	}
-	if (!AvIntegratedEnsureLoaded(fullAvDriverPath.c_str())) {
-		appLogger->LogWarn(L"启动前 AV 内核保护未建立，稍后安装流程将再次尝试");
-		return false;
-	}
-	appLogger->LogInfo(L"启动前内核保护已建立：主驱动和 AV 驱动均已就绪");
+	appLogger->LogInfo(L"启动前内核保护已建立：主驱动已就绪");
 	return true;
 }
 
@@ -885,48 +766,8 @@ int JTAppInternal::CheckAndInstall()
 			}
 		}
 	}
-	if (SysHlp::Is64BitOS()) {
-		const bool avDriverMatches = ResourceMatchesFile(
-			hInstance, MAKEINTRESOURCE(IDR_AV_DRIVER), L"BIN", fullAvDriverPath.c_str());
-		bool avReplacementAllowed = true;
-		if (!avDriverMatches && Path::Exists(fullAvDriverPath)) {
-			if (!AvIntegratedPrepareForReplacement()) {
-				avReplacementAllowed = false;
-				appLogger->LogWarn(
-					L"检测到旧版 AV 内核驱动，但旧 AV 服务未能授权卸载；保留现有文件，错误码=%lu",
-					GetLastError());
-			}
-			else {
-				// The SCM service and the image are separate objects. The service
-				// can be stopped/deleted while CREATE_NEW below still sees the old
-				// image, so remove the stale file before extracting the resource.
-				for (int attempt = 0; attempt < 20 && Path::Exists(fullAvDriverPath); ++attempt) {
-					if (DeleteFileW(fullAvDriverPath.c_str())) break;
-					Sleep(100);
-				}
-				if (Path::Exists(fullAvDriverPath)) {
-					avReplacementAllowed = false;
-					appLogger->LogWarn(L"旧版 AV 内核驱动已卸载但文件仍被占用，无法替换，错误码=%lu", GetLastError());
-				}
-			}
-		}
-		if (avReplacementAllowed &&
-			!ResourceMatchesFile(hInstance, MAKEINTRESOURCE(IDR_AV_DRIVER), L"BIN", fullAvDriverPath.c_str()) &&
-			InstallResFile(hInstance, MAKEINTRESOURCE(IDR_AV_DRIVER), L"BIN", fullAvDriverPath.c_str()) != EXTRACT_RES::ExtractSuccess) {
-			appLogger->LogWarn(L"无法同步内嵌 AV 内核驱动，AV 内核功能未启用");
-		}
-		// 清理旧版固定文件名 AV 驱动残留（对应服务已由 DriverLoader 清扫）。
-		{
-			std::wstring legacyAvDriverPath = fullDir + L"\\JiYuAvKernel.sys";
-			if (_wcsicmp(legacyAvDriverPath.c_str(), fullAvDriverPath.c_str()) != 0 &&
-				Path::Exists(legacyAvDriverPath) &&
-				!DeleteFileW(legacyAvDriverPath.c_str()))
-				appLogger->LogWarn(L"旧版 AV 驱动文件暂时无法删除（可能仍被遗留服务占用）：%s (%d)", PRINT_LAST_ERROR_STR);
-		}
-	}
 
 	}
-
 	//更新器
 	if (appIsInstaller) {
 		//须更新主exe
@@ -968,12 +809,6 @@ void JTAppInternal::UnInstall()
 			std::wstring legacyDriverPath = fullDir + legacyName;
 			if (Path::Exists(legacyDriverPath)) DeleteFileW(legacyDriverPath.c_str());
 		}
-	}
-	if (Path::Exists(fullAvDriverPath)) DeleteFile(fullAvDriverPath.c_str());
-	{
-		// 旧版固定文件名 AV 驱动残留
-		std::wstring legacyAvDriverPath = fullDir + L"\\JiYuAvKernel.sys";
-		if (Path::Exists(legacyAvDriverPath)) DeleteFileW(legacyAvDriverPath.c_str());
 	}
 	// 日志、注入端日志、崩溃转储与报告都在 logs 里，卸载时整目录清掉。
 	if (!fullLogDir.empty()) {
@@ -1253,9 +1088,6 @@ int JTAppInternal::RunInternal()
 	// Retry only when the early protection stage was skipped or failed.
 	if (!XDriverLoaded())
 		LoadDriver();
-	if (SysHlp::Is64BitOS() && !AvIntegratedIsLoaded() && Path::Exists(fullAvDriverPath))
-		AvIntegratedEnsureLoaded(fullAvDriverPath.c_str());
-
 	appWorker = new TrainerWorkerInternal();
 	// 命令行自定义注入：资源已释放、worker 已创建，直接执行一次后继续正常启动。
 	if (!appCustomInjectTarget.empty() && appWorker) {
@@ -1473,9 +1305,6 @@ void JTAppInternal::ExitClear()
 		if (appLogger) appLogger->LogInfo(L"ExitClear: primary driver handle closed");
 		//XUnLoadDriver();
 	}
-	if (appLogger) appLogger->LogInfo(L"ExitClear: closing AV driver handle");
-	AvIntegratedClose();
-	if (appLogger) appLogger->LogInfo(L"ExitClear: AV driver handle closed");
 	if (appArgList) {
 		LocalFree(appArgList);
 		appArgList = nullptr;
@@ -1511,8 +1340,6 @@ LPCWSTR JTAppInternal::GetPartFullPath(int partId)
 		return fullInjector64Path.c_str();
 	if (partId == PART_DRIVER)
 		return fullDriverPath.c_str();
-	if (partId == PART_AV_DRIVER)
-		return fullAvDriverPath.c_str();
 	if (partId == PART_LOG) {
 		// 日期可能已经翻过去了，报给调用方之前重算一次。
 		fullLogPath = BuildDailyLogPath(fullLogDir);
@@ -1602,9 +1429,6 @@ void JTAppInternal::MergePathString()
 	// 文件名即服务名，DriverLoader 按此派生；名称按本地日期稳定生成。
 	const std::wstring driverBaseName = GenerateDateBasedDriverName();
 	fullDriverPath = fullDir + L"\\" + driverBaseName + L".sys";
-	// AV 驱动同样按日期随机化（算法与主驱动不同）；服务名独立生成，
-	// 见 GenerateDateBasedAvServiceName / XGetAvDriverServiceName。
-	fullAvDriverPath = fullDir + L"\\" + GenerateDateBasedAvFileName() + L".sys";
 	fullHookerPath = fullDir + L"\\DzjsTrainerHooks.dll";
 	// 自定义进程注入：64 位目标用同目录下的 x64 hooks DLL 与 64 位助手
 	fullHooker64Path = fullDir + L"\\DzjsTrainerHooks64.dll";
