@@ -254,11 +254,35 @@ static const wchar_t* const kWeeBackColdServices[] = {
 	L" eClass Client Service", L"eClass Client Service"
 };
 
+// 矩联电子教室（MatrixClass，开源）：默认装在 C:\Program Files\MatrixClass\Student，
+// 进程名 matrixclass-student.exe，名字本身够独特，按名字兜底也安全。
+//
+// 同一 exe 有两个进程：
+//   * MatrixClassStudent 服务（"matrixclass-student.exe" -service run，SYSTEM）
+//     负责在用户会话拉起客户端，客户端退出后按 2/4/8/16 秒退避重启 —— 是守护，
+//     服务名已知；
+//   * 用户会话里的客户端（同 exe）负责课堂交互与抓屏，抓屏先走 DXGI 桌面复制，
+//     失败才退回 GDI BitBlt，所以 DxgiCapture 默认对它打开改写（见 DxgiCapture.cpp）。
+// 卸载登记：DisplayName「矩联电子教室 MatrixClass 学生端」、Publisher「矩联电子教室 MatrixClass」。
+static const EduProcessRule kMatrixClassRules[] = {
+	{ L"matrixclass-student.exe", L"\\MatrixClass\\" },
+	{ L"matrixclass-student.exe", nullptr, nullptr },   // 这个名字本身够独特
+};
+static const EduGuardRule kMatrixClassGuards[] = {
+	{ L"matrixclass-student.exe", L"MatrixClassStudent", true },
+};
+static const wchar_t* const kMatrixClassColdKeys[] = { L"matrixclass", L"矩联电子教室" };
+static const wchar_t* const kMatrixClassColdServices[] = { L"MatrixClassStudent" };
+static const EduColdHint kMatrixClassCold = {
+	kMatrixClassColdKeys, _countof(kMatrixClassColdKeys),
+	kMatrixClassColdServices, _countof(kMatrixClassColdServices), L"matrixclass-student.exe" };
+
 // 冷识别特征（安装态）。关键词取自诊断脚本的稳定厂商特征：
 //   伽卡他卡 gakataka / 中文目录 / GateFace；服务 Smsvc、GakaTakaService
 //   红蜘蛛 3000soft / Red Spider / 红蜘蛛；服务名是待验证项，命中算加分不算确认
 //   联想传奇 Parasaga / cyberclass / 联想传奇；服务 SECService
 //   Veyon veyon；服务 VeyonService；发布者 Veyon Solutions
+//   矩联电子教室 MatrixClass / 矩联电子教室；服务 MatrixClassStudent
 static const wchar_t* const kGakatakaColdKeys[] = { L"gakataka", L"伽卡他卡", L"咖卡他卡", L"gateface" };
 static const wchar_t* const kGakatakaColdServices[] = { L"Smsvc", L"GakaTakaService" };
 static const EduColdHint kGakatakaCold = {
@@ -293,6 +317,7 @@ static const EduProduct kEduProducts[] = {
 	{ L"联想传奇", kParasagaRules,  _countof(kParasagaRules),  kParasagaGuards,  _countof(kParasagaGuards),  &kParasagaCold },
 	{ L"Veyon",    kVeyonRules,     _countof(kVeyonRules),     kVeyonGuards,     _countof(kVeyonGuards),     &kVeyonCold },
 	{ L"WeeBack",  kWeeBackRules,   _countof(kWeeBackRules),   kWeeBackGuards,   _countof(kWeeBackGuards),   &kWeeBackCold },
+	{ L"矩联电子教室", kMatrixClassRules, _countof(kMatrixClassRules), kMatrixClassGuards, _countof(kMatrixClassGuards), &kMatrixClassCold },
 };
 
 static const int kEduProductCount = _countof(kEduProducts);

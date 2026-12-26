@@ -42,6 +42,9 @@ HANDLE g_shareThread = nullptr;
 // 的 DXGI 桌面复制（IDXGIOutputDuplication），GDI 截屏钩子碰不到；worker 同属
 // Veyon 也按 2 处理。WeeBack 的 scrsender.exe 同样同时有 GDI 与 DXGI 两条采集
 // 路径（CDxgiDesktopCapture / CGdiDesktopCapture），默认也按 2 处理。
+// 矩联电子教室（MatrixClass）的学生端 matrixclass-student.exe 同样先走 DXGI
+// 桌面复制、失败才退回 GDI BitBlt（internal/media/capture_windows.go），
+// 默认也按 2 处理。
 // ini 里显式写了 DxgiRewrite 时仍以 ini 为准。
 int g_rewrite = 0;
 bool g_rewritePixels = false;
@@ -55,7 +58,8 @@ static bool VHostDefaultsDxgiRewrite()
 	base = base ? base + 1 : path;
 	return _wcsicmp(base, L"veyon-server.exe") == 0
 		|| _wcsicmp(base, L"veyon-worker.exe") == 0
-		|| _wcsicmp(base, L"scrsender.exe") == 0;
+		|| _wcsicmp(base, L"scrsender.exe") == 0
+		|| _wcsicmp(base, L"matrixclass-student.exe") == 0;
 }
 
 typedef HRESULT (STDMETHODCALLTYPE *fnDuplicateOutput)(IDXGIOutput1*, IUnknown*, IDXGIOutputDuplication**);

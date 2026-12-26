@@ -91,6 +91,12 @@ void TestMatchCases()
 		{ L"scrsender.exe", L"C:\\Program Files\\Other\\scrsender.exe", nullptr },
 		{ L"lock_screen.exe", L"C:\\Program Files\\Other\\lock_screen.exe", nullptr },
 		{ L"TimerExitWindows.exe", L"C:\\Program Files\\Other\\TimerExitWindows.exe", nullptr },
+		// 矩联电子教室（MatrixClass）：服务进程与用户会话客户端同名，路径和名字都认。
+		{ L"matrixclass-student.exe", L"C:\\Program Files\\MatrixClass\\Student\\matrixclass-student.exe", L"矩联电子教室" },
+		{ L"MATRIXCLASS-STUDENT.EXE", L"c:\\program files\\matrixclass\\student\\matrixclass-student.exe", L"矩联电子教室" },
+		{ L"matrixclass-student.exe", L"C:\\Users\\Public\\tools\\matrixclass-student.exe", L"矩联电子教室" },
+		// 教师端不是学生机宿主，不认。
+		{ L"matrixclass-teacher.exe", L"C:\\Program Files\\MatrixClass\\Teacher\\matrixclass-teacher.exe", nullptr },
 		// 极域不在产品表里，走自己那条线。
 		{ L"StudentMain.exe", L"C:\\Program Files\\JiYu\\StudentMain.exe",      nullptr },
 		{ L"notepad.exe",  L"C:\\Windows\\notepad.exe",                         nullptr },
@@ -218,6 +224,22 @@ void TestWeebackCold()
 	Expect(!EduColdServiceMatch(L"VeyonService", cold), L"WeeBack cold match hit VeyonService");
 }
 
+// 矩联电子教室的冷识别特征：卸载登记与服务名。
+void TestMatrixClassCold()
+{
+	const EduProduct* product = nullptr;
+	for (int i = 0; i < kEduProductCount; ++i)
+		if (wcscmp(kEduProducts[i].name, L"矩联电子教室") == 0) product = &kEduProducts[i];
+	Expect(product != nullptr, L"MatrixClass product missing");
+	if (!product || !product->cold) return;
+	const EduColdHint* cold = product->cold;
+
+	Expect(EduColdKeywordMatch(L"矩联电子教室 MatrixClass 学生端", cold), L"MatrixClass display name not matched");
+	Expect(EduColdKeywordMatch(L"C:\\Program Files\\MatrixClass\\Student\\matrixclass-student.exe", cold), L"MatrixClass install path not matched");
+	Expect(EduColdServiceMatch(L"MatrixClassStudent", cold), L"MatrixClass service name not matched");
+	Expect(!EduColdServiceMatch(L"VeyonService", cold), L"MatrixClass cold match hit VeyonService");
+}
+
 } // namespace
 
 int main()
@@ -227,6 +249,7 @@ int main()
 	TestNameOnlyRulesAreUnique();
 	TestAssistantKillRules();
 	TestWeebackCold();
+	TestMatrixClassCold();
 	if (failures == 0) {
 		std::wprintf(L"\nall pairs passed\n");
 		return 0;
