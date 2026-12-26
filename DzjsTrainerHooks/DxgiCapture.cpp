@@ -36,31 +36,12 @@ HANDLE g_retryThread = nullptr;
 HANDLE g_shareThread = nullptr;
 
 // [JTSettings] DxgiRewrite：0 = 完全不装，1 = 装钩子只记日志，2 = 装钩子并改写像素。
-// 通用默认 0 是刻意的：改的是宿主的 D3D11 设备上下文，在没确认目标机真走 DXGI 之前，
-// 连槽都不要打 —— 打错了是宿主采集失效，不是我们自己出问题。
-// Veyon 例外：veyon-server.exe 用内置 UltraVNC 的服务端，抓屏走 ddengine64.dll
-// 的 DXGI 桌面复制（IDXGIOutputDuplication），GDI 截屏钩子碰不到；worker 同属
-// Veyon 也按 2 处理。WeeBack 的 scrsender.exe 同样同时有 GDI 与 DXGI 两条采集
-// 路径（CDxgiDesktopCapture / CGdiDesktopCapture），默认也按 2 处理。
-// 矩联电子教室（MatrixClass）的学生端 matrixclass-student.exe 同样先走 DXGI
-// 桌面复制、失败才退回 GDI BitBlt（internal/media/capture_windows.go），
-// 默认也按 2 处理。
-// ini 里显式写了 DxgiRewrite 时仍以 ini 为准。
+// 默认 2：所有被注入的宿主一视同仁，不再按进程名白名单开——抓屏走
+// IDXGIOutputDuplication 的宿主（Veyon 的 ddengine64、WeeBack 的 scrsender、
+// 矩联的 matrixclass-student 等）GDI 截屏钩子碰不到，漏一个就整路失效。
+// ini 里显式写了 DxgiRewrite 时仍以 ini 为准（排查时可写 0/1）。
 int g_rewrite = 0;
 bool g_rewritePixels = false;
-
-static bool VHostDefaultsDxgiRewrite()
-{
-	WCHAR path[MAX_PATH] = {};
-	const DWORD n = GetModuleFileNameW(nullptr, path, _countof(path));
-	if (n == 0 || n >= _countof(path)) return false;
-	const WCHAR* base = wcsrchr(path, L'\\');
-	base = base ? base + 1 : path;
-	return _wcsicmp(base, L"veyon-server.exe") == 0
-		|| _wcsicmp(base, L"veyon-worker.exe") == 0
-		|| _wcsicmp(base, L"scrsender.exe") == 0
-		|| _wcsicmp(base, L"matrixclass-student.exe") == 0;
-}
 
 typedef HRESULT (STDMETHODCALLTYPE *fnDuplicateOutput)(IDXGIOutput1*, IUnknown*, IDXGIOutputDuplication**);
 typedef HRESULT (STDMETHODCALLTYPE *fnDuplicateOutput1)(IDXGIOutput5*, IUnknown*, UINT, const DXGI_FORMAT*, IDXGIOutputDuplication**);
@@ -648,7 +629,7 @@ bool VDxgiCaptureStart()
 
 	WCHAR w[16] = {};
 	GetPrivateProfileStringW(L"JTSettings", L"DxgiRewrite",
-		VHostDefaultsDxgiRewrite() ? L"2" : L"0", w, 16, mainIniPath);
+		L"2", w, 16, mainIniPath);
 	const int mode = (w[0] >= L'0' && w[0] <= L'9') ? (int)(w[0] - L'0') : 0;
 	g_rewrite = (mode >= 1 && mode <= 2) ? mode : (mode > 2 ? 2 : 0);
 	g_rewritePixels = (g_rewrite == 2);

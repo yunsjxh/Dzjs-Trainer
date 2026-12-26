@@ -210,7 +210,7 @@ static const EduGuardRule kVeyonGuards[] = {
 //   * lock_screen.exe —— 锁屏与键鼠封锁；
 //   * TimerExitWindows.exe —— 关机/重启倒计时。
 // 这些后起的子进程只在教师端下发命令时才会出现，全部登记为宿主，
-// 由主程序扫描接管（见 DxgiCapture 对 scrsender 的默认改写）。
+// 由主程序扫描接管（DxgiCapture 的默认改写对所有被注入宿主都开）。
 // 进程名带 -ec 后缀的按名字兜底；scrsender / lock_screen / TimerExitWindows
 // 这类通用名只认安装目录或同目录伴生，避免给无关程序装钩子。
 static const EduProcessRule kWeeBackRules[] = {
@@ -262,7 +262,7 @@ static const wchar_t* const kWeeBackColdServices[] = {
 //     负责在用户会话拉起客户端，客户端退出后按 2/4/8/16 秒退避重启 —— 是守护，
 //     服务名已知；
 //   * 用户会话里的客户端（同 exe）负责课堂交互与抓屏，抓屏先走 DXGI 桌面复制，
-//     失败才退回 GDI BitBlt，所以 DxgiCapture 默认对它打开改写（见 DxgiCapture.cpp）。
+//     失败才退回 GDI BitBlt；DxgiCapture 的 DXGI 改写默认对所有宿主开启。
 // 卸载登记：DisplayName「矩联电子教室 MatrixClass 学生端」、Publisher「矩联电子教室 MatrixClass」。
 static const EduProcessRule kMatrixClassRules[] = {
 	{ L"matrixclass-student.exe", L"\\MatrixClass\\" },
