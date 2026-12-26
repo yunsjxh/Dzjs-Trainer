@@ -1,10 +1,24 @@
+<div align="center">
+
+<img src="DzjsTrainerLogo256.png" width="96" alt="Dzjs Trainer">
+
 # Dzjs Trainer
 
-Dzjs Trainer 是一个 Windows 电子教室工具，基于 JiYu Trainer 继续开发。它可以把全屏广播变成可拖动的小窗口，调整屏幕查看和远程控制策略，替换抓屏画面，修复部分系统入口限制，并记录运行状态，方便排查问题。
+**Windows 电子教室工具 · 广播窗口化 · 系统修复 · x86 主程序 + x64 驱动**
 
-本文对应版本：**v1.0.8.1**。最新发布版本以 Releases 为准。
+**当前版本：v1.0.8.2**
 
-[下载发布版](https://github.com/yunsjxh/Dzjs-Trainer/releases) · [更新记录](CHANGELOG.md) · [开发者说明](DEVELOPMENT.md) · [问题反馈](https://github.com/yunsjxh/Dzjs-Trainer/issues) · [QQ 交流群](https://qm.qq.com/q/b4NiN7OUNy)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](#许可证)
+[![Release](https://img.shields.io/github/v/release/yunsjxh/Dzjs-Trainer?style=flat-square&color=green)](https://github.com/yunsjxh/Dzjs-Trainer/releases/latest)
+[![Stars](https://img.shields.io/github/stars/yunsjxh/Dzjs-Trainer?style=flat-square&color=yellow)](https://github.com/yunsjxh/Dzjs-Trainer/stargazers)
+
+[下载最新版](https://github.com/yunsjxh/Dzjs-Trainer/releases/latest) · [开始使用](#开始使用) · [功能](#功能) · [课堂广播](#课堂广播) · [常见问题](#常见问题) · [开发者说明](DEVELOPMENT.md) · [更新记录](CHANGELOG.md) · [问题反馈](https://github.com/yunsjxh/Dzjs-Trainer/issues)
+
+</div>
+
+---
+
+Dzjs Trainer 是一个 Windows 电子教室工具，基于 JiYu Trainer 继续开发。它可以把全屏广播变成可拖动的小窗口，调整屏幕查看和远程控制策略，替换抓屏画面，修复部分系统入口限制，并记录运行状态，方便排查问题。最新发布版本以 Releases 为准。
 
 ## 怎么读这份文档
 
@@ -267,3 +281,7 @@ WindowedPercent=70
 ## 许可证
 
 本项目采用 [GPL-3.0](LICENSE)（GNU General Public License v3.0）许可。可以自由使用、修改和分发，分发修改版或衍生作品时须同样以 GPL-3.0 开源并保留版权声明。上游 JiYu Trainer 的 MIT 许可与版权仍归原作者快乐的梦鱼所有。
+
+---
+
+![界面预览](https://dzjstrainer.xn--9kq396ceqaq4si9m.cn/assets/overview-dark.png)
