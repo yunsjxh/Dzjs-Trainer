@@ -599,6 +599,7 @@ private:
 	std::vector<DmItem> dmItems;
 	bool dmHasResult = false;
 	bool dmScanRunning = false;
+	bool dmUnloadRunning = false;
 	std::wstring dmScanNote;
 	unsigned long long dmScanMs = 0;
 	std::wstring dmActionStatus;
@@ -616,6 +617,7 @@ private:
 	void FinishDriverScan(DmScanResult* result);
 	void ScrollDrivers(int notches);
 	void UnloadDriverAt(int driverIndex);
+	void FinishDriverUnload(DmUnloadResult* result);
 	void OpenFeedbackDialog();
 	void CloseFeedbackDialog();
 	void EnsureFeedbackEdits();

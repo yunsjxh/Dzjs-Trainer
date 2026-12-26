@@ -17,6 +17,8 @@
 
 #include <fltUser.h>
 #include <fwpmu.h>
+#include <objbase.h>
+#include <netcfgx.h>
 #include <algorithm>
 #include <cwctype>
 #include <initializer_list>
@@ -311,7 +313,8 @@ void QueryClassFilters(std::unordered_map<std::wstring, std::vector<DmAttachment
 	RegCloseKey(classes);
 }
 
-void QueryNdisFilters(std::unordered_map<std::wstring, std::vector<DmAttachment>>* map)
+void QueryNdisFilters(std::unordered_map<std::wstring, std::vector<DmAttachment>>* map,
+	std::unordered_map<std::wstring, std::wstring>* componentByService)
 {
 	HKEY root = nullptr;
 	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
@@ -342,6 +345,9 @@ void QueryNdisFilters(std::unordered_map<std::wstring, std::vector<DmAttachment>
 			std::wstring description = L"NDIS 轻量过滤";
 			if (!component.empty()) description += L" · " + component;
 			AddAttachment(map, service, DmAttachKind::NdisFilter, description, nullptr);
+			if (componentByService && !service.empty() && !component.empty()) {
+				(*componentByService)[Lower(service)] = component;
+			}
 		}
 		RegCloseKey(key);
 	}
@@ -681,22 +687,6 @@ std::wstring InferVendor(const std::wstring& signer, const std::wstring& path)
 	return L"";
 }
 
-// 重新从 Services 注册表读 Start，避免扫描与点击之间启动类型被改过。
-bool ReadServiceStartValue(const std::wstring& service, DWORD* start)
-{
-	const std::wstring path = L"SYSTEM\\CurrentControlSet\\Services\\" + service;
-	HKEY key = nullptr;
-	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.c_str(), 0,
-		KEY_QUERY_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) {
-		return false;
-	}
-	DWORD value = 4;
-	const bool ok = RegReadDword(key, L"Start", &value);
-	RegCloseKey(key);
-	if (ok && start) *start = value;
-	return ok;
-}
-
 struct ClassFilterRef {
 	std::wstring keyPath;
 	std::wstring valueName;
@@ -779,18 +769,19 @@ bool RemoveClassFilterRef(const ClassFilterRef& ref, const std::wstring& service
 	return true;
 }
 
-// 判断服务是否仍被注册为 NDIS 轻量过滤（Control\Network 下 Ndi\Service 指向它）。
-bool ServiceHasNdisBinding(const std::wstring& service)
+// 查 Control\Network 下的 NDIS 轻量过滤登记：返回 ComponentId（如 MS_NdisNetFilter），
+// 没有对应登记返回空。卸载前要用它从网卡上解绑。
+std::wstring LookupNdisComponentId(const std::wstring& service)
 {
 	const std::wstring target = Lower(service);
 	HKEY root = nullptr;
 	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
 		L"SYSTEM\\CurrentControlSet\\Control\\Network\\{4D36E974-E325-11CE-BFC1-08002BE10318}",
 		0, KEY_ENUMERATE_SUB_KEYS | KEY_READ | KEY_WOW64_64KEY, &root) != ERROR_SUCCESS) {
-		return false;
+		return L"";
 	}
-	bool found = false;
-	for (DWORD index = 0; !found; ++index) {
+	std::wstring found;
+	for (DWORD index = 0; found.empty(); ++index) {
 		wchar_t subkey[128] = {};
 		DWORD length = _countof(subkey);
 		if (RegEnumKeyExW(root, index, subkey, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
@@ -803,7 +794,9 @@ bool ServiceHasNdisBinding(const std::wstring& service)
 			HKEY ndi = nullptr;
 			if (RegOpenKeyExW(key, L"Ndi", 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &ndi) == ERROR_SUCCESS) {
 				std::wstring name;
-				if (RegReadString(ndi, L"Service", &name) && Lower(name) == target) found = true;
+				if (RegReadString(ndi, L"Service", &name) && Lower(name) == target) {
+					RegReadString(key, L"ComponentId", &found);
+				}
 				RegCloseKey(ndi);
 			}
 		}
@@ -811,6 +804,101 @@ bool ServiceHasNdisBinding(const std::wstring& service)
 	}
 	RegCloseKey(root);
 	return found;
+}
+
+// 把 NDIS 轻量过滤组件从所有网卡的绑定路径上解绑（netcfgx，等价于网卡属性里取消勾选）。
+// 不解绑直接停服务，驱动会卡在 STOP_PENDING 停不下来。
+bool UnbindNdisFilter(const std::wstring& componentId, int* disabledPaths, std::wstring* error)
+{
+	if (disabledPaths) *disabledPaths = 0;
+	const auto fail = [error](const std::wstring& text) {
+		if (error) *error = text;
+		return false;
+	};
+	const HRESULT initHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	const bool uninit = SUCCEEDED(initHr);
+	if (FAILED(initHr) && initHr != RPC_E_CHANGED_MODE) {
+		return fail(L"COM 初始化失败 0x" + HexValue(static_cast<unsigned long>(initHr), 8));
+	}
+	// CLSID_CNetCfg：netcfgx.dll 的 CNetCfg（SDK 只有声明、没带常量值，按公开 GUID 写死）。
+	static const CLSID kNetCfgClsid = { 0x5B035261, 0x40F9, 0x11d1, { 0xAA, 0xEC, 0x00, 0x80, 0x5F, 0xC1, 0x27, 0x0E } };
+	INetCfg* cfg = nullptr;
+	INetCfgLock* lock = nullptr;
+	HRESULT hr = CoCreateInstance(kNetCfgClsid, nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetCfg),
+		reinterpret_cast<void**>(&cfg));
+	if (FAILED(hr) || !cfg) {
+		if (uninit) CoUninitialize();
+		return fail(L"netcfgx 组件创建失败 0x" + HexValue(static_cast<unsigned long>(hr), 8));
+	}
+	bool ok = false;
+	bool initialized = false;
+	bool locked = false;
+	do {
+		if (SUCCEEDED(cfg->QueryInterface(__uuidof(INetCfgLock), reinterpret_cast<void**>(&lock))) && lock) {
+			LPWSTR client = nullptr;
+			const HRESULT lhr = lock->AcquireWriteLock(5000, L"DzjsTrainer", &client);
+			if (client) CoTaskMemFree(client);
+			if (lhr != S_OK) {
+				if (error) *error = L"取得网卡配置写锁失败 0x" + HexValue(static_cast<unsigned long>(lhr), 8);
+				break;
+			}
+			locked = true;
+		}
+		hr = cfg->Initialize(nullptr);
+		if (FAILED(hr)) {
+			if (error) *error = L"netcfgx 初始化失败 0x" + HexValue(static_cast<unsigned long>(hr), 8);
+			break;
+		}
+		initialized = true;
+		INetCfgComponent* comp = nullptr;
+		hr = cfg->FindComponent(componentId.c_str(), &comp);
+		if (FAILED(hr) || !comp) {
+			// 组件本身已经不在 netcfg 里（例如网络组件已被移除），没有要解绑的。
+			ok = true;
+			break;
+		}
+		INetCfgComponentBindings* bindings = nullptr;
+		const HRESULT bhr = comp->QueryInterface(__uuidof(INetCfgComponentBindings),
+			reinterpret_cast<void**>(&bindings));
+		if (SUCCEEDED(bhr) && bindings) {
+			IEnumNetCfgBindingPath* paths = nullptr;
+			HRESULT phr = bindings->EnumBindingPaths(EBP_ABOVE, &paths);
+			if (SUCCEEDED(phr) && paths) {
+				int changed = 0;
+				for (;;) {
+					INetCfgBindingPath* path = nullptr;
+					ULONG fetched = 0;
+					if (paths->Next(1, &path, &fetched) != S_OK || !path) break;
+					if (path->IsEnabled() == S_OK && SUCCEEDED(path->Enable(FALSE))) ++changed;
+					path->Release();
+				}
+				paths->Release();
+				if (disabledPaths) *disabledPaths = changed;
+				if (changed == 0) {
+					ok = true;
+				}
+				else {
+					hr = cfg->Apply();
+					if (SUCCEEDED(hr)) ok = true;
+					else if (error) *error = L"netcfgx 应用更改失败 0x" + HexValue(static_cast<unsigned long>(hr), 8);
+				}
+			}
+			else if (error) {
+				*error = L"枚举网卡绑定失败 0x" + HexValue(static_cast<unsigned long>(phr), 8);
+			}
+			bindings->Release();
+		}
+		else if (error) {
+			*error = L"取绑定接口失败 0x" + HexValue(static_cast<unsigned long>(bhr), 8);
+		}
+		comp->Release();
+	} while (false);
+	if (initialized) cfg->Uninitialize();
+	if (locked) lock->ReleaseWriteLock();
+	if (lock) lock->Release();
+	cfg->Release();
+	if (uninit) CoUninitialize();
+	return ok;
 }
 
 } // namespace
@@ -830,11 +918,12 @@ void Scan(DmScanResult* result)
 	QueryRunningServices(&states);
 
 	std::unordered_map<std::wstring, std::vector<DmAttachment>> attachMap;
+	std::unordered_map<std::wstring, std::wstring> ndisComponents;
 	std::unordered_set<std::wstring> liveFilters;
 	std::wstring note;
 	QueryFltMgrFilters(&attachMap, &liveFilters, &note);
 	QueryClassFilters(&attachMap);
-	QueryNdisFilters(&attachMap);
+	QueryNdisFilters(&attachMap, &ndisComponents);
 	QueryWfpFilters(&attachMap, &note);
 
 	HKEY services = nullptr;
@@ -846,6 +935,7 @@ void Scan(DmScanResult* result)
 	}
 
 	std::unordered_set<std::wstring> seen;
+	std::unordered_set<std::wstring> matchedFilters;
 	for (DWORD index = 0;; ++index) {
 		wchar_t name[256] = {};
 		DWORD nameLength = _countof(name);
@@ -876,22 +966,38 @@ void Scan(DmScanResult* result)
 		const auto state = states.find(lowerName);
 		driver.running = state != states.end() && state->second == SERVICE_RUNNING;
 
-		const auto attach = attachMap.find(lowerName);
-		if (attach != attachMap.end()) {
-			// FltMgr 枚举出来的说明确实加载了；类 / NDIS 列表里的条目只有服务在跑才算挂着，
-			// 否则只是「配置过、没加载」（例如 WpdUpFltr 这种 Start=3 的）。
-			if (driver.running || liveFilters.count(lowerName) != 0) {
-				driver.attachments = attach->second;
-			}
-		}
-
 		bool exists = false;
 		if (!driver.imagePath.empty()) {
 			driver.resolvedPath = ResolveImagePath(driver.imagePath, &exists);
 		}
-		ClassifySignature(&driver);
-
 		const std::wstring fileName = BaseName(driver.resolvedPath.empty() ? driver.imagePath : driver.resolvedPath);
+
+		// FltMgr / 类过滤 / NDIS 清单按服务名对照；过滤名跟服务名不一致的（服务加载的
+		// .sys 文件名就是过滤名，如 ahflt），再用映像文件名主干兜一次。
+		const std::wstring lowerFile = Lower(fileName);
+		std::wstring stem = lowerFile;
+		if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, L".sys") == 0) stem.resize(stem.size() - 4);
+		std::wstring attachKey = lowerName;
+		auto attach = attachMap.find(lowerName);
+		if (attach == attachMap.end() && !stem.empty()) {
+			const auto byStem = attachMap.find(stem);
+			if (byStem != attachMap.end()) {
+				attach = byStem;
+				attachKey = stem;
+			}
+		}
+		if (attach != attachMap.end()) {
+			// FltMgr 枚举出来的说明确实加载了；类 / NDIS 列表里的条目只有服务在跑才算挂着，
+			// 否则只是「配置过、没加载」（例如 WpdUpFltr 这种 Start=3 的）。
+			if (driver.running || liveFilters.count(attachKey) != 0) {
+				driver.attachments = attach->second;
+				if (liveFilters.count(attachKey) != 0) matchedFilters.insert(attachKey);
+			}
+		}
+		const auto ndis = ndisComponents.find(lowerName);
+		if (ndis != ndisComponents.end()) driver.ndisComponentId = ndis->second;
+
+		ClassifySignature(&driver);
 		driver.purpose = InferPurpose(lowerName, driver.displayName, fileName, !driver.attachments.empty());
 		// 微软核心网络组件（tcpip / mpsdrv / HTTP / mrxsmb / WdNisDrv 等）也会导入
 		// fwpkclnt，但它们不是挂在栈上的过滤驱动，只对非微软签名驱动做这条推断。
@@ -910,41 +1016,34 @@ void Scan(DmScanResult* result)
 		else {
 			driver.vendor = InferVendor(driver.signer, driver.resolvedPath);
 		}
-		if (driver.trust != DmTrust::Microsoft) {
-			bool ndisBound = false;
-			for (const DmAttachment& attachment : driver.attachments) {
-				if (attachment.kind == DmAttachKind::NdisFilter) { ndisBound = true; break; }
-			}
-			// 卸载的安全边界：引导/系统启动驱动禁用后可能起不来机；NDIS LWF 绑定在
-			// 网卡上，直接禁用可能导致重启后断网。这几类只标用途，不提供卸载。
-			if (driver.start == 0) driver.unloadBlock = L"引导启动驱动（Start=0）";
-			else if (driver.start == 1) driver.unloadBlock = L"系统启动驱动（Start=1）";
-			else if (driver.start == 4) driver.unloadBlock = L"已禁用（Start=4）";
-			else if (ndisBound) driver.unloadBlock = L"NDIS 网卡绑定，需先在网卡属性中解绑";
-			driver.canUnload = driver.unloadBlock.empty();
-		}
+		// 有服务键的非微软驱动都给卸载入口；启动类型 / NDIS 绑定 / 类过滤引用
+		// 由 Unload 按类型先做解除再停，不再在列表里预判成「不可卸载」。
+		driver.canUnload = driver.trust != DmTrust::Microsoft;
 		result->drivers.push_back(std::move(driver));
 	}
 	RegCloseKey(services);
 
-	// FltMgr 里存在、但 Services 下没找到同名服务的（极少见，比如过滤名和服务名不一致），
-	// 也补一条出来，别让一个正在生效的过滤器从清单里消失。它们没有服务可停，不给卸载。
+	// FltMgr 里存在、但 Services 下没找到对应服务的（例如由一个主驱动注册的辅助过滤器），
+	// 也补一条出来，别让正在生效的过滤器从清单里消失。它们没有独立服务可停。
 	for (const std::wstring& filterName : liveFilters) {
-		if (seen.count(filterName) != 0) continue;
+		if (seen.count(filterName) != 0 || matchedFilters.count(filterName) != 0) continue;
 		const auto attach = attachMap.find(filterName);
 		if (attach == attachMap.end()) continue;
 		DmDriver driver;
 		driver.service = filterName;
 		driver.displayName = filterName;
 		driver.running = true;
-		driver.trust = DmTrust::Unsigned;
-		driver.signer = L"未匹配到驱动服务";
 		driver.start = 0;
 		driver.canUnload = false;
-		driver.unloadBlock = L"没有对应的驱动服务";
+		driver.unloadBlock = L"没有独立服务键（随宿主驱动加载）";
 		driver.attachments = attach->second;
-		driver.purpose = InferPurpose(filterName, filterName, L"", true);
-		driver.vendor = InferVendor(driver.signer, L"");
+		bool fileExists = false;
+		driver.imagePath = L"System32\\drivers\\" + filterName + L".sys";
+		driver.resolvedPath = ResolveImagePath(driver.imagePath, &fileExists);
+		ClassifySignature(&driver);
+		const std::wstring fileName = BaseName(driver.resolvedPath);
+		driver.purpose = InferPurpose(filterName, filterName, fileName, true);
+		driver.vendor = InferVendor(driver.signer, driver.resolvedPath);
 		result->drivers.push_back(std::move(driver));
 	}
 
@@ -997,33 +1096,7 @@ bool Unload(const DmDriver& driver, std::wstring* message)
 		return false;
 	}
 	if (!driver.canUnload) {
-		setMessage(driver.unloadBlock.empty() ? L"没有对应的驱动服务，无法停用"
-			: L"不提供卸载：" + driver.unloadBlock);
-		return false;
-	}
-
-	// 再用注册表兜底确认一次启动类型：Start=0/1 禁用后可能导致无法开机。
-	DWORD start = driver.start;
-	DWORD liveStart = 0;
-	if (ReadServiceStartValue(driver.service, &liveStart)) start = liveStart;
-	if (start == 0 || start == 1) {
-		setMessage(start == 0
-			? L"引导启动驱动（Start=0），禁用可能导致无法开机，已拒绝"
-			: L"系统启动驱动（Start=1），禁用可能导致无法开机，已拒绝");
-		return false;
-	}
-
-	bool isMinifilter = false;
-	for (const DmAttachment& attachment : driver.attachments) {
-		if (attachment.kind == DmAttachKind::MiniFilter) isMinifilter = true;
-		else if (attachment.kind == DmAttachKind::NdisFilter) {
-			setMessage(L"NDIS 网络过滤绑定在网卡上，请先在网卡属性里取消勾选，未执行停用");
-			return false;
-		}
-	}
-	// 扫描可能是在 NDIS 绑定建立之前做的，再查一次 Control\Network。
-	if (ServiceHasNdisBinding(driver.service)) {
-		setMessage(L"NDIS 网络过滤绑定在网卡上，请先在网卡属性里取消勾选，未执行停用");
+		setMessage(driver.unloadBlock.empty() ? L"没有对应的驱动服务" : driver.unloadBlock);
 		return false;
 	}
 
@@ -1035,17 +1108,56 @@ bool Unload(const DmDriver& driver, std::wstring* message)
 		return false;
 	}
 	SC_HANDLE service = OpenServiceW(scm, driver.service.c_str(),
-		SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG);
+		DELETE | SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG);
 	if (!service) {
 		const DWORD error = GetLastError();
 		CloseServiceHandle(scm);
-		wchar_t text[96] = {};
-		swprintf_s(text, L"打开服务失败（错误 %lu）", error);
-		setMessage(text);
+		if (error == ERROR_SERVICE_DOES_NOT_EXIST) {
+			setMessage(L"服务已不存在（可能已被卸载），重新扫描即可");
+		}
+		else {
+			wchar_t text[96] = {};
+			swprintf_s(text, L"打开服务失败（错误 %lu）", error);
+			setMessage(text);
+		}
 		return false;
 	}
+	const auto finish = [&](bool ok, const std::wstring& text) {
+		CloseServiceHandle(service);
+		CloseServiceHandle(scm);
+		setMessage(text);
+		return ok;
+	};
 
-	// 类过滤：先把服务名从所有类的 UpperFilters / LowerFilters 摘掉。否则服务被禁用后
+	std::vector<std::wstring> steps;
+	bool isMini = false;
+	bool isNdis = false;
+	for (const DmAttachment& attachment : driver.attachments) {
+		if (attachment.kind == DmAttachKind::MiniFilter || attachment.kind == DmAttachKind::LegacyFilter) isMini = true;
+		else if (attachment.kind == DmAttachKind::NdisFilter) isNdis = true;
+	}
+
+	// 1. NDIS 轻量过滤：先用 netcfgx 从所有网卡解绑。直接停服务会卡在 STOP_PENDING。
+	std::wstring ndisComponent = driver.ndisComponentId;
+	if (!isNdis) {
+		const std::wstring liveComponent = LookupNdisComponentId(driver.service);
+		if (!liveComponent.empty()) {
+			isNdis = true;
+			if (ndisComponent.empty()) ndisComponent = liveComponent;
+		}
+	}
+	if (isNdis && !ndisComponent.empty()) {
+		int unbound = 0;
+		std::wstring unbindError;
+		if (UnbindNdisFilter(ndisComponent, &unbound, &unbindError)) {
+			if (unbound > 0) steps.push_back(L"已解绑 " + std::to_wstring(unbound) + L" 条网卡 NDIS 绑定");
+		}
+		else {
+			steps.push_back(L"NDIS 解绑失败（" + unbindError + L"）");
+		}
+	}
+
+	// 2. 类过滤：先把服务名从所有类的 UpperFilters / LowerFilters 摘掉，否则服务删了
 	// 设备栈仍引用一个不会加载的过滤驱动，重启后键盘、磁盘等设备可能起不来。
 	std::vector<ClassFilterRef> classRefs;
 	FindClassFilterRefs(driver.service, &classRefs);
@@ -1056,14 +1168,19 @@ bool Unload(const DmDriver& driver, std::wstring* message)
 			++classRemoved;
 		}
 		else {
-			CloseServiceHandle(service);
-			CloseServiceHandle(scm);
-			setMessage(L"移出类过滤清单失败（" + error + L"），已中止，未修改启动类型");
-			return false;
+			std::wstring text = L"移出类过滤清单失败（" + error + L"），已中止，未做其它修改";
+			for (const std::wstring& step : steps) text += L"；" + step;
+			return finish(false, text);
 		}
 	}
+	if (classRemoved > 0) steps.push_back(L"已移出 " + std::to_wstring(classRemoved) + L" 处类过滤清单");
 
-	// 用实时状态判断是否在跑（扫描到点击之间可能停了、或刚被拉起来）。
+	// 3. 先写 Start=4：就算后面停止 / 删除失败，下次开机也不会自己回来。
+	const BOOL disabled = ChangeServiceConfigW(service, SERVICE_NO_CHANGE, SERVICE_DISABLED,
+		SERVICE_NO_CHANGE, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != FALSE;
+	const DWORD configError = disabled ? ERROR_SUCCESS : GetLastError();
+
+	// 4. 停驱动：minifilter 先按名让 FltMgr 卸载；其余（或失败时）走 SCM 停服务，最多等 6 秒。
 	bool running = true;
 	{
 		SERVICE_STATUS_PROCESS current = {};
@@ -1073,11 +1190,10 @@ bool Unload(const DmDriver& driver, std::wstring* message)
 			running = current.dwCurrentState != SERVICE_STOPPED;
 		}
 	}
-
 	bool stopped = !running;
 	DWORD stopError = ERROR_SUCCESS;
-	if (!stopped && isMinifilter) {
-		// 先按名字让 FltMgr 卸载（等价于 fltmc unload）；失败再走 SCM 停服务。
+	if (!stopped && isMini) {
+		// 等价于 fltmc unload；失败（比如找不到过滤器）再走 SCM 停服务。
 		const HRESULT hr = FilterUnload(driver.service.c_str());
 		if (SUCCEEDED(hr)) stopped = true;
 		else stopError = static_cast<DWORD>(hr);
@@ -1086,57 +1202,62 @@ bool Unload(const DmDriver& driver, std::wstring* message)
 		SERVICE_STATUS status = {};
 		if (ControlService(service, SERVICE_CONTROL_STOP, &status)) {
 			stopError = ERROR_SUCCESS;
-			stopped = true;
+			const ULONGLONG deadline = GetTickCount64() + 6000;
+			for (;;) {
+				SERVICE_STATUS_PROCESS current = {};
+				DWORD needed = 0;
+				if (QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+						reinterpret_cast<LPBYTE>(&current), sizeof(current), &needed) &&
+					current.dwCurrentState == SERVICE_STOPPED) {
+					stopped = true;
+					break;
+				}
+				if (GetTickCount64() >= deadline) break;
+				Sleep(100);
+			}
+			if (!stopped) stopError = ERROR_TIMEOUT;
 		}
 		else {
 			stopError = GetLastError();
-			// 服务已经停了（比如刚好退出了）不算失败。
 			if (stopError == ERROR_SERVICE_NOT_ACTIVE) {
+				// 刚好已经停了，不算失败。
 				stopped = true;
 				stopError = ERROR_SUCCESS;
 			}
 		}
-		if (stopped) {
-			// 等它真的停下来，最多 1.2 秒；驱动停得慢时给一点收尾时间。
-			for (int i = 0; i < 24; ++i) {
-				SERVICE_STATUS_PROCESS processStatus = {};
-				DWORD needed = 0;
-				if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
-						reinterpret_cast<LPBYTE>(&processStatus), sizeof(processStatus), &needed)) {
-					break;
-				}
-				if (processStatus.dwCurrentState == SERVICE_STOPPED) break;
-				Sleep(50);
-			}
-		}
 	}
 
-	// 禁用：Start=4，重启后不会自己回来。不删服务键，留着手动恢复的余地。
-	const BOOL disabled = ChangeServiceConfigW(service, SERVICE_NO_CHANGE, SERVICE_DISABLED,
-		SERVICE_NO_CHANGE, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != FALSE;
-	const DWORD configError = disabled ? ERROR_SUCCESS : GetLastError();
-
-	CloseServiceHandle(service);
-	CloseServiceHandle(scm);
+	// 5. 删除服务注册（KSword 的卸载方案）：停下来的服务删掉注册就彻底移除；
+	// 停不下来的由 SCM 标记为待删除，重启后消失。不删除 .sys 文件。
+	const BOOL deleted = DeleteService(service);
+	const DWORD deleteError = deleted ? ERROR_SUCCESS : GetLastError();
+	const bool deleteOk = deleted || deleteError == ERROR_SERVICE_MARKED_FOR_DELETE;
 
 	std::wstring prefix;
-	if (classRemoved > 0) {
-		prefix = L"已从 " + std::to_wstring(classRemoved) + L" 处类过滤清单移除，";
+	for (const std::wstring& step : steps) {
+		if (!prefix.empty()) prefix += L"；";
+		prefix += step;
 	}
-	if (!disabled) {
-		std::wstring text = prefix + (stopped ? L"已停止，但写入禁用失败（错误 " : L"写入禁用失败（错误 ")
-			+ std::to_wstring(configError) + L"），重启后可能恢复加载";
-		setMessage(text);
-		return false;
+	if (!prefix.empty()) prefix += L"；";
+	const auto withPrefix = [&](const std::wstring& text) { return prefix + text; };
+
+	if (deleteOk) {
+		if (stopped) {
+			return finish(true, withPrefix(L"已停止并删除服务注册（重启后不再加载）"));
+		}
+		wchar_t reason[128] = {};
+		if (stopError == ERROR_TIMEOUT) wcscpy_s(reason, L"停止等待超时");
+		else swprintf_s(reason, L"停止失败：错误 %lu", stopError);
+		return finish(true, withPrefix(std::wstring(L"已禁用并标记删除服务注册（重启后不再加载），当前仍在运行（") + reason + L"）"));
 	}
-	if (stopped) {
-		setMessage(prefix + L"已停止并禁用（重启后不再加载）");
-		return true;
+	if (disabled) {
+		wchar_t text[160] = {};
+		swprintf_s(text, L"已禁用（Start=4），但删除服务注册失败（错误 %lu）；重启后不再加载，服务键仍残留", deleteError);
+		return finish(false, withPrefix(text));
 	}
-	wchar_t text[96] = {};
-	swprintf_s(text, L"（停止失败：错误 %lu）", stopError);
-	setMessage(prefix + L"已禁用（重启后不再加载），当前仍在运行" + text);
-	return true;
+	wchar_t text[160] = {};
+	swprintf_s(text, L"操作失败：写禁用错误 %lu，删除服务注册错误 %lu", configError, deleteError);
+	return finish(false, withPrefix(text));
 }
 
 } // namespace DriverManager

@@ -37,11 +37,18 @@ struct DmDriver {
 	DWORD start = 4;
 	DWORD serviceType = 0;
 	bool running = false;                 // SCM 回报当前状态是否 RUNNING
-	bool canUnload = false;               // 非微软签名、有对应服务且无安全阻塞时才提供卸载
+	bool canUnload = false;               // 非微软签名且有对应服务键时提供卸载
 	std::vector<DmAttachment> attachments; // 挂载点；非空 = 挂在设备栈/过滤栈上
-	std::wstring unloadBlock;             // 非空 = 不提供卸载的原因
+	std::wstring unloadBlock;             // 非空 = 无法卸载的原因（仅无服务键的随宿主组件）
+	std::wstring ndisComponentId;         // NDIS LWF 的 ComponentId（卸载时用于从网卡解绑）
 	std::wstring purpose;                 // 推测用途，例如「USB 存储过滤 · 大概率限制 U 盘」
 	std::wstring vendor;                  // 归属产品 / 厂商，识别不出时为空
+};
+
+struct DmUnloadResult {
+	std::wstring service;
+	bool ok = false;
+	std::wstring message;
 };
 
 struct DmScanResult {
@@ -50,7 +57,7 @@ struct DmScanResult {
 	int riskCount = 0;          // 挂在设备栈上的数量
 	int thirdPartyCount = 0;    // 未挂载的非微软签名驱动数量
 	int microsoftCount = 0;     // 未挂载的微软官方签名驱动数量
-	int unloadableCount = 0;    // canUnload 的数量（Start=0/1、NDIS 绑定等不计）
+	int unloadableCount = 0;    // canUnload 的数量
 	std::wstring scanNote;      // 扫描过程中的异常说明，正常时为空
 	unsigned long long elapsedMs = 0;
 };
@@ -58,8 +65,10 @@ struct DmScanResult {
 namespace DriverManager {
 	// 全量扫描。可在后台线程调用，不碰窗口和 GDI。
 	void Scan(DmScanResult* result);
-	// 停止并禁用非微软签名的驱动。成功返回 true，message 为结果或失败原因。
-	// 安全约束：Start=0/1 与 NDIS 绑定直接拒绝；类过滤先移出类 Upper/LowerFilters
-	// 引用再禁用；停止失败时只禁用不破坏引用，重启后生效。
+	// 卸载非微软签名的驱动。成功返回 true，message 为结果或失败原因。
+	// 流程参考 KSword DriverDock：尽量先停驱动，再删除服务注册（不可撤销）；
+	// 停不下来时标记删除，重启后系统移除。停止前按类型解除引用：
+	// minifilter 先 FilterUnload；类过滤先移出 Upper/LowerFilters；
+	// NDIS LWF 先通过 netcfg 从网卡解绑。不删除 .sys 文件。
 	bool Unload(const DmDriver& driver, std::wstring* message);
 }

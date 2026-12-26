@@ -265,6 +265,8 @@ constexpr UINT WM_CHANGELOG_DONE = WM_APP + 50;
 constexpr UINT WM_TEACHER_LAUNCH_DONE = WM_APP + 51;
 // 驱动管理页的后台扫描线程把 DmScanResult* 交回 UI 线程（由 UI 线程释放）。
 constexpr UINT WM_DRIVER_SCAN_DONE = WM_APP + 52;
+// 驱动卸载线程把 DmUnloadResult* 交回 UI 线程（由 UI 线程释放）。
+constexpr UINT WM_DRIVER_UNLOAD_DONE = WM_APP + 53;
 
 // 教师端启动/关闭/崩溃探针的跨 tick 状态。放文件级静态而不是 MainWindow 成员：
 // MainWindow.h 被 App.cpp 等多个编译单元包含，改类布局会让旧 .obj 按旧偏移
@@ -4019,6 +4021,11 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		// 扫描线程把结果整包投回来，由 UI 线程接管并释放。
 		DmScanResult* result = reinterpret_cast<DmScanResult*>(lParam);
 		self->FinishDriverScan(result);
+		return 0;
+	}
+	case WM_DRIVER_UNLOAD_DONE: {
+		DmUnloadResult* result = reinterpret_cast<DmUnloadResult*>(lParam);
+		self->FinishDriverUnload(result);
 		return 0;
 	}
 	case WM_MY_SHUTDOWN_BLOCKED: {
@@ -9297,7 +9304,7 @@ void MainWindow::HandleClick(POINT point)
 		if (target >= kDriverRowFirst && target < kDriverRowFirst + kDriverMaxRows) {
 			const int slot = target - kDriverRowFirst;
 			if (slot >= 0 && slot < kDriverMaxRows && dmRowDriver[slot] >= 0) {
-				UnloadDriverAt(dmRowDriver[slot]);
+				if (!dmUnloadRunning) UnloadDriverAt(dmRowDriver[slot]);
 			}
 			return;
 		}
@@ -9933,6 +9940,10 @@ void MainWindow::SelectPage(Page target)
 	}
 	// 驱动管理页：首次进入自动扫一次，结果留着后面复用，要刷新点页面上的按钮。
 	if (target == Page::DriverMgr) {
+		if (!dmUnloadRunning) {
+			dmActionStatus.clear();
+			dmActionFailed = false;
+		}
 		StartDriverScan(false);
 	}
 	// 网络页里有真实的子窗口（教师端宿主），高级配置页里有原生热键控件：
@@ -12307,6 +12318,24 @@ DWORD WINAPI DriverScanThreadProc(LPVOID parameter)
 	return 0;
 }
 
+struct DriverUnloadThreadParam {
+	HWND window = nullptr;
+	DmDriver driver;
+};
+
+DWORD WINAPI DriverUnloadThreadProc(LPVOID parameter)
+{
+	std::unique_ptr<DriverUnloadThreadParam> param(static_cast<DriverUnloadThreadParam*>(parameter));
+	if (!param || !param->window) return 1;
+	auto* result = new DmUnloadResult();
+	result->service = param->driver.service;
+	result->ok = DriverManager::Unload(param->driver, &result->message);
+	if (!PostMessageW(param->window, WM_DRIVER_UNLOAD_DONE, 0, reinterpret_cast<LPARAM>(result))) {
+		delete result;
+	}
+	return 0;
+}
+
 const wchar_t* DmGroupTitle(int group)
 {
 	switch (group) {
@@ -12333,8 +12362,6 @@ void MainWindow::StartDriverScan(bool force)
 	}
 	CloseHandle(thread);
 	dmScanRunning = true;
-	dmActionStatus.clear();
-	dmActionFailed = false;
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
@@ -12404,28 +12431,62 @@ void MainWindow::ScrollDrivers(int notches)
 
 void MainWindow::UnloadDriverAt(int driverIndex)
 {
+	if (dmUnloadRunning) return;
 	if (driverIndex < 0 || driverIndex >= static_cast<int>(dmDrivers.size())) return;
 	const DmDriver driver = dmDrivers[static_cast<size_t>(driverIndex)];
 	if (driver.trust == DmTrust::Microsoft || !driver.canUnload) return;
-	const std::wstring prompt = L"确定卸载驱动 " + driver.service + L"？\n\n"
-		L"将尝试停止该驱动并设为禁用（Start=4，重启后不再加载）；"
-		L"类过滤会同步从 UpperFilters / LowerFilters 移除引用。\n\n"
-		L"用途推测：" + driver.purpose + L"\n"
-		L"如该驱动正被设备使用，停止可能失败或影响当前设备。是否继续？";
+	std::wstring prompt = L"确定卸载驱动 " + driver.service + L"？\n\n"
+		L"将先尝试停止该驱动，再删除它的服务注册（不可撤销）；"
+		L"无法立即停止的会被标记删除，重启后彻底移除。\n"
+		L"类过滤会先从 UpperFilters / LowerFilters 移除引用；"
+		L"NDIS 过滤会先从网卡解绑；不删除驱动文件（.sys）。\n";
+	if (driver.start <= 1) {
+		prompt += L"\n注意：这是引导/系统启动类型驱动，卸载后重启若设备异常，需进安全模式或恢复环境处理。\n";
+	}
+	prompt += L"\n用途推测：" + driver.purpose + L"\n是否继续？";
 	if (MessageBoxW(_hWnd, prompt.c_str(), L"驱动管理 · 卸载确认",
 			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
 		return;
 	}
-	std::wstring message;
-	const bool ok = DriverManager::Unload(driver, &message);
-	dmActionStatus = (ok ? L"已卸载 " : L"卸载失败 ") + driver.service + L"：" + message;
-	dmActionFailed = !ok;
-	if (currentLogger) {
-		if (ok) currentLogger->LogInfo(L"driver manager: unloaded %s (%s)", driver.service.c_str(), message.c_str());
-		else currentLogger->LogWarn(L"driver manager: unload %s failed: %s", driver.service.c_str(), message.c_str());
+	auto* param = new DriverUnloadThreadParam();
+	param->window = _hWnd;
+	param->driver = driver;
+	dmUnloadRunning = true;
+	dmActionStatus = L"正在卸载 " + driver.service + L"…";
+	dmActionFailed = false;
+	HANDLE thread = CreateThread(nullptr, 0, DriverUnloadThreadProc, param, 0, nullptr);
+	if (!thread) {
+		delete param;
+		dmUnloadRunning = false;
+		dmActionStatus = L"无法启动卸载线程";
+		dmActionFailed = true;
+	}
+	else {
+		CloseHandle(thread);
 	}
 	ShowFastTip(dmActionStatus.c_str());
-	// 停完立即重扫，清单里该行的状态 / 分组跟着更新。
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::FinishDriverUnload(DmUnloadResult* result)
+{
+	dmUnloadRunning = false;
+	if (!result) {
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	const bool ok = result->ok;
+	const std::wstring service = result->service;
+	const std::wstring message = result->message;
+	dmActionStatus = (ok ? L"已卸载 " : L"卸载失败 ") + service + L"：" + message;
+	dmActionFailed = !ok;
+	if (currentLogger) {
+		if (ok) currentLogger->LogInfo(L"driver manager: unloaded %s (%s)", service.c_str(), message.c_str());
+		else currentLogger->LogWarn(L"driver manager: unload %s failed: %s", service.c_str(), message.c_str());
+	}
+	delete result;
+	ShowFastTip(dmActionStatus.c_str());
+	// 卸载完立即重扫，清单里该行的状态 / 分组跟着更新。
 	StartDriverScan(true);
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
@@ -12536,7 +12597,7 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 
 			std::wstring detail;
 			if (driver.trust != DmTrust::Microsoft && !driver.canUnload && !driver.unloadBlock.empty()) {
-				detail = L"不可卸载：" + driver.unloadBlock + L" · ";
+				detail = L"无法卸载：" + driver.unloadBlock + L" · ";
 			}
 			detail += L"签名：" + driver.signer;
 			if (!driver.vendor.empty() && _wcsicmp(driver.vendor.c_str(), L"Microsoft") != 0) {
@@ -12563,7 +12624,7 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 				dmRowRects[slot] = ToRect(buttonRect);
 				dmRowDriver[slot] = item.driver;
 				++dmVisibleRowCount;
-				PaintButton(g, buttonRect, L"卸载", kDriverRowFirst + slot, ButtonStyle::Danger, 14, -1);
+				PaintButton(g, buttonRect, L"卸载", kDriverRowFirst + slot, ButtonStyle::Danger, 14, -1, !dmUnloadRunning);
 			}
 			ry += ih;
 		}
@@ -12623,11 +12684,11 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 		L"· 归属看 Authenticode 签名主体",
 		L"  和已确认的电子教室驱动表",
 		L"· 用途按名字特征推测，仅供参考",
-		L"· 卸载 = 停服务 + 禁用(Start=4)",
+		L"· 卸载 = 停驱动 + 删服务注册",
 		L"  minifilter 先按名卸载；类过滤先",
-		L"  移出 Upper/LowerFilters 引用",
-		L"· Start=0/1 启动驱动、NDIS 网卡绑定",
-		L"  与微软签名项不提供卸载",
+		L"  摘除类清单；NDIS 先解绑网卡",
+		L"· 停不下则标记删除，重启后移除",
+		L"  不删 .sys；微软签名项不卸载",
 	};
 	for (const wchar_t* line : kNotes) {
 		TextSingleLine(g, line, tx + 22, sy, sideW - 44, 16, 10, FontStyleRegular, mutedColor);
