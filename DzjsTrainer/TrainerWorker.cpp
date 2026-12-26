@@ -200,8 +200,8 @@ void TrainerWorkerInternal::Start()
 
 		Dispatch([this] {
 			const ULONGLONG now = GetTickCount64();
-			// 打开即解除极域禁网（TDNetFilter 驱动）及 USB/可移动存储、常见系统策略限制；
-			// 之后周期复查防止被重新装回/写回。
+			// 打开即解除极域全部过滤驱动（TDNetFilter/TDKeybd/TDFileFilter/TDProcHook）
+			// 及 USB/可移动存储、常见系统策略限制；之后周期复查防止被重新装回/写回。
 			AutoUnlockRestrictions();
 			_bgNextNetUnblock = now + 15000;
 			_bgActive.store(true);
@@ -319,7 +319,7 @@ void TrainerWorkerInternal::WorkerLoop()
 			if (_Running.load()) RunCk();
 			PublishSnapshot();
 		}
-		// 极域可能被教师端重新下发/客户端自己把 TDNetFilter 装回来，或把 USB 策略写回去，
+		// 极域可能被教师端重新下发/客户端自己把过滤驱动装回来，或把 USB 策略写回去，
 		// 15 秒复查一次，发现被改回就继续解除（只改有变化的项，没有变化不写日志）。
 		now = GetTickCount64();
 		if (_Running.load() && _bgNextNetUnblock != 0 && now >= _bgNextNetUnblock) {
@@ -721,7 +721,7 @@ void* TrainerWorkerInternal::RunOperation(TrainerWorkerOp op)
 		return (void*)UnLoadJiYuProtectDriver();
 	}
 	case TrainerWorkerOp5: {
-		return (void*) UnLoadNetFilterDriver();
+		return (void*) UnLoadJiYuDrivers();
 	}
 	}
 	return nullptr;
@@ -4464,7 +4464,7 @@ bool TrainerWorkerInternal::UnLoadAllVirus()
 	return false;
 }
 // ---- 打开即解除极域等电子教室的本机限制 ----
-// 除网络过滤驱动 TDNetFilter 外，机房软件还常用注册表锁这些：
+// 除极域过滤驱动（TDNetFilter/TDKeybd/TDFileFilter/TDProcHook）外，机房软件还常用注册表锁这些：
 //   USB 存储：USBSTOR Start=4（禁 U 盘）、WriteProtect=1（U 盘只读）、
 //             组策略“可移动存储访问”拒绝全部/拒绝读写执行
 //   系统策略：任务管理器、注册表编辑器、CMD、运行、控制面板、文件夹选项、
@@ -4593,23 +4593,34 @@ static int ApplyAutoUnlockRegFixes(const RegFix* fixes, int count)
 	return changed;
 }
 
-bool TrainerWorkerInternal::UnLoadNetFilterDriver()
+bool TrainerWorkerInternal::UnLoadJiYuDrivers()
 {
-	const int result = MRemoveDriverServiceQuiet(L"TDNetFilter");
-	if (result > 0) {
-		if (_lastNetUnblockCode != result)
-			currentLogger->LogInfo(L"已解除极域网络限制：停止并删除网络过滤驱动 TDNetFilter");
-		_lastNetUnblockCode = result;
-		return true;
+	// 极域在机房机器上挂的过滤驱动：WFP 网络过滤、键盘类过滤、文件 minifilter、
+	// 进程/窗口过滤。每 15 秒复查一次，被教师端/客户端装回来就继续停删。
+	struct JiYuDriver {
+		const wchar_t* service;
+		const wchar_t* label;
+	};
+	static const JiYuDriver kDrivers[] = {
+		{ L"TDNetFilter",  L"网络过滤驱动 TDNetFilter" },
+		{ L"TDKeybd",      L"键盘过滤驱动 TDKeybd" },
+		{ L"TDFileFilter", L"文件过滤驱动 TDFileFilter" },
+		{ L"TDProcHook",   L"进程/窗口过滤驱动 TDProcHook" },
+	};
+	bool anyRemoved = false;
+	for (int i = 0; i < static_cast<int>(sizeof(kDrivers) / sizeof(kDrivers[0])); ++i) {
+		const int result = MRemoveDriverServiceQuiet(kDrivers[i].service);
+		if (_lastNetUnblockCode[i] == result) continue;
+		_lastNetUnblockCode[i] = result;
+		if (result > 0) {
+			currentLogger->LogInfo(L"已解除极域驱动限制：停止并删除%s", kDrivers[i].label);
+			anyRemoved = true;
+		}
+		else if (result < 0) {
+			currentLogger->LogWarn(L"解除极域驱动限制失败：%s 停止或删除未成功，稍后重试", kDrivers[i].label);
+		}
 	}
-	if (result < 0) {
-		if (_lastNetUnblockCode != result)
-			currentLogger->LogWarn(L"解除极域网络限制失败：TDNetFilter 停止或删除未成功，稍后重试");
-		_lastNetUnblockCode = result;
-		return false;
-	}
-	_lastNetUnblockCode = result;
-	return false;
+	return anyRemoved;
 }
 // ---- 清空 hosts 封禁条目 + 删除指向 0.0.0.0/127.0.0.1 的黑洞主机路由 ----
 // 电子教室除了过滤驱动，还常用两种本机封禁：
@@ -4724,7 +4735,7 @@ static void FlushDnsResolverCache()
 
 void TrainerWorkerInternal::AutoUnlockRestrictions()
 {
-	UnLoadNetFilterDriver();
+	UnLoadJiYuDrivers();
 	const int changed = ApplyAutoUnlockRegFixes(kAutoUnlockFixes,
 		static_cast<int>(sizeof(kAutoUnlockFixes) / sizeof(kAutoUnlockFixes[0])));
 	if (changed > 0) {

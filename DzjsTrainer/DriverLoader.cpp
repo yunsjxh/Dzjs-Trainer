@@ -12,6 +12,7 @@
 #include "DriverSignaturePolicy.h"
 #include "DriverGuard.h"
 #include <winioctl.h>
+#include <fltUser.h>
 #include <sddl.h>
 #include "../DzjsTrainerDriver/IoCtl.h"
 #include "../DzjsTrainerDriver/IoStructs.h"
@@ -1050,6 +1051,79 @@ BeforeLeave:
 
 	return bRet;
 }
+// 类过滤（如极域 TDKeybd）把服务名写在 Control\Class\* 的 UpperFilters / LowerFilters 里。
+// 只删服务键不摘清单的话，重启后键盘等设备栈会引用一个不存在的过滤驱动。
+static bool QuietReadFilterList(HKEY key, LPCWSTR valueName, std::vector<std::wstring>* names)
+{
+	names->clear();
+	DWORD type = 0;
+	DWORD size = 0;
+	if (RegQueryValueExW(key, valueName, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
+		type != REG_MULTI_SZ || size < sizeof(wchar_t)) {
+		return false;
+	}
+	std::vector<wchar_t> buffer(size / sizeof(wchar_t) + 1, L'\0');
+	if (RegQueryValueExW(key, valueName, nullptr, &type,
+			reinterpret_cast<BYTE*>(buffer.data()), &size) != ERROR_SUCCESS) {
+		return false;
+	}
+	for (const wchar_t* p = buffer.data(); *p; p += wcslen(p) + 1)
+		names->emplace_back(p);
+	return true;
+}
+
+static int QuietRemoveClassFilterRefs(const wchar_t* service)
+{
+	if (service == nullptr || service[0] == L'\0') return 0;
+	HKEY classes = nullptr;
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Class", 0,
+		KEY_ENUMERATE_SUB_KEYS | KEY_READ | KEY_WOW64_64KEY, &classes) != ERROR_SUCCESS) {
+		return 0;
+	}
+	int changed = 0;
+	for (DWORD index = 0;; ++index) {
+		wchar_t guid[128] = {};
+		DWORD length = _countof(guid);
+		if (RegEnumKeyExW(classes, index, guid, &length, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+		const std::wstring keyPath = std::wstring(L"SYSTEM\\CurrentControlSet\\Control\\Class\\") + guid;
+		HKEY key = nullptr;
+		if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, keyPath.c_str(), 0,
+			KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &key) != ERROR_SUCCESS) continue;
+		for (int side = 0; side < 2; ++side) {
+			LPCWSTR valueName = side == 0 ? L"UpperFilters" : L"LowerFilters";
+			std::vector<std::wstring> names;
+			if (!QuietReadFilterList(key, valueName, &names)) continue;
+			std::vector<std::wstring> kept;
+			bool hit = false;
+			for (const std::wstring& name : names) {
+				if (_wcsicmp(name.c_str(), service) == 0) hit = true;
+				else kept.push_back(name);
+			}
+			if (!hit) continue;
+			LONG result = ERROR_SUCCESS;
+			if (kept.empty()) {
+				result = RegDeleteValueW(key, valueName);
+				if (result == ERROR_FILE_NOT_FOUND) result = ERROR_SUCCESS;
+			}
+			else {
+				std::vector<wchar_t> data;
+				for (const std::wstring& name : kept) {
+					data.insert(data.end(), name.begin(), name.end());
+					data.push_back(L'\0');
+				}
+				data.push_back(L'\0');
+				result = RegSetValueExW(key, valueName, 0, REG_MULTI_SZ,
+					reinterpret_cast<const BYTE*>(data.data()),
+					static_cast<DWORD>(data.size() * sizeof(wchar_t)));
+			}
+			if (result == ERROR_SUCCESS) ++changed;
+		}
+		RegCloseKey(key);
+	}
+	RegCloseKey(classes);
+	return changed;
+}
+
 // 极域等服务可能把服务 DACL 收紧到管理员无法停止/删除；补一条完全控制的
 // DACL 再重开（只在 OpenService 返回 ACCESS_DENIED 时走这一步）。
 static bool RelaxDriverServiceDacl(SC_HANDLE service)
@@ -1097,6 +1171,15 @@ int MRemoveDriverServiceQuiet(const wchar_t* szSvrName)
 		}
 	}
 
+	// 类过滤（TDKeybd 等）先把自己从所有类清单里摘掉；否则删了服务重启会扯坏设备栈。
+	const int classRefs = QuietRemoveClassFilterRefs(szSvrName);
+	if (classRefs > 0 && currentLogger)
+		currentLogger->LogInfo(L"静默卸载驱动 %s：已移出 %d 处类过滤清单", szSvrName, classRefs);
+
+	// 先禁用启动类型，后面停止/删除失败时也不会在下一次开机自己回来。
+	ChangeServiceConfigW(hService, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE,
+		nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+
 	SERVICE_STATUS status = {};
 	bool stopOk = false;
 	const bool queried = QueryServiceStatus(hService, &status) != FALSE;
@@ -1104,8 +1187,20 @@ int MRemoveDriverServiceQuiet(const wchar_t* szSvrName)
 		stopOk = true;
 	}
 	else {
-		SERVICE_STATUS ctrlStatus = {};
-		if (ControlService(hService, SERVICE_CONTROL_STOP, &ctrlStatus)) {
+		// minifilter（如 TDFileFilter）走 FltMgr 卸载；其它驱动再回退 SCM 停止。
+		bool stopRequested = SUCCEEDED(FilterUnload(szSvrName));
+		DWORD stopErr = ERROR_SUCCESS;
+		if (!stopRequested) {
+			SERVICE_STATUS ctrlStatus = {};
+			if (ControlService(hService, SERVICE_CONTROL_STOP, &ctrlStatus)) {
+				stopRequested = true;
+			}
+			else {
+				stopErr = GetLastError();
+				if (stopErr == ERROR_SERVICE_NOT_ACTIVE) stopOk = true;
+			}
+		}
+		if (!stopOk && stopRequested) {
 			for (int i = 0; i < 30; ++i) {
 				SERVICE_STATUS q = {};
 				if (!QueryServiceStatus(hService, &q)) break;
@@ -1113,10 +1208,8 @@ int MRemoveDriverServiceQuiet(const wchar_t* szSvrName)
 				Sleep(100);
 			}
 		}
-		else {
-			const DWORD stopErr = GetLastError();
-			if (stopErr == ERROR_SERVICE_NOT_ACTIVE) stopOk = true;
-			else if (currentLogger) currentLogger->LogWarn(L"静默卸载驱动 %s：停止失败 error=%lu", szSvrName, stopErr);
+		else if (!stopOk && stopErr != ERROR_SERVICE_NOT_ACTIVE) {
+			if (currentLogger) currentLogger->LogWarn(L"静默卸载驱动 %s：停止失败 error=%lu", szSvrName, stopErr);
 		}
 	}
 
