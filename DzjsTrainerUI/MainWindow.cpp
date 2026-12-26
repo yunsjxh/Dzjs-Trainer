@@ -7960,7 +7960,9 @@ int MainWindow::ApplyRepairEntry(int index, std::wstring* detail)
 		if (!op.removeKey && op.name == nullptr) continue;
 		if (op.removeKey) {
 			// 整条子键删掉：只对 IFEO 那种「子键本身就是劫持」的项用。
-			REGSAM access = KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | DELETE;
+			// 必须带 KEY_SET_VALUE：RegDeleteTree 删值时会按这个权限打开，只给
+			// DELETE/QUERY 的话对只有值的叶子键也返回 ERROR_ACCESS_DENIED。
+			REGSAM access = KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | KEY_SET_VALUE | DELETE;
 			if (op.root == HKEY_LOCAL_MACHINE) access |= KEY_WOW64_64KEY;
 			HKEY key = nullptr;
 			if (RegOpenKeyExW(op.root, op.key, 0, access, &key) != ERROR_SUCCESS) continue;
@@ -8044,11 +8046,16 @@ void MainWindow::RunAllRepairs()
 	int fixedCount = 0;
 	int cleanCount = 0;
 	int failedCount = 0;
+	std::wstring failedNames;
 	for (int i = 0; i < kRepairEntryCount; ++i) {
 		const int result = ApplyRepairEntry(i, nullptr);
 		if (result == 1) ++fixedCount;
 		else if (result == 0) ++cleanCount;
-		else ++failedCount;
+		else {
+			++failedCount;
+			if (!failedNames.empty()) failedNames += L"、";
+			failedNames += kRepairEntries[i].title;
+		}
 	}
 	wchar_t text[192] = {};
 	if (failedCount == 0) {
@@ -8059,8 +8066,12 @@ void MainWindow::RunAllRepairs()
 	repairStatus = text;
 	repairStatusError = failedCount > 0;
 	if (currentLogger) {
-		currentLogger->LogInfo(L"系统修复：全量执行，放开 %d 项、正常 %d 项、失败 %d 项",
-			fixedCount, cleanCount, failedCount);
+		if (failedCount == 0)
+			currentLogger->LogInfo(L"系统修复：全量执行，放开 %d 项、正常 %d 项、失败 0 项",
+				fixedCount, cleanCount);
+		else
+			currentLogger->LogInfo(L"系统修复：全量执行，放开 %d 项、正常 %d 项、失败 %d 项（%s）",
+				fixedCount, cleanCount, failedCount, failedNames.c_str());
 	}
 	NotifyPolicyChanged();
 	ShowFastTip(repairStatus.c_str());
