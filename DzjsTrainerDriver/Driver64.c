@@ -3,6 +3,7 @@
 #include "RegistryProtection64.h"
 #include "UnloadToken64.h"
 #include "DriverGuard64.h"
+#include "DriverUnload64.h"
 
 typedef NTSTATUS (NTAPI* JDRV_PS_PROCESS_CONTROL_ROUTINE)(
     _In_ PEPROCESS Process
@@ -565,7 +566,8 @@ JdrvDispatchDeviceControl(
                 JDRV_CAPABILITY_TOKEN_AUTHORIZED_UNLOAD |
                 JDRV_CAPABILITY_EVENT_STREAM |
                 JDRV_CAPABILITY_HEARTBEAT |
-                JDRV_CAPABILITY_DRIVER_GUARD;
+                JDRV_CAPABILITY_DRIVER_GUARD |
+                JDRV_CAPABILITY_FORCE_UNLOAD_DRIVER;
             if (g_JdrvImageNotifyRegistered) {
                 response->capabilities |= JDRV_CAPABILITY_IMAGE_LOAD_NOTIFY;
             }
@@ -620,6 +622,15 @@ JdrvDispatchDeviceControl(
         if (NT_SUCCESS(status)) {
             information = sizeof(JDRV_GUARD_STATUS);
         }
+        break;
+
+    case CTL_FORCE_UNLOAD_DRIVER:
+        status = JdrvForceUnloadDriver(
+            (const JDRV_FORCE_UNLOAD_REQUEST*)buffer,
+            inputLength,
+            (JDRV_FORCE_UNLOAD_RESPONSE*)buffer,
+            outputLength,
+            &information);
         break;
 
     case CTL_INITPARAM:
@@ -697,6 +708,14 @@ JdrvDispatchDeviceControl(
     }
 
     return JdrvCompleteRequest(DeviceObject, Irp, status, information);
+}
+
+PDRIVER_OBJECT
+JdrvGetOwnDriverObject(
+    VOID
+    )
+{
+    return g_JdrvDriverObject;
 }
 
 VOID

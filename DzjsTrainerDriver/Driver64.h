@@ -35,6 +35,12 @@ typedef struct _JDRV_DEVICE_EXTENSION {
 DRIVER_INITIALIZE DriverEntry;
 DRIVER_UNLOAD JdrvDriverUnload;
 
+// 当前驱动自己的 DriverObject，强拆逻辑用来拦截“拆自己”。
+PDRIVER_OBJECT
+JdrvGetOwnDriverObject(
+    VOID
+    );
+
 // Queues a kernel event record for the user-mode event stream. Shared with
 // the protection and driver-guard modules.
 VOID

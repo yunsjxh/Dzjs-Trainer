@@ -57,6 +57,7 @@
   <ItemGroup>
     <ClInclude Include="Driver64.h" />
     <ClInclude Include="DriverGuard64.h" />
+    <ClInclude Include="DriverUnload64.h" />
     <ClInclude Include="IoCtl.h" />
     <ClInclude Include="IoStructs.h" />
     <ClInclude Include="Protection64.h" />
@@ -68,6 +69,7 @@
   <ItemGroup>
     <ClCompile Include="Driver64.c" />
     <ClCompile Include="DriverGuard64.c" />
+    <ClCompile Include="DriverUnload64.c" />
     <ClCompile Include="Protection64.c" />
     <ClCompile Include="RegistryProtection64.c" />
     <ClCompile Include="UnloadToken64.c" />

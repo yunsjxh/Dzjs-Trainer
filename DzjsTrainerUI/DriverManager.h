@@ -51,6 +51,20 @@ struct DmUnloadResult {
 	std::wstring message;
 };
 
+// DriverObject 强拆的结果。ok 表示请求成功送到了内核；unloaded 表示
+// DriverUnload 确实被调用且没有抛异常（之后设备清理是否干净看 status）。
+struct DmForceResult {
+	std::wstring service;
+	bool ok = false;
+	bool unloaded = false;
+	LONG status = 0;
+	LONG detailStatus = 0;
+	ULONG stage = 0;
+	ULONG resultFlags = 0;
+	ULONG devicesDeleted = 0;
+	DWORD lastError = 0;
+};
+
 struct DmScanResult {
 	// 已排序：风险挂载（非微软在前）→ 其他第三方签名（含未签名）→ 微软官方签名
 	std::vector<DmDriver> drivers;

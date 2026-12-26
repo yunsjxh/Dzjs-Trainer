@@ -132,6 +132,19 @@ extern "C" SettingHlp* JTAppGetSettingsDirect();
 extern "C" TrainerWorker* JTAppGetTrainerWorkerDirect();
 extern "C" LPVOID JTAppRunOperationDirect(AppOperation op);
 extern "C" BOOL JTAppRequestRepositoryCleanupDirect();
+
+// 驱动管理页的 DriverObject 强拆（绕过 SCM / FltMgr 的停止握手，直接对内核对象下手）。
+// 返回 FALSE 表示请求没送到驱动（驱动未加载、句柄无效等）；返回 TRUE 时看各输出字段：
+// status / detailStatus 为 NTSTATUS，stage 1=已解析 2=已封入口 3=已调 DriverUnload
+// 4=已删设备 5=完成，resultFlags bit0=调用过 DriverUnload bit1=已设临时对象。
+struct JTAppForceUnloadResult {
+	LONG status;
+	LONG detailStatus;
+	ULONG stage;
+	ULONG resultFlags;
+	ULONG devicesDeleted;
+};
+extern "C" BOOL JTAppForceUnloadDriverDirect(LPCWSTR driverName, JTAppForceUnloadResult* result);
 // Direct accessors used by the separately-built UI library. These avoid
 // depending on JTApp's virtual-table layout across library rebuilds.
 extern "C" LPCWSTR JTAppGetIniPathDirect();

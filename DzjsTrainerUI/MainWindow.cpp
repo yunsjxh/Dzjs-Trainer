@@ -267,6 +267,8 @@ constexpr UINT WM_TEACHER_LAUNCH_DONE = WM_APP + 51;
 constexpr UINT WM_DRIVER_SCAN_DONE = WM_APP + 52;
 // 驱动卸载线程把 DmUnloadResult* 交回 UI 线程（由 UI 线程释放）。
 constexpr UINT WM_DRIVER_UNLOAD_DONE = WM_APP + 53;
+// 驱动强拆线程把 DmForceResult* 交回 UI 线程（由 UI 线程释放）。
+constexpr UINT WM_DRIVER_FORCE_DONE = WM_APP + 54;
 
 // 教师端启动/关闭/崩溃探针的跨 tick 状态。放文件级静态而不是 MainWindow 成员：
 // MainWindow.h 被 App.cpp 等多个编译单元包含，改类布局会让旧 .obj 按旧偏移
@@ -327,12 +329,13 @@ constexpr wchar_t kCommunitySiteUrl[] = L"https://dzjstrainer.xn--9kq396ceqaq4si
 constexpr int kRepairAll = 159;
 constexpr int kRepairRowFirst = 160;
 constexpr int kRepairToolFirst = 180;
-// 「驱动管理」页：重新扫描按钮 192、标题行右侧的刷新按钮 203，可见行的卸载按钮 193..202
-// （hoverProgress 220 格）。
+// 「驱动管理」页：重新扫描按钮 192、标题行右侧的刷新按钮 203，可见行的卸载按钮 193..202，
+// 可见行的强拆按钮 204..213（hoverProgress 220 格）。
 constexpr int kDriverRefresh = 192;
 constexpr int kDriverRowFirst = 193;
 constexpr int kDriverMaxRows = 10;
 constexpr int kDriverTitleRefresh = 203;
+constexpr int kDriverForceFirst = 204;
 // 总览页的五颗快捷卡。原来占 10..14，侧栏加上「赞助者」变成 11 项后，
 // 导航序号 10 和第一颗快捷卡撞号，键盘走 TargetRect 会取到错的矩形，
 // 于是整组挪到 140..144（致谢加到五行后，135..139 归致谢）。
@@ -2238,7 +2241,7 @@ void AcceptLogSavePicker(LogSavePickerContext* context)
 			return;
 		}
 		if (MessageBoxW(context->window, L"文件已存在，是否覆盖？", L"导出日志",
-			MB_YESNO | MB_ICONQUESTION) != IDYES)
+			MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) != IDYES)
 			return;
 	}
 	context->selectedPath = target;
@@ -4028,6 +4031,11 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 	case WM_DRIVER_UNLOAD_DONE: {
 		DmUnloadResult* result = reinterpret_cast<DmUnloadResult*>(lParam);
 		self->FinishDriverUnload(result);
+		return 0;
+	}
+	case WM_DRIVER_FORCE_DONE: {
+		DmForceResult* result = reinterpret_cast<DmForceResult*>(lParam);
+		self->FinishDriverForce(result);
 		return 0;
 	}
 	case WM_MY_SHUTDOWN_BLOCKED: {
@@ -9176,6 +9184,12 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case kDriverRowFirst + 9:
 		found = dmRowRects[target - kDriverRowFirst];
 		break;
+	case kDriverForceFirst: case kDriverForceFirst + 1: case kDriverForceFirst + 2:
+	case kDriverForceFirst + 3: case kDriverForceFirst + 4: case kDriverForceFirst + 5:
+	case kDriverForceFirst + 6: case kDriverForceFirst + 7: case kDriverForceFirst + 8:
+	case kDriverForceFirst + 9:
+		found = dmForceRects[target - kDriverForceFirst];
+		break;
 	case 75: found = temporaryVideoEnableRect; break;
 	case 76: found = temporaryVideoImageModeRect; break;
 	case 77: found = temporaryVideoFileModeRect; break;
@@ -9281,6 +9295,9 @@ std::vector<int> MainWindow::FocusableTargets() const
 		// 只有能卸载的行才有按钮，没按钮的槽位 TargetRect 为空会被 push 跳过。
 		for (int slot = 0; slot < dmVisibleRowCount && slot < kDriverMaxRows; ++slot) {
 			push(kDriverRowFirst + slot);
+		}
+		for (int slot = 0; slot < dmForceRowCount && slot < kDriverMaxRows; ++slot) {
+			push(kDriverForceFirst + slot);
 		}
 		break;
 	case Page::Sponsors:
@@ -9494,7 +9511,14 @@ void MainWindow::HandleClick(POINT point)
 		if (target >= kDriverRowFirst && target < kDriverRowFirst + kDriverMaxRows) {
 			const int slot = target - kDriverRowFirst;
 			if (slot >= 0 && slot < kDriverMaxRows && dmRowDriver[slot] >= 0) {
-				if (!dmUnloadRunning) UnloadDriverAt(dmRowDriver[slot]);
+				if (!dmUnloadRunning && !dmForceRunning) UnloadDriverAt(dmRowDriver[slot]);
+			}
+			return;
+		}
+		if (target >= kDriverForceFirst && target < kDriverForceFirst + kDriverMaxRows) {
+			const int slot = target - kDriverForceFirst;
+			if (slot >= 0 && slot < kDriverMaxRows && dmForceDriver[slot] >= 0) {
+				if (!dmForceRunning && !dmUnloadRunning) ForceUnloadDriverAt(dmForceDriver[slot]);
 			}
 			return;
 		}
@@ -10130,7 +10154,7 @@ void MainWindow::SelectPage(Page target)
 	}
 	// 驱动管理页：首次进入自动扫一次，结果留着后面复用，要刷新点页面上的按钮。
 	if (target == Page::DriverMgr) {
-		if (!dmUnloadRunning) {
+		if (!dmUnloadRunning && !dmForceRunning) {
 			dmActionStatus.clear();
 			dmActionFailed = false;
 		}
@@ -10760,7 +10784,7 @@ void MainWindow::FinishEmbeddedTeacherLaunch(TeacherLaunchContext& context)
 		if (!context.failure.empty()) {
 			const std::wstring detail = L"教师端程序没有释放出来。\n\n" + context.failure;
 			if (currentLogger) currentLogger->LogError2(L"启动教师端失败：%s", context.failure.c_str());
-			MessageBoxW(_hWnd, detail.c_str(), L"网络工具", MB_OK | MB_ICONERROR);
+			MessageBoxW(_hWnd, detail.c_str(), L"网络工具", MB_OK | MB_ICONERROR | MB_TOPMOST);
 		} else {
 			if (currentLogger)
 				currentLogger->LogError2(L"启动教师端失败 path=%s err=%lu",
@@ -10768,7 +10792,7 @@ void MainWindow::FinishEmbeddedTeacherLaunch(TeacherLaunchContext& context)
 			wchar_t detail[512]{};
 			swprintf_s(detail, L"启动教师端失败，请检查 TeacherEndpoint 文件和依赖库。\n\n%s\n错误码 %lu",
 				context.executable.c_str(), context.error);
-			MessageBoxW(_hWnd, detail, L"网络工具", MB_OK | MB_ICONERROR);
+			MessageBoxW(_hWnd, detail, L"网络工具", MB_OK | MB_ICONERROR | MB_TOPMOST);
 		}
 		InvalidateRect(_hWnd, nullptr, FALSE);
 		return;
@@ -10829,7 +10853,7 @@ void MainWindow::EnterStandaloneTeacherGui()
 			L"软件把它拦了，把程序目录加成信任再试。\n\n"
 			L"日志里会记下这个 pid 的窗口清单，导出来能给开发者看。",
 			teacherProcessId);
-		MessageBoxW(_hWnd, detail, L"网络工具", MB_OK | MB_ICONWARNING);
+		MessageBoxW(_hWnd, detail, L"网络工具", MB_OK | MB_ICONWARNING | MB_TOPMOST);
 	}
 	AppendNetworkResult(target
 		? L"教师端没有 FLTK 窗口，已改为独立窗口运行"
@@ -11109,7 +11133,7 @@ void MainWindow::ResolveTeacherCrashReport()
 		L"一是 64 位 VC++ 运行库（vc_redist.x64）版本太旧或残缺；\n"
 		L"二是杀毒或安全软件在启动时拦了它。\n\n"
 		L"要定位的话，把程序日志导出来就行，里面那行「教师端崩溃详情」写明了崩在哪个模块。";
-	MessageBoxW(_hWnd, message.c_str(), L"网络工具", MB_OK | MB_ICONERROR);
+	MessageBoxW(_hWnd, message.c_str(), L"网络工具", MB_OK | MB_ICONERROR | MB_TOPMOST);
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
@@ -11168,7 +11192,7 @@ void MainWindow::HandleNetworkCommand(int command)
 		AppendNetworkResult(L"\u8bf7\u5148\u8f93\u5165\u5185\u5bb9"); return;
 	}
 	if ((command == IDC_NET_SHUTDOWN || command == IDC_NET_REBOOT) &&
-		MessageBoxW(_hWnd, L"\u786e\u5b9a\u5411\u76ee\u6807\u8bbe\u5907\u53d1\u9001\u8be5\u64cd\u4f5c\uff1f", L"Dzjs Trainer", MB_YESNO | MB_ICONWARNING) != IDYES) return;
+		MessageBoxW(_hWnd, L"\u786e\u5b9a\u5411\u76ee\u6807\u8bbe\u5907\u53d1\u9001\u8be5\u64cd\u4f5c\uff1f", L"Dzjs Trainer", MB_YESNO | MB_ICONWARNING | MB_TOPMOST) != IDYES) return;
 	for (auto ip : ips) {
 		if (command == IDC_NET_SEND_MESSAGE) attack->SendText(ip, port, payload);
 		else if (command == IDC_NET_SEND_COMMAND) attack->SendCommand(ip, port, payload);
@@ -11705,7 +11729,7 @@ void MainWindow::ShowHelp()
 	MessageBoxW(_hWnd,
 		L"Dzjs Trainer \u4f1a\u81ea\u52a8\u68c0\u6d4b\u5e76\u63a7\u5236\u6781\u57df\u53ca\u5176\u4ed6\u7535\u5b50\u6559\u5ba4\u7684\u8fdb\u7a0b\u3002\n\n"
 		L"\u53ef\u5728\u201c\u9632\u62a4\u7b56\u7565\u201d\u4e2d\u8c03\u6574\u8fdc\u7a0b\u64cd\u4f5c\u6743\u9650\uff0c\u5728\u201c\u8fd0\u884c\u65e5\u5fd7\u201d\u4e2d\u67e5\u770b\u5b9e\u65f6\u72b6\u6001\u3002",
-		L"Dzjs Trainer \u5e2e\u52a9", MB_OK | MB_ICONINFORMATION);
+		L"Dzjs Trainer \u5e2e\u52a9", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
 }
 
 void MainWindow::ExportLogs()
@@ -12173,7 +12197,7 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 		DestroyWindow(_hWnd);
 		break; }
 	case CMD_POWER_SHUTDOWN:
-		if (MessageBoxW(_hWnd, L"\u786e\u5b9a\u5173\u95ed\u8ba1\u7b97\u673a\uff1f", L"Dzjs Trainer", MB_YESNO | MB_ICONWARNING) == IDYES) {
+		if (MessageBoxW(_hWnd, L"\u786e\u5b9a\u5173\u95ed\u8ba1\u7b97\u673a\uff1f", L"Dzjs Trainer", MB_YESNO | MB_ICONWARNING | MB_TOPMOST) == IDYES) {
 			// 拦的是"别人发起的关机"，自己点菜单当然要放行。
 			allowShutdown = true;
 			if (!ExitWindowsEx(EWX_SHUTDOWN | EWX_FORCE, 0)) {
@@ -12183,7 +12207,7 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 		}
 		break;
 	case CMD_POWER_RESTART:
-		if (MessageBoxW(_hWnd, L"\u786e\u5b9a\u91cd\u65b0\u542f\u52a8\u8ba1\u7b97\u673a\uff1f", L"Dzjs Trainer", MB_YESNO | MB_ICONWARNING) == IDYES) {
+		if (MessageBoxW(_hWnd, L"\u786e\u5b9a\u91cd\u65b0\u542f\u52a8\u8ba1\u7b97\u673a\uff1f", L"Dzjs Trainer", MB_YESNO | MB_ICONWARNING | MB_TOPMOST) == IDYES) {
 			allowShutdown = true;
 			if (!ExitWindowsEx(EWX_REBOOT | EWX_FORCE, 0)) {
 				allowShutdown = false;
@@ -12526,6 +12550,54 @@ DWORD WINAPI DriverUnloadThreadProc(LPVOID parameter)
 	return 0;
 }
 
+struct DriverForceThreadParam {
+	HWND window = nullptr;
+	std::wstring service;
+};
+
+DWORD WINAPI DriverForceThreadProc(LPVOID parameter)
+{
+	std::unique_ptr<DriverForceThreadParam> param(static_cast<DriverForceThreadParam*>(parameter));
+	if (!param || !param->window) return 1;
+	auto* result = new DmForceResult();
+	result->service = param->service;
+	JTAppForceUnloadResult io = {};
+	result->ok = JTAppForceUnloadDriverDirect(param->service.c_str(), &io) ? true : false;
+	result->lastError = result->ok ? 0UL : GetLastError();
+	result->status = io.status;
+	result->detailStatus = io.detailStatus;
+	result->stage = io.stage;
+	result->resultFlags = io.resultFlags;
+	result->devicesDeleted = io.devicesDeleted;
+	// stage >= 3 说明 DriverUnload 已经成功跑过（抛异常时会停在 2）。
+	result->unloaded = result->ok && result->stage >= 3UL;
+	if (!PostMessageW(param->window, WM_DRIVER_FORCE_DONE, 0, reinterpret_cast<LPARAM>(result))) {
+		delete result;
+	}
+	return 0;
+}
+
+const wchar_t* ForceFailureHint(LONG status)
+{
+	switch (static_cast<ULONG>(status)) {
+	case 0xC0000034UL: return L"找不到该驱动的 DriverObject（可能未加载或已卸载）";
+	case 0xC000003AUL: return L"找不到该驱动的对象路径";
+	case 0xC0000022UL: return L"目标被拒绝强拆（系统关键驱动或本驱动自身）";
+	case 0xC000007AUL: return L"该驱动没有 DriverUnload 例程";
+	case 0xC0000184UL: return L"目标不是已加载的驱动映像";
+	case 0xC00000A2UL: return L"设备对象仍被引用或挂载了下层设备，未删除";
+	case 0xC0000024UL: return L"设备链不干净（设备不属于目标驱动），未删除";
+	case 0xC0000010UL: return L"设备链成环，未删除";
+	case 0x80000005UL: return L"设备对象超过 128 个，未删除";
+	case 0x00000102UL: return L"等待拆解线程超时（15 秒），结果未知";
+	case 0xC0000005UL: return L"DriverUnload 访问冲突";
+	case 0xC000000DUL: return L"请求参数无效";
+	case 0xC000009AUL: return L"内核内存不足";
+	default: return L"";
+	}
+}
+
+
 const wchar_t* DmGroupTitle(int group)
 {
 	switch (group) {
@@ -12621,7 +12693,7 @@ void MainWindow::ScrollDrivers(int notches)
 
 void MainWindow::UnloadDriverAt(int driverIndex)
 {
-	if (dmUnloadRunning) return;
+	if (dmUnloadRunning || dmForceRunning) return;
 	if (driverIndex < 0 || driverIndex >= static_cast<int>(dmDrivers.size())) return;
 	const DmDriver driver = dmDrivers[static_cast<size_t>(driverIndex)];
 	if (driver.trust == DmTrust::Microsoft || !driver.canUnload) return;
@@ -12635,7 +12707,7 @@ void MainWindow::UnloadDriverAt(int driverIndex)
 	}
 	prompt += L"\n用途推测：" + driver.purpose + L"\n是否继续？";
 	if (MessageBoxW(_hWnd, prompt.c_str(), L"驱动管理 · 卸载确认",
-			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) != IDYES) {
 		return;
 	}
 	auto* param = new DriverUnloadThreadParam();
@@ -12681,6 +12753,102 @@ void MainWindow::FinishDriverUnload(DmUnloadResult* result)
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
+void MainWindow::ForceUnloadDriverAt(int driverIndex)
+{
+	if (dmForceRunning || dmUnloadRunning) return;
+	if (driverIndex < 0 || driverIndex >= static_cast<int>(dmDrivers.size())) return;
+	const DmDriver driver = dmDrivers[static_cast<size_t>(driverIndex)];
+	if (driver.trust == DmTrust::Microsoft) return;
+	std::wstring prompt = L"确定对驱动 " + driver.service + L" 执行 DriverObject 强拆？\n\n"
+		L"这会绕过 SCM / FltMgr 的停止握手，由内核直接操作该驱动的 DriverObject：\n"
+		L"1. 封住 CREATE / READ / WRITE / DEVICE_CONTROL 入口\n"
+		L"2. 直接调用该驱动的 DriverUnload\n"
+		L"3. 删除残留的 DeviceObject，并把 DriverObject 标为临时对象\n"
+		L"4. 不删除服务注册，也不删除 .sys 文件\n\n"
+		L"驱动仍在处理 IRP、或仍有线程在驱动映像里运行时，强拆后可能立即蓝屏。\n"
+		L"仅用于 SCM / FltMgr 拒绝卸载的第三方驱动，操作不可撤销。\n";
+	if (!driver.attachments.empty()) {
+		prompt += L"\n该驱动当前挂在设备栈上：" + driver.attachments[0].text + L"\n";
+	}
+	prompt += L"\n用途推测：" + driver.purpose + L"\n是否继续？";
+	if (MessageBoxW(_hWnd, prompt.c_str(), L"驱动管理 · 强拆确认",
+			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) != IDYES) {
+		return;
+	}
+	auto* param = new DriverForceThreadParam();
+	param->window = _hWnd;
+	param->service = driver.service;
+	dmForceRunning = true;
+	dmActionStatus = L"正在强拆 " + driver.service + L"…";
+	dmActionFailed = false;
+	HANDLE thread = CreateThread(nullptr, 0, DriverForceThreadProc, param, 0, nullptr);
+	if (!thread) {
+		delete param;
+		dmForceRunning = false;
+		dmActionStatus = L"无法启动强拆线程";
+		dmActionFailed = true;
+	}
+	else {
+		CloseHandle(thread);
+	}
+	ShowFastTip(dmActionStatus.c_str());
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::FinishDriverForce(DmForceResult* result)
+{
+	dmForceRunning = false;
+	if (!result) {
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	const DmForceResult r = *result;
+	delete result;
+
+	std::wstring message;
+	bool ok = false;
+	if (!r.ok) {
+		wchar_t buffer[96] = {};
+		swprintf_s(buffer, L"调用内核接口失败（错误 %lu）", r.lastError);
+		message = buffer;
+	}
+	else if (r.status >= 0 && r.stage >= 5UL) {
+		ok = true;
+		wchar_t buffer[160] = {};
+		swprintf_s(buffer, L"已调用 DriverUnload，删除 %lu 个设备对象并设为临时对象", r.devicesDeleted);
+		message = buffer;
+	}
+	else {
+		const wchar_t* hint = ForceFailureHint(r.status);
+		wchar_t code[32] = {};
+		swprintf_s(code, L"0x%08lX", static_cast<unsigned long>(r.status));
+		message = hint[0]
+			? std::wstring(hint) + L"（" + code + L"）"
+			: L"NTSTATUS " + std::wstring(code);
+		if (r.unloaded) message = L"DriverUnload 已调用，但后续清理失败：" + message;
+	}
+	dmActionStatus = (ok ? L"已强拆 " : L"强拆失败 ") + r.service + L"：" + message;
+	dmActionFailed = !ok;
+	if (currentLogger) {
+		if (ok) {
+			currentLogger->LogInfo(
+				L"driver manager: force unloaded %s (stage=%lu devices=%lu flags=0x%lX)",
+				r.service.c_str(), r.stage, r.devicesDeleted, r.resultFlags);
+		}
+		else {
+			currentLogger->LogWarn(
+				L"driver manager: force unload %s failed: ok=%d status=0x%08lX detail=0x%08lX stage=%lu flags=0x%lX err=%lu",
+				r.service.c_str(), r.ok ? 1 : 0,
+				static_cast<unsigned long>(r.status),
+				static_cast<unsigned long>(r.detailStatus),
+				r.stage, r.resultFlags, r.lastError);
+		}
+	}
+	ShowFastTip(dmActionStatus.c_str());
+	StartDriverScan(true);
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
 int MainWindow::HitDriversPageAt(POINT point) const
 {
 	if (page != Page::DriverMgr) return -1;
@@ -12688,6 +12856,9 @@ int MainWindow::HitDriversPageAt(POINT point) const
 	if (Hit(dmTitleRefreshRect, point)) return kDriverTitleRefresh;
 	for (int slot = 0; slot < kDriverMaxRows; ++slot) {
 		if (Hit(dmRowRects[slot], point)) return kDriverRowFirst + slot;
+	}
+	for (int slot = 0; slot < kDriverMaxRows; ++slot) {
+		if (Hit(dmForceRects[slot], point)) return kDriverForceFirst + slot;
 	}
 	return -1;
 }
@@ -12744,7 +12915,10 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 
 	for (RECT& rect : dmRowRects) rect = {};
 	for (int& slot : dmRowDriver) slot = -1;
+	for (RECT& rect : dmForceRects) rect = {};
+	for (int& slot : dmForceDriver) slot = -1;
 	dmVisibleRowCount = 0;
+	dmForceRowCount = 0;
 	dmMaxTop = 0;
 
 	if (dmHasResult && !dmItems.empty()) {
@@ -12784,8 +12958,13 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 
 			const float nameW = (std::max)(96.0f, (std::min)(178.0f, rowW * 0.34f));
 			TextSingleLine(g, driver.service.c_str(), rowX + 16, ry + 6, nameW, 20, 12, FontStyleBold, titleColor);
+			const bool hasUnload = driver.canUnload;
+			const bool hasForce = driver.trust != DmTrust::Microsoft;
+			const bool twoButtons = hasUnload && hasForce;
+			const float purposeReserve = twoButtons ? 158.0f : ((hasUnload || hasForce) ? 104.0f : 18.0f);
+			const float detailReserve = twoButtons ? 136.0f : ((hasUnload || hasForce) ? 96.0f : 0.0f);
 			const float purposeX = rowX + 16 + nameW + 8;
-			const float purposeW = rowW - (purposeX - rowX) - (driver.canUnload ? 104.0f : 18.0f);
+			const float purposeW = rowW - (purposeX - rowX) - purposeReserve;
 			TextSingleLine(g, driver.purpose.c_str(), purposeX, ry + 7, (std::max)(40.0f, purposeW), 20, 11,
 				FontStyleBold, accent);
 
@@ -12810,15 +12989,30 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 			if (!driver.resolvedPath.empty()) detail += L" · " + driver.resolvedPath;
 			else if (!driver.imagePath.empty()) detail += L" · " + driver.imagePath;
 			TextSingleLine(g, detail.c_str(), rowX + 16, ry + 28,
-				(std::max)(60.0f, rowW - 32.0f - (driver.canUnload ? 96.0f : 0.0f)), 16, 10, FontStyleRegular, mutedColor);
+				(std::max)(60.0f, rowW - 32.0f - detailReserve), 16, 10, FontStyleRegular, mutedColor);
 
-			if (driver.canUnload && dmVisibleRowCount < kDriverMaxRows) {
+			const float rowRight = rowX + rowW;
+			if (hasUnload && dmVisibleRowCount < kDriverMaxRows) {
 				const int slot = dmVisibleRowCount;
-				const RectF buttonRect(rowX + rowW - 92.0f, ry + 11.0f, 78.0f, 28.0f);
+				const RectF buttonRect = twoButtons
+					? RectF(rowRight - 76.0f, ry + 11.0f, 62.0f, 28.0f)
+					: RectF(rowRight - 92.0f, ry + 11.0f, 78.0f, 28.0f);
 				dmRowRects[slot] = ToRect(buttonRect);
 				dmRowDriver[slot] = item.driver;
 				++dmVisibleRowCount;
-				PaintButton(g, buttonRect, L"卸载", kDriverRowFirst + slot, ButtonStyle::Danger, 14, -1, !dmUnloadRunning);
+				PaintButton(g, buttonRect, L"卸载", kDriverRowFirst + slot, ButtonStyle::Danger, 14, -1,
+					!dmUnloadRunning && !dmForceRunning);
+			}
+			if (hasForce && dmForceRowCount < kDriverMaxRows) {
+				const int slot = dmForceRowCount;
+				const RectF buttonRect = twoButtons
+					? RectF(rowRight - 146.0f, ry + 11.0f, 62.0f, 28.0f)
+					: RectF(rowRight - 92.0f, ry + 11.0f, 78.0f, 28.0f);
+				dmForceRects[slot] = ToRect(buttonRect);
+				dmForceDriver[slot] = item.driver;
+				++dmForceRowCount;
+				PaintButton(g, buttonRect, L"强拆", kDriverForceFirst + slot, ButtonStyle::Danger, 14, -1,
+					!dmForceRunning && !dmUnloadRunning);
 			}
 			ry += ih;
 		}
@@ -12883,6 +13077,10 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 		L"  摘除类清单；NDIS 先解绑网卡",
 		L"· 停不下则标记删除，重启后移除",
 		L"  不删 .sys；微软签名项不卸载",
+		L"· 强拆 = 绕过 SCM/FltMgr，直接对",
+		L"  DriverObject 封入口、调",
+		L"  DriverUnload、删 DeviceObject",
+		L"  风险高，处理中或仍有线程时可能蓝屏",
 	};
 	for (const wchar_t* line : kNotes) {
 		TextSingleLine(g, line, tx + 22, sy, sideW - 44, 16, 10, FontStyleRegular, mutedColor);

@@ -290,6 +290,68 @@ BOOL KFBeforeUnInitDriver()
 	}
 	return false;
 }
+BOOL KFForceUnloadDriver(LPCWSTR driverName, KFForceUnloadResult* result)
+{
+	if (result) {
+		result->status = STATUS_UNSUCCESSFUL;
+		result->detailStatus = STATUS_UNSUCCESSFUL;
+		result->stage = 0UL;
+		result->resultFlags = 0UL;
+		result->devicesDeleted = 0UL;
+	}
+	if (!driverName || driverName[0] == L'\0') {
+		SetLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+	if (!XDriverLoaded()) {
+		currentLogger->LogWarn(L"驱动未加载，无法强拆驱动");
+		SetLastError(ERROR_INVALID_HANDLE);
+		return FALSE;
+	}
+	JDRV_FORCE_UNLOAD_REQUEST request = {};
+	JDRV_FORCE_UNLOAD_RESPONSE response = {};
+	request.size = sizeof(request);
+	request.version = JDRV_PROTOCOL_VERSION;
+	wcsncpy_s(
+		reinterpret_cast<wchar_t*>(request.name),
+		JDRV_FORCE_UNLOAD_NAME_CHARS,
+		driverName,
+		_TRUNCATE);
+	DWORD returned = 0;
+	if (!DeviceIoControl(
+			hKDrv,
+			CTL_FORCE_UNLOAD_DRIVER,
+			&request,
+			sizeof(request),
+			&response,
+			sizeof(response),
+			&returned,
+			NULL)) {
+		const DWORD error = GetLastError();
+		currentLogger->LogError(
+			L"DeviceIoControl CTL_FORCE_UNLOAD_DRIVER %s failed: %lu",
+			driverName,
+			error);
+		SetLastError(error);
+		return FALSE;
+	}
+	if (result) {
+		result->status = response.status;
+		result->detailStatus = response.detailStatus;
+		result->stage = response.stage;
+		result->resultFlags = response.resultFlags;
+		result->devicesDeleted = response.devicesDeleted;
+	}
+	currentLogger->LogInfo(
+		L"CTL_FORCE_UNLOAD_DRIVER %s: status=0x%08lX detail=0x%08lX stage=%lu flags=0x%lX devices=%lu",
+		driverName,
+		static_cast<unsigned long>(response.status),
+		static_cast<unsigned long>(response.detailStatus),
+		response.stage,
+		response.resultFlags,
+		response.devicesDeleted);
+	return TRUE;
+}
 BOOL KFInstallSelfProtect()
 {
 	if (XDriverLoaded())

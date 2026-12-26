@@ -373,6 +373,27 @@ extern "C" BOOL JTAppRequestRepositoryCleanupDirect()
 	return app && app->RequestRepositoryCleanup() ? TRUE : FALSE;
 }
 
+extern "C" BOOL JTAppForceUnloadDriverDirect(LPCWSTR driverName, JTAppForceUnloadResult* result)
+{
+	KFForceUnloadResult outcome = {};
+	if (result) {
+		result->status = STATUS_UNSUCCESSFUL;
+		result->detailStatus = STATUS_UNSUCCESSFUL;
+		result->stage = 0UL;
+		result->resultFlags = 0UL;
+		result->devicesDeleted = 0UL;
+	}
+	const BOOL ok = KFForceUnloadDriver(driverName, &outcome);
+	if (result) {
+		result->status = outcome.status;
+		result->detailStatus = outcome.detailStatus;
+		result->stage = outcome.stage;
+		result->resultFlags = outcome.resultFlags;
+		result->devicesDeleted = outcome.devicesDeleted;
+	}
+	return ok;
+}
+
 namespace {
 bool ResourceMatchesFile(HINSTANCE module, LPWSTR resourceId, LPCWSTR resourceType, LPCWSTR filePath)
 {

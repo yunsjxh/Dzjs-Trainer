@@ -600,6 +600,7 @@ private:
 	bool dmHasResult = false;
 	bool dmScanRunning = false;
 	bool dmUnloadRunning = false;
+	bool dmForceRunning = false;
 	std::wstring dmScanNote;
 	unsigned long long dmScanMs = 0;
 	std::wstring dmActionStatus;
@@ -610,6 +611,9 @@ private:
 	std::array<RECT, 10> dmRowRects{};   // 可见行的「卸载」按钮命中区（按可见槽位）
 	std::array<int, 10> dmRowDriver{};   // 槽位 -> dmDrivers 下标
 	int dmVisibleRowCount = 0;
+	std::array<RECT, 10> dmForceRects{}; // 可见行的「强拆」按钮命中区（按可见槽位）
+	std::array<int, 10> dmForceDriver{}; // 槽位 -> dmDrivers 下标
+	int dmForceRowCount = 0;
 	int dmTopItem = 0;
 	int dmMaxTop = 0;
 	void PaintDrivers(Gdiplus::Graphics& g, int width, int height, int offsetY);
@@ -619,6 +623,8 @@ private:
 	void ScrollDrivers(int notches);
 	void UnloadDriverAt(int driverIndex);
 	void FinishDriverUnload(DmUnloadResult* result);
+	void ForceUnloadDriverAt(int driverIndex);
+	void FinishDriverForce(DmForceResult* result);
 	void OpenFeedbackDialog();
 	void CloseFeedbackDialog();
 	void EnsureFeedbackEdits();

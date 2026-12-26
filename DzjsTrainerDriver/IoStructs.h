@@ -15,6 +15,7 @@
 #define JDRV_CAPABILITY_EVENT_STREAM 0x00000100UL
 #define JDRV_CAPABILITY_HEARTBEAT 0x00000200UL
 #define JDRV_CAPABILITY_DRIVER_GUARD 0x00000400UL
+#define JDRV_CAPABILITY_FORCE_UNLOAD_DRIVER 0x00000800UL
 
 #define JDRV_EVENT_VERSION 1UL
 #define JDRV_EVENT_TYPE_IMAGE_LOAD 1UL
@@ -166,4 +167,37 @@ typedef struct tag_JDRV_GUARD_STATUS {
     unsigned long long blockedImages;
     unsigned long long patchFailures;
 } JDRV_GUARD_STATUS, *PJDRV_GUARD_STATUS;
+#pragma pack(pop)
+
+/* DriverObject 强拆：请求只带服务名或 DriverObject 名称，响应回填每一步的结果。 */
+#define JDRV_FORCE_UNLOAD_NAME_CHARS 64UL
+
+#define JDRV_FORCE_UNLOAD_STAGE_RESOLVED 1UL
+#define JDRV_FORCE_UNLOAD_STAGE_DISPATCH_SEALED 2UL
+#define JDRV_FORCE_UNLOAD_STAGE_DRIVER_UNLOAD 3UL
+#define JDRV_FORCE_UNLOAD_STAGE_DEVICES_DELETED 4UL
+#define JDRV_FORCE_UNLOAD_STAGE_DONE 5UL
+
+#define JDRV_FORCE_UNLOAD_RESULT_UNLOAD_CALLED 0x00000001UL
+#define JDRV_FORCE_UNLOAD_RESULT_OBJECT_TEMPORARY 0x00000002UL
+
+#pragma pack(push, 8)
+typedef struct tag_JDRV_FORCE_UNLOAD_REQUEST {
+    unsigned long size;
+    unsigned long version;
+    unsigned long flags;
+    unsigned long reserved;
+    unsigned short name[JDRV_FORCE_UNLOAD_NAME_CHARS];
+} JDRV_FORCE_UNLOAD_REQUEST, *PJDRV_FORCE_UNLOAD_REQUEST;
+
+typedef struct tag_JDRV_FORCE_UNLOAD_RESPONSE {
+    unsigned long size;
+    unsigned long version;
+    long status;
+    long detailStatus;
+    unsigned long stage;
+    unsigned long resultFlags;
+    unsigned long devicesDeleted;
+    unsigned long reserved;
+} JDRV_FORCE_UNLOAD_RESPONSE, *PJDRV_FORCE_UNLOAD_RESPONSE;
 #pragma pack(pop)
