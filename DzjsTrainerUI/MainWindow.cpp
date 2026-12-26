@@ -7552,6 +7552,11 @@ constexpr wchar_t kCmdPolicyKey[] = L"SOFTWARE\\Policies\\Microsoft\\Windows\\Sy
 constexpr wchar_t kExplorerAdvancedKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
 constexpr wchar_t kUninstallPolicyKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\Uninstall";
 constexpr wchar_t kStoragePolicyKey[] = L"SYSTEM\\CurrentControlSet\\Control\\StorageDevicePolicies";
+constexpr wchar_t kSearchKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Search";
+constexpr wchar_t kExplorerRunKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer";
+constexpr wchar_t kEdgePolicyKey[] = L"SOFTWARE\\Policies\\Microsoft\\Edge";
+constexpr wchar_t kStorePolicyKey[] = L"SOFTWARE\\Policies\\Microsoft\\WindowsStore";
+constexpr wchar_t kShowAllKey[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced\\Folder\\Hidden\\SHOWALL";
 // 映像劫持：别的程序可以把某个 exe 的调试器换掉，双击它就变成启动另一个程序，
 // 甚至直接返回、什么都不做。路径是 IFEO 键下一层子键，只能拼字面量，所以用宏。
 #define DZJS_IFEO_KEY(exe) L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" exe
@@ -7562,9 +7567,10 @@ struct RepairOp {
 	const wchar_t* name;
 	DWORD value;            // remove 为 false 时才写
 	bool remove;
+	bool removeKey = false; // true 时删整个子键（name 不用填），用于 IFEO 残留
 };
 
-constexpr int kRepairOpMax = 8;
+constexpr int kRepairOpMax = 16;
 
 struct RepairEntry {
 	const wchar_t* title;
@@ -7617,7 +7623,8 @@ const RepairEntry kRepairEntries[] = {
 		{ { HKEY_CURRENT_USER, kExplorerPolicyKey, L"NoHidden", 0, true },
 		  { HKEY_LOCAL_MACHINE, kExplorerPolicyKey, L"NoHidden", 0, true },
 		  { HKEY_CURRENT_USER, kExplorerAdvancedKey, L"Hidden", 1, false },
-		  { HKEY_CURRENT_USER, kExplorerAdvancedKey, L"ShowSuperHidden", 1, false } } },
+		  { HKEY_CURRENT_USER, kExplorerAdvancedKey, L"ShowSuperHidden", 1, false },
+		  { HKEY_LOCAL_MACHINE, kShowAllKey, L"CheckedValue", 1, false } } },
 	{ L"显示设置", L"右键里的「显示设置」和控制面板的显示项被拿掉。",
 		{ { HKEY_CURRENT_USER, kSysPolicyKey, L"NoDispCPL", 0, true },
 		  { HKEY_LOCAL_MACHINE, kSysPolicyKey, L"NoDispCPL", 0, true } } },
@@ -7635,6 +7642,31 @@ const RepairEntry kRepairEntries[] = {
 		  { HKEY_LOCAL_MACHINE, kUninstallPolicyKey, L"NoAddRemovePrograms", 0, true } } },
 	{ L"U 盘写保护", L"U 盘能读不能写，往里拷东西就报错。",
 		{ { HKEY_LOCAL_MACHINE, kStoragePolicyKey, L"WriteProtect", 0, false } } },
+	{ L"任务视图按钮", L"任务栏上的任务视图图标被隐藏了。",
+		{ { HKEY_CURRENT_USER, kExplorerAdvancedKey, L"ShowTaskViewButton", 1, false } } },
+	{ L"任务栏搜索框", L"任务栏上的搜索框不见了。",
+		{ { HKEY_CURRENT_USER, kSearchKey, L"SearchboxTaskbarMode", 1, false } } },
+	{ L"Edge 小组件", L"Edge 新标签页侧边的小组件入口被策略关掉。",
+		{ { HKEY_LOCAL_MACHINE, kEdgePolicyKey, L"WebWidgetAllowed", 0, true } } },
+	{ L"Microsoft Store", L"应用商店入口被策略移除。",
+		{ { HKEY_LOCAL_MACHINE, kStorePolicyKey, L"RemoveWindowsStore", 0, true } } },
+	{ L"桌面独立进程", L"explorer 桌面被限制和外壳挤在同一个进程里。",
+		{ { HKEY_CURRENT_USER, kExplorerRunKey, L"DesktopProcess", 0, true } } },
+	// 旧版小游戏走的是 IFEO：直接给游戏 exe 挂上调试器，双击就被劫走。整条子键删掉。
+	{ L"旧版小游戏", L"扫雷、纸牌这些老游戏点开没反应，IFEO 里留着劫持项。",
+		{ { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"sidebar"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"Chess"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"FreeCell"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"Hearts"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"Minesweeper"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"PurblePlace"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"Mahjong"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"SpiderSolitaire"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"bckgzm"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"chkrzm"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"shvlzm"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"Solitaire"), nullptr, 0, true, true },
+		  { HKEY_LOCAL_MACHINE, DZJS_IFEO_KEY(L"winmine"), nullptr, 0, true, true } } },
 	// 劫持是「点开没反应」，不是「提示被禁用」，前面那些策略项一条都盖不住。
 	// 只清这几个常见目标的 Debugger 值，子键本身留着 —— 别的软件可能要靠它工作。
 	{ L"程序被劫持", L"任务管理器、regedit、cmd 点开没反应或弹出别的程序。",
@@ -7670,7 +7702,7 @@ const RepairTool kRepairTools[] = {
 constexpr int kRepairToolCount = static_cast<int>(sizeof(kRepairTools) / sizeof(kRepairTools[0]));
 // 这两个数组的格数写死在 MainWindow.h 里（命中矩形要提前占位），条目数变了
 // 就会越界写，所以在这里卡住。
-static_assert(kRepairEntryCount == 18, "repairRowRects 是 18 格，改条目数要同步");
+static_assert(kRepairEntryCount == 24, "repairRowRects 是 24 格，改条目数要同步");
 static_assert(kRepairToolCount == 12, "repairToolRects 是 12 格，改工具数要同步");
 
 // 策略改完，外壳不会主动重读。广播一次比要求用户注销温和，超时就放弃 ——
@@ -7804,7 +7836,26 @@ int MainWindow::ApplyRepairEntry(int index, std::wstring* detail)
 	DWORD lastError = ERROR_SUCCESS;
 	for (int i = 0; i < kRepairOpMax; ++i) {
 		const RepairOp& op = entry.ops[i];
-		if (op.key == nullptr || op.name == nullptr) continue;
+		if (op.key == nullptr) continue;
+		if (!op.removeKey && op.name == nullptr) continue;
+		if (op.removeKey) {
+			// 整条子键删掉：只对 IFEO 那种「子键本身就是劫持」的项用。
+			REGSAM access = KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | DELETE;
+			if (op.root == HKEY_LOCAL_MACHINE) access |= KEY_WOW64_64KEY;
+			HKEY key = nullptr;
+			if (RegOpenKeyExW(op.root, op.key, 0, access, &key) != ERROR_SUCCESS) continue;
+			++locked;
+			LONG status = RegDeleteTreeW(key, nullptr);
+			RegCloseKey(key);
+			if (status == ERROR_SUCCESS) {
+				const REGSAM view = op.root == HKEY_LOCAL_MACHINE ? KEY_WOW64_64KEY : 0;
+				const LONG del = RegDeleteKeyExW(op.root, op.key, view, 0);
+				if (del != ERROR_SUCCESS && del != ERROR_FILE_NOT_FOUND) status = del;
+			}
+			if (status == ERROR_SUCCESS) ++changed;
+			else lastError = static_cast<DWORD>(status);
+			continue;
+		}
 		HKEY handle = nullptr;
 		// 只是清一个值，不用整个键的写权限；键打不开说明这一项本来就没被锁。
 		// 主程序是 32 位：HKLM\SOFTWARE 会被重定向到 WOW6432Node，而策略值在
