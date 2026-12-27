@@ -104,6 +104,10 @@ extern bool allowMonitor, allowControl, allowGbTop, fakeFull, gbFullManual;
 // 封锁还要不要照办」：全屏广播时锁键鼠是它的本分，窗口化之后用户要能在自己
 // 电脑上点桌面、点任务栏，再锁着就不是窗口化了。定义在 GuardWindow.cpp。
 bool VIsWindowedActive();
+// 鼠标现在压在某个被窗口化窗口的边框上时，返回该用的缩放光标（左右/上下/对角），
+// 否则返回 NULL。宿主（Go/Gio、Qt）常把光标设成箭头或 NULL，边框那圈就会一直是
+// 箭头；GuardInput 的 SetCursor 钩子拿它换回缩放光标。point 传 NULL 用当前鼠标位置。
+HCURSOR VWindowedEdgeCursorAt(const POINT* screenPt);
 // 把宿主已经装上的鼠标/键盘钩子摘掉，并解开 ClipCursor / BlockInput。
 // 窗口化刚生效时调一次；宿主之后重装的会被 SetWindowsHookEx 那道直接挡掉。
 void VReleaseBlockingInputHooks();

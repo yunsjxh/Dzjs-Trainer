@@ -423,7 +423,8 @@ HCURSOR WINAPI hkSetCursor(HCURSOR hCursor)
 		// 之后屏幕上照旧没有光标。顺手换回箭头，返回值仍然按「原光标」给。
 		HCURSOR previous = hCursor;
 		if (faSetCursor) {
-			HCURSOR arrow = VArrowCursor();
+			HCURSOR edge = VWindowedEdgeCursorAt(NULL);
+			HCURSOR arrow = edge ? edge : VArrowCursor();
 			if (arrow) previous = faSetCursor(arrow);
 		}
 		return previous;
@@ -437,10 +438,17 @@ HCURSOR WINAPI hkSetCursor(HCURSOR hCursor)
 		if (seen) VRecordBlock(L"SetCursor", L"blank blocked #%ld", seen);
 		HCURSOR previous = hCursor;
 		if (faSetCursor) {
-			HCURSOR arrow = VArrowCursor();
+			HCURSOR edge = VWindowedEdgeCursorAt(NULL);
+			HCURSOR arrow = edge ? edge : VArrowCursor();
 			if (arrow) previous = faSetCursor(arrow);
 		}
 		return previous;
+	}
+	// 宿主显式设回箭头时也看一眼边缘：Go/Gio 这类自绘界面把光标固定成箭头，
+	// 压在窗口化窗口的边圈上也不会换缩放光标。鼠标不在边缘时 edge 为 NULL，原样放行。
+	if (hCursor == VArrowCursor()) {
+		HCURSOR edge = VWindowedEdgeCursorAt(NULL);
+		if (edge && faSetCursor) return faSetCursor(edge);
 	}
 	return faSetCursor(hCursor);
 }
@@ -508,7 +516,8 @@ HCURSOR WINAPI hkNtUserSetCursor(HCURSOR hCursor)
 		VRecordBlock(L"NtUserSetCursor", L"null blocked");
 		HCURSOR previous = hCursor;
 		if (faNtUserSetCursor) {
-			HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
+			HCURSOR edge = VWindowedEdgeCursorAt(NULL);
+			HCURSOR arrow = edge ? edge : LoadCursorW(NULL, IDC_ARROW);
 			if (arrow) previous = faNtUserSetCursor(arrow);
 		}
 		return previous;
@@ -517,10 +526,15 @@ HCURSOR WINAPI hkNtUserSetCursor(HCURSOR hCursor)
 		VRecordBlock(L"NtUserSetCursor", L"blank blocked");
 		HCURSOR previous = hCursor;
 		if (faNtUserSetCursor) {
-			HCURSOR arrow = LoadCursorW(NULL, IDC_ARROW);
+			HCURSOR edge = VWindowedEdgeCursorAt(NULL);
+			HCURSOR arrow = edge ? edge : LoadCursorW(NULL, IDC_ARROW);
 			if (arrow) previous = faNtUserSetCursor(arrow);
 		}
 		return previous;
+	}
+	if (hCursor == LoadCursorW(NULL, IDC_ARROW)) {
+		HCURSOR edge = VWindowedEdgeCursorAt(NULL);
+		if (edge && faNtUserSetCursor) return faNtUserSetCursor(edge);
 	}
 	return faNtUserSetCursor(hCursor);
 }

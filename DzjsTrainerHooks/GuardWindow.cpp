@@ -1321,7 +1321,13 @@ static bool VEduForwardNcButton(HWND child, LPARAM clientPt)
 	// 这一下按下的时候鼠标是被 child 隐式抓着的。不先放开，owner 的缩放循环
 	// 拿不到捕获，走两步就断。
 	ReleaseCapture();
-	SendMessageW(parent, WM_NCLBUTTONDOWN, code, sp);
+	// 投递而不是 SendMessage：SendMessage 会一直阻塞到宿主的整个缩放循环结束，
+	// 而标题条窗口就住在本线程上 —— 拖边框全程它收不到 WM_PAINT，标题条停在
+	// 旧尺寸/旧位置上，松手才跳一下。投过去这一边立刻回去泵消息，缩放期间
+	// 照样重画。
+	if (!PostMessageW(parent, WM_NCLBUTTONDOWN, code, sp)) {
+		SendMessageW(parent, WM_NCLBUTTONDOWN, code, sp);
+	}
 	return true;
 }
 
@@ -1392,6 +1398,76 @@ static int VEduCaptionHeight(HWND hWnd)
 	if (h < 24) h = 24;
 	if (h > 64) h = 64;
 	return h;
+}
+
+// 边框命中码对应的系统缩放光标。返回的句柄是系统共享资源，不用释放。
+static HCURSOR VEduCursorForEdge(int code)
+{
+	switch (code) {
+	case HTLEFT:
+	case HTRIGHT:       return LoadCursorW(NULL, IDC_SIZEWE);
+	case HTTOP:
+	case HTBOTTOM:      return LoadCursorW(NULL, IDC_SIZENS);
+	case HTTOPLEFT:
+	case HTBOTTOMRIGHT: return LoadCursorW(NULL, IDC_SIZENWSE);
+	case HTTOPRIGHT:
+	case HTBOTTOMLEFT:  return LoadCursorW(NULL, IDC_SIZENESW);
+	default:            return NULL;
+	}
+}
+
+// 鼠标压在某个被窗口化窗口的边圈上时给出缩放光标。宿主把光标设成 NULL/箭头时，
+// 由 GuardInput 换成这个 —— 各家的自绘 WM_SETCURSOR 都会把光标写回箭头，光靠
+// WM_SETCURSOR 拦不住。
+HCURSOR VWindowedEdgeCursorAt(const POINT* screenPt)
+{
+	if (!forceWindowed) return NULL;
+	POINT pt = {};
+	if (screenPt) pt = *screenPt;
+	else if (!GetCursorPos(&pt)) return NULL;
+	HWND w = WindowFromPoint(pt);
+	if (!w) return NULL;
+	HWND root = GetAncestor(w, GA_ROOT);
+	if (!root) return NULL;
+	HWND target = NULL;
+	if (VEduIsTracked(root)) {
+		target = root;
+	}
+	else {
+		// 标题条是我们建的 owned 窗口，压在宿主的顶边和两个上角上：按它 owner 的边算。
+		WCHAR cls[48] = {};
+		GetClassNameW(root, cls, _countof(cls));
+		if (wcscmp(cls, kEduCaptionClass) == 0) {
+			HWND owner = GetWindow(root, GW_OWNER);
+			if (owner && VEduIsTracked(owner)) target = owner;
+		}
+	}
+	if (!target) return NULL;
+	if (!IsWindowVisible(target) || IsIconic(target)) return NULL;
+	if (VEduFullScreenAllowed(target)) return NULL;
+	return VEduCursorForEdge(VEduEdgeHitTest(target, MAKELPARAM(pt.x, pt.y)));
+}
+
+// 窗口是不是处在最小化态。标准最小化看 IsIconic / WS_MINIMIZE；有的宿主（Go/Gio
+// 这类）最小化只是把自己搬到 -32000,-32000 缩成 160x28，样式位不一定跟着变 ——
+// 只认 IsIconic 的话，它会被当成「宿主又乱挪窗口」被钉位拽回来。
+static bool VEduWindowIsMinimized(HWND hWnd)
+{
+	if (!hWnd || !IsWindow(hWnd)) return false;
+	if (IsIconic(hWnd)) return true;
+	if (GetWindowLongW(hWnd, GWL_STYLE) & WS_MINIMIZE) return true;
+	RECT rc = {};
+	if (GetWindowRect(hWnd, &rc) && rc.left <= -30000 && rc.top <= -30000) return true;
+	return false;
+}
+
+// 这一次 WINDOWPOS 是不是最小化那一下（系统把窗口搬到 -32000,-32000、缩成
+// SM_CXMINIMIZED×SM_CYMINIMIZED）。多屏的负坐标不会到 -30000，不会误伤。
+static bool VEduPosIsMinimize(HWND hWnd, const WINDOWPOS* wp)
+{
+	if (hWnd && (GetWindowLongW(hWnd, GWL_STYLE) & WS_MINIMIZE)) return true;
+	if (wp && (wp->flags & SWP_NOMOVE) == 0 && wp->x <= -30000 && wp->y <= -30000) return true;
+	return false;
 }
 
 // 标题条占掉的那一截，记在窗口属性上，由 WM_NCCALCSIZE 把客户区让出去。
@@ -1644,10 +1720,15 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 			const int ny = g_eduCap.dragRect.top + dy;
 			// 先钉再挪：宿主在同一时刻把自己搬回屏幕中央的那一次会被这里挡掉。
 			VEduSetPinnedPos(g_eduCap.dragParent, nx, ny);
+			// 跨线程挪宿主用异步：同步 SetWindowPos 会等宿主窗口线程处理完才返回，
+			// 宿主正在画一帧时这边就卡住，标题条也排在后面不动 —— 拖起来一顿一顿的。
+			// 异步投过去，标题条同一拍跟上；松手时再做一次同步落位。
+			UINT moveFlags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+			if (GetWindowThreadProcessId(g_eduCap.dragParent, NULL) != GetCurrentThreadId())
+				moveFlags |= SWP_ASYNCWINDOWPOS;
 			const bool permit = g_eduPermitMove;
 			g_eduPermitMove = true;
-			raSetWindowPos(g_eduCap.dragParent, NULL, nx, ny, 0, 0,
-				SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+			raSetWindowPos(g_eduCap.dragParent, NULL, nx, ny, 0, 0, moveFlags);
 			g_eduPermitMove = permit;
 			// 标题条是独立窗口，不会跟着 owner 走，拖的时候得自己跟上去。
 			RECT rcFollow = g_eduCap.dragRect;
@@ -1705,6 +1786,21 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 	case WM_LBUTTONUP: {
 		if (g_eduCap.dragging) {
 			HWND parent = g_eduCap.dragParent;
+			// 拖动期间挪宿主用的是异步投递，松手时补一次同步落位：队列里可能还压着
+			// 上一格的请求，最终位置必须按松手这一刻定死。
+			if (parent && raSetWindowPos) {
+				POINT cur = {};
+				if (GetCursorPos(&cur)) {
+					const int nx = g_eduCap.dragRect.left + (cur.x - g_eduCap.dragCursor.x);
+					const int ny = g_eduCap.dragRect.top + (cur.y - g_eduCap.dragCursor.y);
+					VEduSetPinnedPos(parent, nx, ny);
+					const bool permit = g_eduPermitMove;
+					g_eduPermitMove = true;
+					raSetWindowPos(parent, NULL, nx, ny, 0, 0,
+						SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+					g_eduPermitMove = permit;
+				}
+			}
 			g_eduCap.dragging = false;
 			g_eduCap.dragParent = NULL;
 			VEduCapDragHoldEnd();
@@ -1713,6 +1809,7 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 				RECT rc = {};
 				if (GetWindowRect(parent, &rc)) {
 					VEduSetPinnedPos(parent, rc.left, rc.top);
+					VEduPlaceCaption(parent, hWnd, rc, VEduCaptionHeight(parent), true);
 					VDebugLog(L"drag end hwnd=%p rect=%d,%d %dx%d",
 						parent, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
 				}
@@ -1764,17 +1861,9 @@ static LRESULT CALLBACK VEduCaptionProcBody(HWND hWnd, UINT msg, WPARAM wParam, 
 		// 真正起缩放靠下面的 WM_LBUTTONDOWN 把按键转给 owner 的非客户区。
 		POINT pt = {};
 		if (GetCursorPos(&pt)) {
-			switch (VEduEdgeHitTest(GetParent(hWnd), MAKELPARAM(pt.x, pt.y))) {
-			case HTLEFT:
-			case HTRIGHT: SetCursor(LoadCursorW(NULL, IDC_SIZEWE)); return TRUE;
-			case HTTOP:
-			case HTBOTTOM: SetCursor(LoadCursorW(NULL, IDC_SIZENS)); return TRUE;
-			case HTTOPLEFT:
-			case HTBOTTOMRIGHT: SetCursor(LoadCursorW(NULL, IDC_SIZENWSE)); return TRUE;
-			case HTTOPRIGHT:
-			case HTBOTTOMLEFT: SetCursor(LoadCursorW(NULL, IDC_SIZENESW)); return TRUE;
-			default: break;
-			}
+			HCURSOR cur = VEduCursorForEdge(
+				VEduEdgeHitTest(GetParent(hWnd), MAKELPARAM(pt.x, pt.y)));
+			if (cur) { SetCursor(cur); return TRUE; }
 		}
 		SetCursor(LoadCursorW(NULL, IDC_ARROW));
 		return TRUE;
@@ -1913,6 +2002,18 @@ static void VEduPlaceCaption(HWND parent, HWND bar, const RECT& rcWin, int barH,
 	}
 }
 
+// 最小化了的广播窗口，标题条要跟着收起来。标准最小化时系统会连 owned 窗口一起藏；
+// 把窗口搬到 -32000,-32000 的那种（Go/Gio 宿主）系统不管，标题条会孤零零留在屏幕上。
+static void VEduTuckCaptionMinimized(HWND parent)
+{
+	if (!parent) return;
+	HWND bar = VEduCaptionOf(parent);
+	if (!bar || !IsWindowVisible(bar)) return;
+	RECT rc = {};
+	if (!GetWindowRect(parent, &rc) || rc.right <= rc.left) return;
+	VEduPlaceCaption(parent, bar, rc, 0, false);
+}
+
 // 标题条探针：只写日志，不改任何状态。
 //
 // 上一版（20261128-2035）直接上了「看不见就 ShowWindow、被压住就重提 z 序」的
@@ -1988,6 +2089,11 @@ static int VEduLayoutCaption(HWND parent)
 	if (!GetWindowRect(parent, &rcWin)) return 0;
 	const int ww = static_cast<int>(rcWin.right - rcWin.left);
 	const int wh = static_cast<int>(rcWin.bottom - rcWin.top);
+	// 最小化（含 -32000 那种）：标题条收起来，别按 -32000 那块的尺寸去摆。
+	if (VEduWindowIsMinimized(parent)) {
+		VEduTuckCaptionMinimized(parent);
+		return 0;
+	}
 	if (ww < 64 || wh < 64) {
 		// 尺寸异常时整条路径都提前返回，条永远不会被建 —— 探一下，看它是不是
 		// 卡在这个门槛上（宿主先摆 0×0 再摆真实尺寸的话就会）。
@@ -2118,6 +2224,9 @@ static volatile LONG g_eduFlashLog = 0;
 static bool VEduRestorePinnedNow(HWND hWnd)
 {
 	if (!forceWindowed || !hWnd) return false;
+	// 最小化全过程不参与：系统把窗口搬到 -32000,-32000、缩成 160x28 是一次正常的
+	// 最小化，钉位若把它按回原处，用户看到的就是「点最小化又冒出来」。
+	if (VEduWindowIsMinimized(hWnd)) return false;
 	if (g_eduPermitMove || g_eduUserSizing) return false;
 	// 拖标题条那段有自己的尺寸冻结（走的是 pin 步步更新），别在这里二次插手。
 	if (g_eduCapDragValid && hWnd == g_eduCapDragHwnd) return false;
@@ -2168,6 +2277,17 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		if (!forceWindowed || g_eduPermitMove) break;
 		WINDOWPOS* wp = reinterpret_cast<WINDOWPOS*>(lParam);
 		if (!wp) break;
+		// 最小化放行：Go/Gio 这类宿主（ClassLite）点最小化走的是 SetWindowPos 到
+		// -32000,-32000 + SM_CXMINIMIZED×SM_CYMINIMIZED，不是 ShowWindow(SW_MINIMIZE)。
+		// 不认这一下，下面的钉位会把它按回原处，紧接着 VEduRestorePinnedNow 拉回来 ——
+		// 用户看到的就是「点了最小化又立刻冒出来」。
+		if (VEduPosIsMinimize(hWnd, wp)) {
+			static volatile LONG s_minLog = 0;
+			if (InterlockedIncrement(&s_minLog) <= 8)
+				VDebugLog(L"minimize pass hwnd=%p %d,%d %dx%d",
+					hWnd, wp->x, wp->y, wp->cx, wp->cy);
+			break;
+		}
 		// 拖标题条这一段只许挪位置，尺寸冻结在按下去那一刻。宿主的保活也落在
 		// 这一段里，它写的是「0,0 整屏」——放过去就是窗口闪一下全屏再缩回来。
 		VEduCapDragHold(hWnd, wp->cx, wp->cy, wp->flags);
@@ -2304,6 +2424,22 @@ static LRESULT CALLBACK VEduDragSubclassProc(HWND hWnd, UINT msg, WPARAM wParam,
 		if (edge) return edge;
 		return DefWindowProcW(hWnd, msg, wParam, lParam);
 	}
+	// 边框那圈要显示缩放光标。宿主（Go/Gio 的 ClassLite）每帧都把光标设成箭头/NULL，
+	// 也不会因为 WM_NCHITTEST 返回 HTLEFT 就换光标 —— 光靠 GuardInput 那边替换 NULL
+	// 只能在宿主设 NULL 的时候生效，宿主自己设箭头那次还是会盖掉。这里在宿主处理
+	// WM_SETCURSOR 之前先按边缘判一次；不在边缘就照常交给宿主。
+	case WM_SETCURSOR:
+		if (forceWindowed && !nativeFrame) {
+			HCURSOR edgeCur = NULL;
+			POINT pt = {};
+			if (GetCursorPos(&pt))
+				edgeCur = VEduCursorForEdge(VEduEdgeHitTest(hWnd, MAKELPARAM(pt.x, pt.y)));
+			if (edgeCur) {
+				SetCursor(edgeCur);
+				return TRUE;
+			}
+		}
+		break;
 	// 拖边框的整段：从这里到 WM_EXITSIZEMOVE 之间谁都不许钉尺寸。
 	case WM_ENTERSIZEMOVE:
 		if (forceWindowed) {
@@ -4936,7 +5072,12 @@ void VEduSampleTrackedWindows()
 			continue;
 		}
 		// 最小化期间什么都不做：窗口矩形还是还原前那个，摆标题条、摆渲染层都没意义。
-		if (IsIconic(hWnd)) continue;
+		// 标准最小化看 IsIconic；搬到 -32000 的那种不是 iconic，只认 IsIconic 会让
+		// 巡查把 160x28 当「用户又拖小了」，把窗口化百分比记成 25%。
+		if (VEduWindowIsMinimized(hWnd)) {
+			VEduTuckCaptionMinimized(hWnd);
+			continue;
+		}
 		if (!IsWindowVisible(hWnd)) {
 			// 窗口露脸之前巡查整条跳过 —— 标题条也就一直没人建。这条日志用来证实
 			// 「窗口化瞬间 cap 是不是 0」，别再靠猜（上一版就是猜的）。
@@ -5448,6 +5589,42 @@ LONG_PTR WINAPI hkSetWindowLongPtrW(HWND hWnd, int nIndex, LONG_PTR dwNewLong)
 	return faSetWindowLongPtrW(hWnd, nIndex, dwNewLong);
 }
 
+// ShowWindow 里会（或可能会）把最小化窗口拉回来的那些命令。
+static bool VEduShowCmdRestores(int cmd)
+{
+	switch (cmd) {
+	case SW_SHOWNORMAL:
+	case SW_SHOWMAXIMIZED:
+	case SW_SHOWNOACTIVATE:
+	case SW_SHOW:
+	case SW_SHOWNA:
+	case SW_RESTORE:
+	case SW_SHOWDEFAULT:
+		return true;
+	default:
+		return false;
+	}
+}
+
+// 用户把广播窗口最小化之后，宿主下一拍就自己把它拉回来：ClassLite 学生端的保活
+// 约每秒一次 ShowWindow(还原/普通显示)。日志形状是 `pos pinned … -32000,-32000 160x28`
+// 之后 0.2~0.5 秒 `caption shown … at pin`（中间只有 ShowWindow 重建了标题条，
+// 带一条 `window hook re-entry api=SetWindowPos depth=1`）。用户看到的就是
+// 「点最小化又冒出来」。最小化这段时间里宿主自己发来的还原/显示一律吞掉；
+// 用户从任务栏还原走 Explorer 的跨进程调用，不经过这个进程的钩子，不受影响。
+static bool VEduBlockShowWhileMinimized(HWND hWnd, int nCmdShow, const wchar_t* api)
+{
+	if (!loaded || !forceWindowed || !hWnd) return false;
+	if (!VEduShowCmdRestores(nCmdShow)) return false;
+	if (VEduFullScreenAllowed(hWnd)) return false;
+	if (!VEduIsTracked(hWnd)) return false;
+	if (!VEduWindowIsMinimized(hWnd)) return false;
+	static volatile LONG s_log = 0;
+	if (InterlockedIncrement(&s_log) <= 16)
+		VDebugLog(L"minimized show blocked api=%s hwnd=%p cmd=%d", api, hWnd, nCmdShow);
+	return true;
+}
+
 BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow)
 {
 	HookEngine::DetourScope detourScope;
@@ -5455,6 +5632,7 @@ BOOL WINAPI hkShowWindow(HWND hWnd, int nCmdShow)
 	if (!gate.outer) return faShowWindow(hWnd, nCmdShow);
 	VTraceHook(L"hkShowWindow");
 	if (loaded && g_eduAsking && VEduIsAskBox(hWnd)) return faShowWindow(hWnd, nCmdShow);
+	if (loaded && VEduBlockShowWhileMinimized(hWnd, nCmdShow, L"ShowWindow")) return TRUE;
 	// 「窗口化之后后面是黑的」就是这一条。广播软件开始广播前会把桌面整个藏掉：
 	// 桌面窗口一隐藏，屏幕上那块再没有窗口负责绘制，DWM 直接填黑。以前广播窗口
 	// 铺满整屏看不出来，窗口改小之后全露出来了。
@@ -5572,6 +5750,7 @@ BOOL WINAPI hkShowWindowAsync(HWND hWnd, int nCmdShow)
 		VRecordBlock(L"ShowWindowAsync", L"hide %s blocked", cls[0] ? cls : L"-");
 		return TRUE;
 	}
+	if (VEduBlockShowWhileMinimized(hWnd, nCmdShow, L"ShowWindowAsync")) return TRUE;
 	return faShowWindowAsync(hWnd, nCmdShow);
 }
 
