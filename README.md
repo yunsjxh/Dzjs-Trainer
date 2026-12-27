@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="DzjsTrainerLogo256.png" width="96" alt="Dzjs Trainer">
+<img src="https://raw.githubusercontent.com/yunsjxh/Dzjs-Trainer/main/DzjsTrainerLogo256.png" width="96" alt="Dzjs Trainer">
 
 # Dzjs Trainer
 
