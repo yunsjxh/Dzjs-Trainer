@@ -48,6 +48,34 @@ Dzjs Trainer 是一个 Windows 电子教室工具，基于 JiYu Trainer 继续�
 - **广播窗口按比例缩放。** 拖动边框时画面保持原有比例，下次打开同类广播窗口时沿用上次的尺寸。全屏和置顶偏好也会保留。
 - **日志集中保存。** 运行日志按天保存，错误报告和崩溃转储集中在同一目录。「一键修复」遇到失败项时，日志会列出具体名称。
 
+### 同类软件对比
+
+**Dzjs Trainer 的广播窗口化面向所有电子教室设计。** [支持范围](#支持范围)列出的 8 款产品是目前已做适配的名单。广播窗口化采用跨品牌的通用规则，实际效果取决于软件版本和广播窗口的实现，尚未逐一验证所有产品。
+
+> **仅供参考。** 根据各项目公开文档整理，未做同环境实测。**「—」表示资料未明确说明**，不代表该项目缺少这项功能。各产品适配程度不同，列出的数量不等于兼容率。
+
+| 项目 | 公开列出的适配范围 | 自定义画面替换 | 广播窗口化 | 运行层级 |
+| --- | --- | --- | --- | --- |
+| **[Dzjs Trainer](#功能)** | **[极域、联想传奇、Veyon、WeeBack、矩联等 8 款](#支持范围)**，其他电子教室也可适配 | **[图片或循环视频](#替换画面)** | **[跨品牌通用，支持等比缩放、尺寸记忆和全屏切换](#课堂广播)** | **R3 主程序 + [R0 内核驱动](#运行要求)（x64，已实测加载）** |
+| [ECTools](https://github.com/eClassKiller/ECTools#readme) | 8 项，含极域、凌波、科优达、Veyon 等 | —（工具自身防截屏） | — | R3 |
+| [电子教室终结者](https://dzjszjz.nkxingxh.top/) | 8 项，含极域、凌波、科优达、Veyon 等 | — | — | R3 |
+| [SCLTK](https://github.com/MaxLHy0424/SCLTK#readme) | 内置及自定义规则，未列完整清单 | — | — | R3 |
+| [JiYu Trainer](https://github.com/imengyu/JiYuTrainer#readme) | 极域 | — | 全屏广播转窗口 | R3 |
+| [LtsTrainer](https://github.com/Residual-Ripple/LtsTrainer#readme) | 联想教学系统（NeiCloud） | — | 移动、缩放 | R3（默认构建不含旧版 32 位驱动） |
+| [CloudTrainer](https://github.com/Residual-Ripple/CloudTrainer#readme) | 联想电子教室（NeiCloud） | — | 拖动、最小化、置顶设置 | R3 |
+| [MythwareToolkit](https://github.com/BengbuGuards/MythwareToolkit#readme) | 极域、学生机房管理助手 | —（工具窗口防截屏） | 窗口与全屏切换 | R3 |
+| [MythwareKiller](https://github.com/LaplaceOrange/MythwareKiller#readme) | 极域 | — | 支持窗口化 | R3 |
+| [Jiyu-Killer-Classic](https://gitcode.com/SQY0326/Jiyu-Killer) | 极域 | —（画面暂停） | 窗口与全屏切换 | R3 |
+| [jiyu-closed](https://github.com/czy-cmd/jiyu-closed#readme) | 极域 V6 | —（画面冻结） | — | R3 |
+| [XiyanRuoXue-Toolbox](https://github.com/Zhou-Yujing114514/XiyanRuoXue-Toolbox#readme) | 极域 | —（黑屏控制） | — | R3 |
+| [JiyuKiller2](https://github.com/111111edf/JiyuKiller2/blob/master/docs/07-main.md) | — | —（本机视频预览） | — | R3 |
+
+**运行层级**按组件标注。R3 表示主程序在用户态运行，R0 表示驱动加载后在内核态运行。Dzjs Trainer 的 x64 驱动已在 Windows 11 上[验证加载和通信](#运行要求)。表中单列 R3 的项目仅确认了主程序的运行层级，未核实是否另有可加载的内核驱动。
+
+**广播窗口化**决定你在本机怎样观看教师演示。**自定义画面替换**指在受支持的采集方式下，教师端收到你指定的图片或视频。括号里列出的是相关功能，单独具备这些功能还不足以确认支持自定义替换。
+
+同样列出 8 项，适配对象也有差别。Dzjs Trainer 的名单中有联想传奇、WeeBack 和矩联，ECTools 与电子教室终结者的名单中有凌波、科优达和希沃管家。选择时可先核对机房实际使用的产品和版本。
+
 ## 开始使用
 
 > **启动前请确认设备授权。** 自 v1.0.9 起，程序启动后会自动尝试移除极域的部分过滤驱动，并定期复查。退出程序不会自动恢复这些驱动。
