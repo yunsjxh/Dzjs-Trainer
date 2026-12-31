@@ -6,7 +6,7 @@
 
 **Windows 电子教室工具 · 广播窗口化 · 系统修复 · 驱动管理 · x86 主程序 + x64 驱动**
 
-**当前版本：v1.0.9.2** · [窗口化宿主兼容性修复](#广播窗口与画面比例)
+**当前版本：v1.0.9.3** · [启动动画、公告栏与界面统一](#功能)
 
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](#许可证)
 [![Release](https://img.shields.io/github/v/release/yunsjxh/Dzjs-Trainer?style=flat-square&color=green)](https://github.com/yunsjxh/Dzjs-Trainer/releases/latest)
