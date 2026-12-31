@@ -443,6 +443,8 @@ private:
 	void PaintLaunchSplash(Gdiplus::Graphics& g, int width, int height, float masterOpacity);
 	void StartLaunchSplash();
 	void FinishLaunchSplash();
+	// 启动画面结束（播完或被跳过）：接着提示许可协议、弹出启动公告。
+	void OnLaunchSplashFinished();
 	// 启动动画：主窗口首次显示时在窗口里播放一遍（约 3.3 秒，可点击或按键跳过）。
 	bool launchSplashActive = false;
 	ULONGLONG launchSplashStart = 0;
@@ -513,7 +515,8 @@ private:
 	bool ProtectDialogVisible() const { return protectDialogVisible; }
 	bool ModalDialogVisible() const {
 		return UpdateDialogVisible() || ProcessPickerVisible() || ProtectDialogVisible() ||
-			FeedbackDialogVisible() || MarketDialogVisible();
+			FeedbackDialogVisible() || MarketDialogVisible() || AgreementDialogVisible() ||
+			AppPromptVisible() || NoticePopupVisible();
 	}
 	void PaintProtectDialog(Gdiplus::Graphics& g, int width, int height);
 	void OpenProtectDialog();
@@ -570,11 +573,78 @@ private:
 	RECT noticeViewportRect{};
 	RECT noticeRefreshRect{};
 	void EnterNoticePage();
-	void StartNoticeFetch(bool userInitiated);
+	void StartNoticeFetch(bool userInitiated, bool startup = false);
 	void FinishNoticeFetch(bool ok, const std::string& body, const std::wstring& error);
 	void PaintNotice(Gdiplus::Graphics& g, int width, int height, int offsetY);
 	void ScrollNotice(int notches);
 	int HitNoticePageAt(POINT point) const;
+
+	// 启动后的公告提示（伪窗口）：不占系统对话框，画在主界面上的圆角卡片。
+	bool noticePopupVisible = false;
+	bool noticePopupPending = false;
+	bool noticeStartupFetchPending = false;
+	float noticePopupAppear = 0.0f;
+	float noticePopupScroll = 0.0f;
+	float noticePopupContentHeight = 0.0f;
+	RECT noticePopupViewportRect{};
+	RECT noticePopupPrimaryRect{};
+	RECT noticePopupSecondaryRect{};
+	std::vector<NoticeItem> noticePopupItems;
+	bool NoticePopupVisible() const { return noticePopupVisible; }
+	void TryShowNoticePopup();
+	void OpenNoticePopup();
+	void CloseNoticePopup();
+	void PaintNoticePopup(Gdiplus::Graphics& g, int width, int height);
+	int HitNoticePopupAt(POINT point) const;
+	bool HandleNoticePopupClick(POINT point);
+	void ScrollNoticePopup(int notches);
+
+	// 许可协议（自绘伪窗口）：启动画面播完后询问；同意写 ini，不同意卸载驱动并关闭。
+	bool agreementDialogVisible = false;
+	float agreementDialogAppear = 0.0f;
+	bool agreementPrompted = false;
+	RECT agreementPrimaryRect{};
+	RECT agreementSecondaryRect{};
+	bool AgreementDialogVisible() const { return agreementDialogVisible; }
+	void PromptAgreementIfNeeded();
+	void ShowAgreementDialog();
+	void AcceptAgreement();
+	void DeclineAgreement();
+	void PaintAgreementDialog(Gdiplus::Graphics& g, int width, int height);
+	int HitAgreementDialogAt(POINT point) const;
+	bool HandleAgreementDialogClick(POINT point);
+
+	// 通用提示 / 确认弹窗：替换各处原生 MessageBox，样式跟主界面一致。
+	struct AppPromptState {
+		bool visible = false;
+		float appear = 0.0f;
+		std::wstring title;
+		std::wstring body;
+		std::wstring confirmLabel;
+		std::wstring cancelLabel;
+		bool showCancel = false;
+		bool danger = false;
+		float scroll = 0.0f;
+		float contentHeight = 0.0f;
+		RECT viewportRect{};
+		RECT primaryRect{};
+		RECT secondaryRect{};
+		std::function<void()> onConfirm;
+	};
+	AppPromptState appPrompt;
+	bool AppPromptVisible() const { return appPrompt.visible; }
+	void ShowAppPrompt(const std::wstring& title, const std::wstring& body,
+		const std::wstring& confirmLabel, bool showCancel, const std::wstring& cancelLabel,
+		bool danger, std::function<void()> onConfirm);
+	void ShowAppAlert(const std::wstring& title, const std::wstring& body);
+	void ShowAppConfirm(const std::wstring& title, const std::wstring& body,
+		const std::wstring& confirmLabel, std::function<void()> onConfirm,
+		bool danger = false, const std::wstring& cancelLabel = L"取消");
+	void CloseAppPrompt();
+	void PaintAppPrompt(Gdiplus::Graphics& g, int width, int height);
+	int HitAppPromptAt(POINT point) const;
+	bool HandleAppPromptClick(POINT point);
+	void ScrollAppPrompt(int notches);
 	// 「交流群」页：上半是 QQ 群入口，下半是官网拉来的更新日志。
 	// 日志不落盘，只在内存里留一份；进页面时取一次，失败可点重试。
 	struct ChangelogEntry {

@@ -283,6 +283,8 @@ constexpr UINT WM_MARKET_DOWNLOAD_DONE = WM_APP + 57;
 constexpr UINT WM_MARKET_DOWNLOAD_PROGRESS = WM_APP + 58;
 // 公告栏（purpose=notice）的加密 API 请求完成后交回 UI 线程。
 constexpr UINT WM_NOTICE_DONE = WM_APP + 59;
+// 启动画面结束且不在 WM_PAINT 里时，通知 UI 线程去弹许可协议 / 启动公告。
+constexpr UINT WM_SPLASH_FINISHED = WM_APP + 60;
 
 // 聊天室 / 应用市场的后台请求上下文。线程只写自己的结构，PostMessage 把指针
 // 交回 UI 线程释放；PostMessage 失败（窗口已销毁）时由线程自己 delete。
@@ -444,6 +446,13 @@ constexpr int kMarketReviewCancel = 303;
 constexpr int kMarketStarFirst = 304;
 // 公告栏的刷新按钮。hoverProgress 320 格，309 还没人用。
 constexpr int kNoticeRefresh = 309;
+// 自绘弹窗的按钮：许可协议 / 通用提示确认 / 启动公告弹窗。
+constexpr int kAgreementPrimary = 310;
+constexpr int kAgreementSecondary = 311;
+constexpr int kAppPromptPrimary = 312;
+constexpr int kAppPromptSecondary = 313;
+constexpr int kNoticePopupPrimary = 314;
+constexpr int kNoticePopupSecondary = 315;
 // 赞助页地址。键盘回车和按钮点击都往这里跳，只留一份。
 constexpr wchar_t kSponsorSupportUrl[] = L"https://ifdian.net/a/yunsjxh";
 constexpr int kFeedbackDescEdit = 47001;
@@ -3431,6 +3440,13 @@ MainWindow::MainWindow()
 		EnsureAnimationTimer();
 	}
 	UpdateWindow(_hWnd);
+	// 启动后自动检查公告：后台线程在启动画面播放期间就把结果取回来，
+	// 播完若还没同意协议，公告弹窗会排在协议后面。
+	StartNoticeFetch(false, true);
+	if (!launchSplashActive) {
+		PromptAgreementIfNeeded();
+		TryShowNoticePopup();
+	}
 }
 
 void MainWindow::ApplyDpiChange(int dpi, const RECT* suggested)
@@ -3849,6 +3865,15 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 		ScreenToClient(hwnd, &point);
 		self->PointToLogical(point);
+		if (self->AgreementDialogVisible()) return 0;
+		if (self->AppPromptVisible()) {
+			self->ScrollAppPrompt(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+			return 0;
+		}
+		if (self->NoticePopupVisible()) {
+			self->ScrollNoticePopup(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+			return 0;
+		}
 		if (self->ProcessPickerVisible()) {
 			const int notches = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
 			const int rows = (std::max)(1, self->processPicker.rowCount);
@@ -3928,6 +3953,30 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		// 只是记住按下的目标，用来给按钮画"按下去"的样子；真正的动作仍在抬起时执行。
 		POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 		self->PointToLogical(point);
+		if (self->AgreementDialogVisible()) {
+			self->pressTarget = self->HitAgreementDialogAt(point);
+			if (self->pressTarget >= 0) {
+				self->EnsureAnimationTimer();
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+		}
+		if (self->AppPromptVisible()) {
+			self->pressTarget = self->HitAppPromptAt(point);
+			if (self->pressTarget >= 0) {
+				self->EnsureAnimationTimer();
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+		}
+		if (self->NoticePopupVisible()) {
+			self->pressTarget = self->HitNoticePopupAt(point);
+			if (self->pressTarget >= 0) {
+				self->EnsureAnimationTimer();
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+		}
 		if (self->ProcessPickerVisible()) {
 			self->pressTarget = self->HitProcessPickerAt(point);
 			if (self->pressTarget >= 0) {
@@ -3990,6 +4039,34 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		// 启动动画期间按任意键跳过。
 		if (self->launchSplashActive) {
 			self->FinishLaunchSplash();
+			return 0;
+		}
+		// 许可协议是最高优先级模态弹窗：Tab 在同意/不同意之间转，回车或空格触发；
+		// Esc 不当作不同意，退出必须有明确的一次点击或 Enter，避免误按直接关程序。
+		if (self->AgreementDialogVisible()) {
+			if (wParam == VK_TAB) {
+				self->MoveFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+				return 0;
+			}
+			if (wParam == VK_RETURN || wParam == VK_SPACE) self->ActivateFocus();
+			return 0;
+		}
+		if (self->AppPromptVisible()) {
+			if (wParam == VK_TAB) {
+				self->MoveFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+				return 0;
+			}
+			if (wParam == VK_RETURN || wParam == VK_SPACE) self->ActivateFocus();
+			else if (wParam == VK_ESCAPE) self->CloseAppPrompt();
+			return 0;
+		}
+		if (self->NoticePopupVisible()) {
+			if (wParam == VK_TAB) {
+				self->MoveFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+				return 0;
+			}
+			if (wParam == VK_RETURN || wParam == VK_SPACE) self->ActivateFocus();
+			else if (wParam == VK_ESCAPE) self->CloseNoticePopup();
 			return 0;
 		}
 		// 进程选择器是模态的：上下选行、回车执行、Esc 取消，其余按键全吃掉。
@@ -4085,6 +4162,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		break;
 	case WM_CHAR:
 		if (self->launchSplashActive) return 0;
+		if (self->AgreementDialogVisible() || self->AppPromptVisible() || self->NoticePopupVisible()) return 0;
 		// 搜索框是自绘的，没有原生 EDIT 帮忙收字符，只能在这里取。
 		if (self->ProcessPickerVisible()) {
 			self->HandleProcessPickerKey(message, wParam);
@@ -4098,6 +4176,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		}
 		break;
 	case WM_TIMER: self->OnWmTimer(wParam); return 0;
+	case WM_SPLASH_FINISHED: self->OnLaunchSplashFinished(); return 0;
 	case WM_COMMAND: self->OnWmCommand(wParam); return 0;
 	case WM_DRAWITEM: {
 		auto item = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
@@ -4944,6 +5023,9 @@ void MainWindow::Paint()
 		splashElapsed = static_cast<double>(GetTickCount64() - launchSplashStart);
 		if (splashElapsed >= static_cast<double>(kLaunchSplashTotalMs)) {
 			launchSplashActive = false;
+			// 启动画面恰好在绘制期间走完：弹窗不能从 WM_PAINT 里同步开，
+			// 投递回去，等这一帧画完再问协议 / 弹公告。
+			PostMessageW(_hWnd, WM_SPLASH_FINISHED, 0, 0);
 		} else {
 			splashThisFrame = true;
 		}
@@ -4993,6 +5075,10 @@ void MainWindow::Paint()
 		PaintFeedbackDialog(g, width, height);
 		PaintProcessPicker(g, width, height);
 		PaintMarketDialog(g, width, height);
+		// 新一套自绘弹窗：公告提示 → 通用提示/确认 → 许可协议（优先级从低到高）。
+		PaintNoticePopup(g, width, height);
+		PaintAppPrompt(g, width, height);
+		PaintAgreementDialog(g, width, height);
 	}
 	if (splashThisFrame) {
 		float master = 1.0f;
@@ -5279,8 +5365,7 @@ void MainWindow::RequestSuperTopmost()
 			std::to_wstring(static_cast<unsigned long>(launch.error));
 		ShowFastTip(L"超级置顶启动失败");
 		if (currentLogger) currentLogger->LogError(L"超级置顶启动失败: %s", detail.c_str());
-		MessageBoxW(_hWnd, detail.c_str(), L"超级置顶启动失败",
-			MB_OK | MB_ICONERROR | MB_TOPMOST);
+		ShowAppAlert(L"超级置顶启动失败", detail);
 		return;
 	}
 	bool bandApplied = false;
@@ -9963,6 +10048,12 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	// 面板上的按钮：Tab 转过去之后 ActivateFocus() 也是靠这里取矩形再仿一次点击，
 	// 漏一个就等于那颗按钮只能鼠标点。
 	case kProtectDialogClose: found = protectDialogCloseRect; break;
+	case kAgreementPrimary: found = agreementPrimaryRect; break;
+	case kAgreementSecondary: found = agreementSecondaryRect; break;
+	case kAppPromptPrimary: found = appPrompt.primaryRect; break;
+	case kAppPromptSecondary: found = appPrompt.secondaryRect; break;
+	case kNoticePopupPrimary: found = noticePopupPrimaryRect; break;
+	case kNoticePopupSecondary: found = noticePopupSecondaryRect; break;
 	case kFeedbackCancel: found = feedbackCancelRect; break;
 	case kFeedbackSubmit: found = feedbackSubmitRect; break;
 	case 0: case 1: case 2: case 3: case 4:
@@ -10104,6 +10195,21 @@ std::vector<int> MainWindow::FocusableTargets() const
 {
 	std::vector<int> list;
 	// 弹窗是模态的：Tab 只在它自己的按钮之间转。
+	if (AgreementDialogVisible()) {
+		if (!IsRectEmpty(&agreementPrimaryRect)) list.push_back(kAgreementPrimary);
+		if (!IsRectEmpty(&agreementSecondaryRect)) list.push_back(kAgreementSecondary);
+		return list;
+	}
+	if (AppPromptVisible()) {
+		if (!IsRectEmpty(&appPrompt.primaryRect)) list.push_back(kAppPromptPrimary);
+		if (!IsRectEmpty(&appPrompt.secondaryRect)) list.push_back(kAppPromptSecondary);
+		return list;
+	}
+	if (NoticePopupVisible()) {
+		if (!IsRectEmpty(&noticePopupPrimaryRect)) list.push_back(kNoticePopupPrimary);
+		if (!IsRectEmpty(&noticePopupSecondaryRect)) list.push_back(kNoticePopupSecondary);
+		return list;
+	}
 	if (ProcessPickerVisible()) {
 		if (TargetRect(kProcessPickerPrimary, nullptr)) list.push_back(kProcessPickerPrimary);
 		if (TargetRect(kProcessPickerSecondary, nullptr)) list.push_back(kProcessPickerSecondary);
@@ -10309,6 +10415,24 @@ float MainWindow::AnimateToggle(int index, bool on)
 void MainWindow::UpdateHover(POINT point)
 {
 	// 弹窗期间只认弹窗里的控件，底下的界面不该再跟着鼠标亮。
+	if (AgreementDialogVisible()) {
+		const int dialogTarget = HitAgreementDialogAt(point);
+		SetCursor(LoadCursorW(nullptr, dialogTarget >= 0 ? IDC_HAND : IDC_ARROW));
+		if (dialogTarget != hoverTarget) { hoverTarget = dialogTarget; EnsureAnimationTimer(); InvalidateRect(_hWnd, nullptr, FALSE); }
+		return;
+	}
+	if (AppPromptVisible()) {
+		const int dialogTarget = HitAppPromptAt(point);
+		SetCursor(LoadCursorW(nullptr, dialogTarget >= 0 ? IDC_HAND : IDC_ARROW));
+		if (dialogTarget != hoverTarget) { hoverTarget = dialogTarget; EnsureAnimationTimer(); InvalidateRect(_hWnd, nullptr, FALSE); }
+		return;
+	}
+	if (NoticePopupVisible()) {
+		const int dialogTarget = HitNoticePopupAt(point);
+		SetCursor(LoadCursorW(nullptr, dialogTarget >= 0 ? IDC_HAND : IDC_ARROW));
+		if (dialogTarget != hoverTarget) { hoverTarget = dialogTarget; EnsureAnimationTimer(); InvalidateRect(_hWnd, nullptr, FALSE); }
+		return;
+	}
 	if (ProcessPickerVisible()) {
 		UpdateProcessPickerHover(point);
 		return;
@@ -10368,6 +10492,18 @@ void MainWindow::UpdateHover(POINT point)
 void MainWindow::HandleClick(POINT point)
 {
 	// 模态弹窗吃掉所有点击，连空白处也不往下传。
+	if (AgreementDialogVisible()) {
+		HandleAgreementDialogClick(point);
+		return;
+	}
+	if (AppPromptVisible()) {
+		HandleAppPromptClick(point);
+		return;
+	}
+	if (NoticePopupVisible()) {
+		HandleNoticePopupClick(point);
+		return;
+	}
 	if (ProcessPickerVisible()) {
 		HandleProcessPickerClick(point);
 		return;
@@ -11835,15 +11971,15 @@ void MainWindow::FinishEmbeddedTeacherLaunch(TeacherLaunchContext& context)
 		if (!context.failure.empty()) {
 			const std::wstring detail = L"教师端程序没有释放出来。\n\n" + context.failure;
 			if (currentLogger) currentLogger->LogError2(L"启动教师端失败：%s", context.failure.c_str());
-			MessageBoxW(_hWnd, detail.c_str(), L"网络工具", MB_OK | MB_ICONERROR | MB_TOPMOST);
+			ShowAppAlert(L"网络工具", detail);
 		} else {
 			if (currentLogger)
 				currentLogger->LogError2(L"启动教师端失败 path=%s err=%lu",
 					context.executable.c_str(), context.error);
-			wchar_t detail[512]{};
+			wchar_t detail[1024]{};
 			swprintf_s(detail, L"启动教师端失败，请检查 TeacherEndpoint 文件和依赖库。\n\n%s\n错误码 %lu",
 				context.executable.c_str(), context.error);
-			MessageBoxW(_hWnd, detail, L"网络工具", MB_OK | MB_ICONERROR | MB_TOPMOST);
+			ShowAppAlert(L"网络工具", detail);
 		}
 		InvalidateRect(_hWnd, nullptr, FALSE);
 		return;
@@ -11904,7 +12040,7 @@ void MainWindow::EnterStandaloneTeacherGui()
 			L"软件把它拦了，把程序目录加成信任再试。\n\n"
 			L"日志里会记下这个 pid 的窗口清单，导出来能给开发者看。",
 			teacherProcessId);
-		MessageBoxW(_hWnd, detail, L"网络工具", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+		ShowAppAlert(L"网络工具", detail);
 	}
 	AppendNetworkResult(target
 		? L"教师端没有 FLTK 窗口，已改为独立窗口运行"
@@ -12184,7 +12320,7 @@ void MainWindow::ResolveTeacherCrashReport()
 		L"一是 64 位 VC++ 运行库（vc_redist.x64）版本太旧或残缺；\n"
 		L"二是杀毒或安全软件在启动时拦了它。\n\n"
 		L"要定位的话，把程序日志导出来就行，里面那行「教师端崩溃详情」写明了崩在哪个模块。";
-	MessageBoxW(_hWnd, message.c_str(), L"网络工具", MB_OK | MB_ICONERROR | MB_TOPMOST);
+	ShowAppAlert(L"网络工具", message);
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
@@ -12242,15 +12378,21 @@ void MainWindow::HandleNetworkCommand(int command)
 	if ((command == IDC_NET_SEND_MESSAGE || command == IDC_NET_SEND_COMMAND) && payload.empty()) {
 		AppendNetworkResult(L"\u8bf7\u5148\u8f93\u5165\u5185\u5bb9"); return;
 	}
-	if ((command == IDC_NET_SHUTDOWN || command == IDC_NET_REBOOT) &&
-		MessageBoxW(_hWnd, L"\u786e\u5b9a\u5411\u76ee\u6807\u8bbe\u5907\u53d1\u9001\u8be5\u64cd\u4f5c\uff1f", L"Dzjs Trainer", MB_YESNO | MB_ICONWARNING | MB_TOPMOST) != IDYES) return;
-	for (auto ip : ips) {
-		if (command == IDC_NET_SEND_MESSAGE) attack->SendText(ip, port, payload);
-		else if (command == IDC_NET_SEND_COMMAND) attack->SendCommand(ip, port, payload);
-		else if (command == IDC_NET_SHUTDOWN) attack->SendShutdown(ip, port);
-		else if (command == IDC_NET_REBOOT) attack->SendReboot(ip, port);
+	auto dispatch = [this, attack, command, port, payload, ips]() mutable {
+		for (auto ip : ips) {
+			if (command == IDC_NET_SEND_MESSAGE) attack->SendText(ip, port, payload);
+			else if (command == IDC_NET_SEND_COMMAND) attack->SendCommand(ip, port, payload);
+			else if (command == IDC_NET_SHUTDOWN) attack->SendShutdown(ip, port);
+			else if (command == IDC_NET_REBOOT) attack->SendReboot(ip, port);
+		}
+		AppendNetworkResult(L"\u64cd\u4f5c\u5df2\u63d0\u4ea4");
+	};
+	if (command == IDC_NET_SHUTDOWN || command == IDC_NET_REBOOT) {
+		ShowAppConfirm(L"确认操作", L"确定向目标设备发送该操作？", L"发送",
+			std::move(dispatch), true, L"取消");
+		return;
 	}
-	AppendNetworkResult(L"\u64cd\u4f5c\u5df2\u63d0\u4ea4");
+	dispatch();
 }
 
 // ============================================================================
@@ -12777,10 +12919,9 @@ void MainWindow::ShowEduMenu()
 
 void MainWindow::ShowHelp()
 {
-	MessageBoxW(_hWnd,
-		L"Dzjs Trainer \u4f1a\u81ea\u52a8\u68c0\u6d4b\u5e76\u63a7\u5236\u6781\u57df\u53ca\u5176\u4ed6\u7535\u5b50\u6559\u5ba4\u7684\u8fdb\u7a0b\u3002\n\n"
-		L"\u53ef\u5728\u201c\u9632\u62a4\u7b56\u7565\u201d\u4e2d\u8c03\u6574\u8fdc\u7a0b\u64cd\u4f5c\u6743\u9650\uff0c\u5728\u201c\u8fd0\u884c\u65e5\u5fd7\u201d\u4e2d\u67e5\u770b\u5b9e\u65f6\u72b6\u6001\u3002",
-		L"Dzjs Trainer \u5e2e\u52a9", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+	ShowAppAlert(L"Dzjs Trainer 帮助",
+		L"Dzjs Trainer 会自动检测并控制极域及其他电子教室的进程。\n\n"
+		L"可在“防护策略”中调整远程操作权限，在“运行日志”中查看实时状态。");
 }
 
 void MainWindow::ExportLogs()
@@ -13254,23 +13395,23 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 		DestroyWindow(_hWnd);
 		break; }
 	case CMD_POWER_SHUTDOWN:
-		if (MessageBoxW(_hWnd, L"\u786e\u5b9a\u5173\u95ed\u8ba1\u7b97\u673a\uff1f", L"Dzjs Trainer", MB_YESNO | MB_ICONWARNING | MB_TOPMOST) == IDYES) {
+		ShowAppConfirm(L"关闭计算机", L"确定关闭计算机？", L"关机", [this]() {
 			// 拦的是"别人发起的关机"，自己点菜单当然要放行。
 			allowShutdown = true;
 			if (!ExitWindowsEx(EWX_SHUTDOWN | EWX_FORCE, 0)) {
 				allowShutdown = false;
-				ShowFastTip(L"\u5173\u673a\u8bf7\u6c42\u6ca1\u53d1\u51fa\u53bb\uff0c\u53ef\u80fd\u6ca1\u6709\u6743\u9650");
+				ShowFastTip(L"关机请求没发出去，可能没有权限");
 			}
-		}
+		}, true, L"取消");
 		break;
 	case CMD_POWER_RESTART:
-		if (MessageBoxW(_hWnd, L"\u786e\u5b9a\u91cd\u65b0\u542f\u52a8\u8ba1\u7b97\u673a\uff1f", L"Dzjs Trainer", MB_YESNO | MB_ICONWARNING | MB_TOPMOST) == IDYES) {
+		ShowAppConfirm(L"重新启动计算机", L"确定重新启动计算机？", L"重启", [this]() {
 			allowShutdown = true;
 			if (!ExitWindowsEx(EWX_REBOOT | EWX_FORCE, 0)) {
 				allowShutdown = false;
-				ShowFastTip(L"\u91cd\u542f\u8bf7\u6c42\u6ca1\u53d1\u51fa\u53bb\uff0c\u53ef\u80fd\u6ca1\u6709\u6743\u9650");
+				ShowFastTip(L"重启请求没发出去，可能没有权限");
 			}
-		}
+		}, true, L"取消");
 		break;
 	case CMD_END_JIYU:
 		// 「结束/启动」都是慢操作（杀进程、等退出、清扫上游、盯梢），一律排到
@@ -13337,6 +13478,14 @@ void MainWindow::FinishLaunchSplash()
 	if (!launchSplashActive) return;
 	launchSplashActive = false;
 	if (_hWnd) InvalidateRect(_hWnd, nullptr, FALSE);
+	OnLaunchSplashFinished();
+}
+
+void MainWindow::OnLaunchSplashFinished()
+{
+	// 顺序：许可协议优先（模态），同意后由 AcceptAgreement 接着尝试弹公告。
+	PromptAgreementIfNeeded();
+	TryShowNoticePopup();
 }
 
 void MainWindow::OnWmTimer(WPARAM timer)
@@ -13367,6 +13516,7 @@ void MainWindow::OnWmTimer(WPARAM timer)
 	if (timer == TIMER_SERVICE_POLL) {
 		PollEmbeddedTeacherGui();
 		PollTeacherService();
+		if (noticePopupPending) TryShowNoticePopup();
 		return;
 	}
 	if (timer == TIMER_CHAT_POLL) {
@@ -13384,7 +13534,10 @@ void MainWindow::OnWmTimer(WPARAM timer)
 
 		// 启动动画在跑：每帧都要重画，时间到后交还给主界面。
 		if (launchSplashActive) {
-			if (now - launchSplashStart >= kLaunchSplashTotalMs) launchSplashActive = false;
+			if (now - launchSplashStart >= kLaunchSplashTotalMs) {
+				launchSplashActive = false;
+				OnLaunchSplashFinished();
+			}
 			needsPaint = true;
 		}
 
@@ -13434,6 +13587,11 @@ void MainWindow::OnWmTimer(WPARAM timer)
 		// 进程选择器：只有入场淡入，没有持续动画。
 		if (ProcessPickerVisible() && approach(processPicker.appear, 1.0f, 0.06)) needsPaint = true;
 		if (ProtectDialogVisible() && approach(protectDialogAppear, 1.0f, 0.06)) needsPaint = true;
+		if (AgreementDialogVisible() && approach(agreementDialogAppear, 1.0f, 0.06)) needsPaint = true;
+		if (AppPromptVisible() && approach(appPrompt.appear, 1.0f, 0.06)) needsPaint = true;
+		if (NoticePopupVisible() && approach(noticePopupAppear, 1.0f, 0.06)) needsPaint = true;
+		// 有别的高优先级弹窗占着时公告先排队，等它关掉（定时器或关闭回调）再弹。
+		if (noticePopupPending) TryShowNoticePopup();
 		if (FeedbackDialogVisible() && approach(feedbackDialogAppear, 1.0f, 0.06)) {
 			needsPaint = true;
 			// 原生 EDIT 不能跟着淡入：底色铺到三成才露头，顺带把位置再校一次
@@ -13800,28 +13958,27 @@ void MainWindow::UnloadDriverAt(int driverIndex)
 		prompt += L"\n注意：这是引导/系统启动类型驱动，卸载后重启若设备异常，需进安全模式或恢复环境处理。\n";
 	}
 	prompt += L"\n用途推测：" + driver.purpose + L"\n是否继续？";
-	if (MessageBoxW(_hWnd, prompt.c_str(), L"驱动管理 · 卸载确认",
-			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) != IDYES) {
-		return;
-	}
-	auto* param = new DriverUnloadThreadParam();
-	param->window = _hWnd;
-	param->driver = driver;
-	dmUnloadRunning = true;
-	dmActionStatus = L"正在卸载 " + driver.service + L"…";
-	dmActionFailed = false;
-	HANDLE thread = CreateThread(nullptr, 0, DriverUnloadThreadProc, param, 0, nullptr);
-	if (!thread) {
-		delete param;
-		dmUnloadRunning = false;
-		dmActionStatus = L"无法启动卸载线程";
-		dmActionFailed = true;
-	}
-	else {
-		CloseHandle(thread);
-	}
-	ShowFastTip(dmActionStatus.c_str());
-	InvalidateRect(_hWnd, nullptr, FALSE);
+	ShowAppConfirm(L"驱动管理 · 卸载确认", prompt, L"卸载", [this, driver]() {
+		if (dmUnloadRunning || dmForceRunning) return;
+		auto* param = new DriverUnloadThreadParam();
+		param->window = _hWnd;
+		param->driver = driver;
+		dmUnloadRunning = true;
+		dmActionStatus = L"正在卸载 " + driver.service + L"…";
+		dmActionFailed = false;
+		HANDLE thread = CreateThread(nullptr, 0, DriverUnloadThreadProc, param, 0, nullptr);
+		if (!thread) {
+			delete param;
+			dmUnloadRunning = false;
+			dmActionStatus = L"无法启动卸载线程";
+			dmActionFailed = true;
+		}
+		else {
+			CloseHandle(thread);
+		}
+		ShowFastTip(dmActionStatus.c_str());
+		InvalidateRect(_hWnd, nullptr, FALSE);
+	}, true, L"取消");
 }
 
 void MainWindow::FinishDriverUnload(DmUnloadResult* result)
@@ -13870,28 +14027,27 @@ void MainWindow::ForceUnloadDriverAt(int driverIndex)
 		prompt += L"\n该驱动当前挂在设备栈上：" + driver.attachments[0].text + L"\n";
 	}
 	prompt += L"\n用途推测：" + driver.purpose + L"\n是否继续？";
-	if (MessageBoxW(_hWnd, prompt.c_str(), L"驱动管理 · 强拆确认",
-			MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) != IDYES) {
-		return;
-	}
-	auto* param = new DriverForceThreadParam();
-	param->window = _hWnd;
-	param->service = driver.service;
-	dmForceRunning = true;
-	dmActionStatus = L"正在强拆 " + driver.service + L"…";
-	dmActionFailed = false;
-	HANDLE thread = CreateThread(nullptr, 0, DriverForceThreadProc, param, 0, nullptr);
-	if (!thread) {
-		delete param;
-		dmForceRunning = false;
-		dmActionStatus = L"无法启动强拆线程";
-		dmActionFailed = true;
-	}
-	else {
-		CloseHandle(thread);
-	}
-	ShowFastTip(dmActionStatus.c_str());
-	InvalidateRect(_hWnd, nullptr, FALSE);
+	ShowAppConfirm(L"驱动管理 · 强拆确认", prompt, L"强拆", [this, driver]() {
+		if (dmForceRunning || dmUnloadRunning) return;
+		auto* param = new DriverForceThreadParam();
+		param->window = _hWnd;
+		param->service = driver.service;
+		dmForceRunning = true;
+		dmActionStatus = L"正在强拆 " + driver.service + L"…";
+		dmActionFailed = false;
+		HANDLE thread = CreateThread(nullptr, 0, DriverForceThreadProc, param, 0, nullptr);
+		if (!thread) {
+			delete param;
+			dmForceRunning = false;
+			dmActionStatus = L"无法启动强拆线程";
+			dmActionFailed = true;
+		}
+		else {
+			CloseHandle(thread);
+		}
+		ShowFastTip(dmActionStatus.c_str());
+		InvalidateRect(_hWnd, nullptr, FALSE);
+	}, true, L"取消");
 }
 
 void MainWindow::FinishDriverForce(DmForceResult* result)
@@ -14931,17 +15087,19 @@ void MainWindow::EnterNoticePage()
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
-void MainWindow::StartNoticeFetch(bool userInitiated)
+void MainWindow::StartNoticeFetch(bool userInitiated, bool startup)
 {
 	if (noticeLoading) return;
-	if (!userInitiated && !notices.empty()) return;
+	if (!userInitiated && !startup && !notices.empty()) return;
 	noticeLoading = true;
 	noticeLoadFailed = false;
 	noticeStatus.clear();
+	if (startup) noticeStartupFetchPending = true;
 	auto* context = new (std::nothrow) NoticeApiContext();
 	if (!context) {
 		noticeLoading = false;
 		noticeLoadFailed = true;
+		noticeStartupFetchPending = false;
 		noticeStatus = L"内存不足，没能发起获取";
 		InvalidateRect(_hWnd, nullptr, FALSE);
 		return;
@@ -14955,15 +15113,21 @@ void MainWindow::StartNoticeFetch(bool userInitiated)
 		delete context;
 		noticeLoading = false;
 		noticeLoadFailed = true;
+		noticeStartupFetchPending = false;
 		noticeStatus = L"无法创建网络线程";
 	}
-	if (currentLogger) currentLogger->LogInfo(L"公告栏：开始获取公告（%s）", userInitiated ? L"手动" : L"进入页面");
+	if (currentLogger) {
+		currentLogger->LogInfo(L"公告栏：开始获取公告（%s）",
+			startup ? L"启动检查" : (userInitiated ? L"手动" : L"进入页面"));
+	}
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
 void MainWindow::FinishNoticeFetch(bool ok, const std::string& body, const std::wstring& error)
 {
 	noticeLoading = false;
+	const bool startupCheck = noticeStartupFetchPending;
+	noticeStartupFetchPending = false;
 	JsonValue root;
 	const bool parsed = ok && ParseJsonUtf8(body, root);
 	if (!parsed || !root.Bool(L"ok", false)) {
@@ -15006,7 +15170,14 @@ void MainWindow::FinishNoticeFetch(bool ok, const std::string& body, const std::
 	}
 	notices = std::move(fresh);
 	noticeScroll = 0;
+	// 启动检查拿到公告就排队弹伪窗口；用户正在公告栏页时不必重复打扰。
+	if (startupCheck && !notices.empty() && page != Page::Notice) {
+		noticePopupPending = true;
+		if (currentLogger) currentLogger->LogInfo(L"公告栏：启动检查到 %d 条公告，准备弹出提示",
+			static_cast<int>(notices.size()));
+	}
 	InvalidateRect(_hWnd, nullptr, FALSE);
+	if (noticePopupPending) TryShowNoticePopup();
 }
 
 int MainWindow::HitNoticePageAt(POINT point) const
@@ -15148,6 +15319,610 @@ void MainWindow::PaintNotice(Graphics& g, int width, int height, int offsetY)
 		FillRound(g, RectF(trackX, trackY, 4.0f, trackH), 2, C(d, 212, 220, 216, 69, 78, 74));
 		FillRound(g, RectF(trackX, thumbY, 4.0f, thumbH), 2, primary);
 	}
+}
+
+// ---------------------------------------------------------------- 许可协议弹窗
+//
+// 原生 IDD_DIALOG_ARGEEMENT 是白底宋体的 Win32 对话框，和主界面摆在一起像两个
+// 软件。协议改到启动画面播完之后在这里用同一套圆角卡片询问：驱动在动画之前
+// 就已经加载好，用户点「我不同意」就把主驱动卸掉、直接关窗退出。
+
+void MainWindow::PromptAgreementIfNeeded()
+{
+	if (agreementPrompted) return;
+	if (launchSplashActive) return;
+	if (!JTAppAgreementPendingDirect()) return;
+	agreementPrompted = true;
+	ShowAgreementDialog();
+}
+
+void MainWindow::ShowAgreementDialog()
+{
+	agreementDialogVisible = true;
+	agreementDialogAppear = 0.0f;
+	agreementPrimaryRect = {};
+	agreementSecondaryRect = {};
+	focusTarget = kAgreementPrimary;
+	hoverTarget = -1;
+	pressTarget = -1;
+	if (currentLogger) currentLogger->LogInfo(L"许可协议：启动画面结束后询问用户");
+	ApplyDialogOcclusion();
+	SetForegroundWindow(_hWnd);
+	SetFocus(_hWnd);
+	EnsureAnimationTimer();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::AcceptAgreement()
+{
+	JTAppAgreementAcceptDirect();
+	agreementDialogVisible = false;
+	agreementDialogAppear = 0.0f;
+	agreementPrimaryRect = {};
+	agreementSecondaryRect = {};
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	if (currentLogger) currentLogger->LogInfo(L"许可协议：用户已同意");
+	ApplyDialogOcclusion();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+	TryShowNoticePopup();
+}
+
+void MainWindow::DeclineAgreement()
+{
+	if (currentLogger) currentLogger->LogInfo(L"许可协议：用户不同意，卸载驱动并关闭程序");
+	agreementDialogVisible = false;
+	agreementDialogAppear = 0.0f;
+	agreementPrimaryRect = {};
+	agreementSecondaryRect = {};
+	// 本次启动的驱动/自保护已经建立，拒绝协议就必须撤掉，不能把驱动留在机器上。
+	JTAppAgreementDeclineDirect();
+	isUserCancel = true;
+	// 直接销毁主窗口退出，不走正常退出的密码确认面板。
+	if (_hWnd) DestroyWindow(_hWnd);
+}
+
+void MainWindow::PaintAgreementDialog(Graphics& g, int width, int height)
+{
+	if (!agreementDialogVisible) return;
+	const bool d = darkMode;
+	const float appear = (std::max)(0.0f, (std::min)(1.0f, agreementDialogAppear));
+	auto fade = [appear](const Color& color) {
+		return Color(static_cast<BYTE>(color.GetA() * appear), color.GetR(), color.GetG(), color.GetB());
+	};
+	const Color onSurface = C(d, 26, 30, 28, 232, 238, 235);
+	const Color onSurfaceVariant = C(d, 96, 104, 100, 168, 179, 174);
+	const Color outline = C(d, 130, 139, 134, 138, 149, 144);
+	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
+	const Color container = C(d, 243, 247, 245, 38, 45, 42);
+	const Color errorColor = C(d, 155, 45, 36, 244, 178, 165);
+
+	{
+		SolidBrush veil(Color(static_cast<BYTE>((d ? 130.0f : 92.0f) * appear), 0, 0, 0));
+		g.FillRectangle(&veil, 0, 0, width, height);
+	}
+
+	const float pad = 28.0f;
+	float cardW = (std::min)(620.0f, static_cast<float>(width) - 96.0f);
+	if (cardW < 420.0f) cardW = 420.0f;
+	const float contentW = cardW - pad * 2.0f;
+	auto measure = [&g](const std::wstring& value, float boxWidth, float size, FontStyle style) -> float {
+		Font* font = ResolveTextFont(size, style);
+		if (!font) return size * 1.5f;
+		RectF layout(0.0f, 0.0f, boxWidth, 100000.0f);
+		RectF bounds;
+		if (g.MeasureString(value.c_str(), -1, font, layout, ResolveTextFormat(StringAlignmentNear), &bounds) != Ok)
+			return size * 1.5f;
+		return (std::max)(size * 1.35f, bounds.Height + 2.0f);
+	};
+	const std::wstring p1 = L"免责声明：本软件研发之初仅供学习交流使用，";
+	const std::wstring p2 = L"严禁将该软件用于不符合法律、道德的行为，本软件仅供技术交流，擅自用于不正当行为所造成的后果将由您自行承担！";
+	const std::wstring p3 = L"该软件商标与版权受到国际法的保护，任何人不得将本软件用于任何商业用途！您在传播、分发本软件的副本时不得删除本软件的任何所有权声明或商标。";
+	const std::wstring p4 = L"自您使用本软件起，即表明您同意了该声明。";
+	const float h1 = measure(p1, contentW, 12.0f, FontStyleRegular);
+	const float h2 = measure(p2, contentW, 15.0f, FontStyleBold);
+	const float h3 = measure(p3, contentW, 12.0f, FontStyleRegular);
+	const float h4 = measure(p4, contentW, 12.0f, FontStyleRegular);
+	const float bodyTopOffset = 104.0f;
+	const float bodyH = h1 + 8.0f + h2 + 16.0f + h3 + 14.0f + h4;
+	const float cardH = bodyTopOffset + bodyH + 22.0f + 40.0f + 24.0f;
+	const float cardX = (static_cast<float>(width) - cardW) / 2.0f;
+	const float cardY = (static_cast<float>(height) - cardH) / 2.0f + (1.0f - appear) * 10.0f;
+
+	SoftShadow(g, RectF(cardX, cardY, cardW, cardH), 28.0f, d, 1.6f * appear);
+	FillRound(g, RectF(cardX, cardY, cardW, cardH), 28.0f, fade(container));
+
+	DrawIcon(g, 3, cardX + pad, cardY + 24.0f, fade(primary), 24);
+	Text(g, L"用户许可协议", cardX + pad + 34.0f, cardY + 22.0f, contentW - 34.0f, 28.0f, 20,
+		FontStyleBold, fade(onSurface));
+	TextSingleLine(g, L"Dzjs Trainer · 使用前请阅读以下声明", cardX + pad, cardY + 54.0f, contentW, 18.0f,
+		12.0f, FontStyleRegular, fade(onSurfaceVariant));
+	{
+		Pen pen(fade(outline), 1.0f);
+		g.DrawLine(&pen, cardX + pad, cardY + 84.0f, cardX + cardW - pad, cardY + 84.0f);
+	}
+
+	float cy = cardY + bodyTopOffset;
+	Text(g, p1.c_str(), cardX + pad, cy, contentW, h1 + 4.0f, 12.0f, FontStyleRegular, fade(onSurface));
+	cy += h1 + 8.0f;
+	Text(g, p2.c_str(), cardX + pad, cy, contentW, h2 + 4.0f, 15.0f, FontStyleBold, fade(errorColor));
+	cy += h2 + 16.0f;
+	Text(g, p3.c_str(), cardX + pad, cy, contentW, h3 + 4.0f, 12.0f, FontStyleRegular, fade(onSurfaceVariant));
+	cy += h3 + 14.0f;
+	Text(g, p4.c_str(), cardX + pad, cy, contentW, h4 + 4.0f, 12.0f, FontStyleRegular, fade(onSurface));
+
+	const float buttonH = 40.0f;
+	const float buttonY = cardY + cardH - 24.0f - buttonH;
+	const float right = cardX + cardW - pad;
+	const RectF primaryRect(right - 196.0f, buttonY, 196.0f, buttonH);
+	PaintButton(g, primaryRect, L"我同意并开始使用软件", kAgreementPrimary, ButtonStyle::Primary, 20.0f);
+	agreementPrimaryRect = ToRect(primaryRect);
+	const RectF secondaryRect(primaryRect.X - 10.0f - 104.0f, buttonY, 104.0f, buttonH);
+	PaintButton(g, secondaryRect, L"我不同意", kAgreementSecondary, ButtonStyle::Ghost, 20.0f);
+	agreementSecondaryRect = ToRect(secondaryRect);
+
+	auto ring = [&](int id, const RectF& rect) {
+		if (focusTarget != id) return;
+		StrokeRound(g, RectF(rect.X - 3.0f, rect.Y - 3.0f, rect.Width + 6.0f, rect.Height + 6.0f),
+			23.0f, fade(primary), 2.0f);
+	};
+	ring(kAgreementPrimary, primaryRect);
+	ring(kAgreementSecondary, secondaryRect);
+}
+
+int MainWindow::HitAgreementDialogAt(POINT point) const
+{
+	if (!agreementDialogVisible) return -1;
+	if (!IsRectEmpty(&agreementPrimaryRect) && Hit(agreementPrimaryRect, point)) return kAgreementPrimary;
+	if (!IsRectEmpty(&agreementSecondaryRect) && Hit(agreementSecondaryRect, point)) return kAgreementSecondary;
+	return -1;
+}
+
+bool MainWindow::HandleAgreementDialogClick(POINT point)
+{
+	if (!agreementDialogVisible) return false;
+	const int target = HitAgreementDialogAt(point);
+	if (target == kAgreementPrimary) AcceptAgreement();
+	else if (target == kAgreementSecondary) DeclineAgreement();
+	// 点空白处什么也不做：必须明确表态，不能误点关掉后继续免费用。
+	return true;
+}
+
+// ---------------------------------------------------------------- 通用提示/确认弹窗
+//
+// 原生 MessageBox 是直角的系统白框，标题栏写程序名、图标是系统那一套，和主界面
+// 完全两个画风。这里用同一张圆角卡片替代所有操作类提示和二次确认。
+
+void MainWindow::ShowAppPrompt(const std::wstring& title, const std::wstring& body,
+	const std::wstring& confirmLabel, bool showCancel, const std::wstring& cancelLabel,
+	bool danger, std::function<void()> onConfirm)
+{
+	appPrompt.visible = true;
+	appPrompt.appear = 0.0f;
+	appPrompt.title = title;
+	appPrompt.body = body;
+	appPrompt.confirmLabel = confirmLabel.empty() ? L"知道了" : confirmLabel;
+	appPrompt.cancelLabel = cancelLabel;
+	appPrompt.showCancel = showCancel;
+	appPrompt.danger = danger;
+	appPrompt.scroll = 0.0f;
+	appPrompt.contentHeight = 0.0f;
+	appPrompt.viewportRect = {};
+	appPrompt.primaryRect = {};
+	appPrompt.secondaryRect = {};
+	appPrompt.onConfirm = std::move(onConfirm);
+	// 危险操作（卸载/强拆/关机）默认焦点落在取消，回车不会误触发。
+	focusTarget = (showCancel && danger) ? kAppPromptSecondary : kAppPromptPrimary;
+	hoverTarget = -1;
+	pressTarget = -1;
+	ApplyDialogOcclusion();
+	SetForegroundWindow(_hWnd);
+	SetFocus(_hWnd);
+	EnsureAnimationTimer();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::ShowAppAlert(const std::wstring& title, const std::wstring& body)
+{
+	ShowAppPrompt(title, body, L"知道了", false, L"", false, nullptr);
+}
+
+void MainWindow::ShowAppConfirm(const std::wstring& title, const std::wstring& body,
+	const std::wstring& confirmLabel, std::function<void()> onConfirm,
+	bool danger, const std::wstring& cancelLabel)
+{
+	ShowAppPrompt(title, body, confirmLabel, true, cancelLabel, danger, std::move(onConfirm));
+}
+
+void MainWindow::CloseAppPrompt()
+{
+	appPrompt.visible = false;
+	appPrompt.appear = 0.0f;
+	appPrompt.viewportRect = {};
+	appPrompt.primaryRect = {};
+	appPrompt.secondaryRect = {};
+	appPrompt.onConfirm = nullptr;
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	ApplyDialogOcclusion();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+	if (noticePopupPending) TryShowNoticePopup();
+}
+
+void MainWindow::PaintAppPrompt(Graphics& g, int width, int height)
+{
+	if (!appPrompt.visible) return;
+	const bool d = darkMode;
+	const float appear = (std::max)(0.0f, (std::min)(1.0f, appPrompt.appear));
+	auto fade = [appear](const Color& color) {
+		return Color(static_cast<BYTE>(color.GetA() * appear), color.GetR(), color.GetG(), color.GetB());
+	};
+	const Color onSurface = C(d, 26, 30, 28, 232, 238, 235);
+	const Color onSurfaceVariant = C(d, 96, 104, 100, 168, 179, 174);
+	const Color outline = C(d, 130, 139, 134, 138, 149, 144);
+	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
+	const Color container = C(d, 243, 247, 245, 38, 45, 42);
+
+	{
+		SolidBrush veil(Color(static_cast<BYTE>((d ? 115.0f : 82.0f) * appear), 0, 0, 0));
+		g.FillRectangle(&veil, 0, 0, width, height);
+	}
+
+	const float pad = 24.0f;
+	float cardW = (std::min)(600.0f, static_cast<float>(width) - 96.0f);
+	if (cardW < 380.0f) cardW = 380.0f;
+	const float contentW = cardW - pad * 2.0f;
+	float bodyNatural = 20.0f;
+	if (!appPrompt.body.empty()) {
+		Font* font = ResolveTextFont(12.0f, FontStyleRegular);
+		if (font) {
+			RectF layout(0.0f, 0.0f, contentW, 100000.0f);
+			RectF bounds;
+			if (g.MeasureString(appPrompt.body.c_str(), -1, font, layout,
+				ResolveTextFormat(StringAlignmentNear), &bounds) == Ok) {
+				bodyNatural = (std::max)(18.0f, bounds.Height + 2.0f);
+			}
+		}
+	}
+	const float maxBodyH = (std::max)(120.0f, static_cast<float>(height) - 264.0f);
+	const float bodyH = (std::min)(bodyNatural, maxBodyH);
+	const float cardH = 92.0f + bodyH + 20.0f + 40.0f + 24.0f;
+	const float cardX = (static_cast<float>(width) - cardW) / 2.0f;
+	const float cardY = (static_cast<float>(height) - cardH) / 2.0f + (1.0f - appear) * 10.0f;
+
+	SoftShadow(g, RectF(cardX, cardY, cardW, cardH), 28.0f, d, 1.6f * appear);
+	FillRound(g, RectF(cardX, cardY, cardW, cardH), 28.0f, fade(container));
+
+	DrawIcon(g, appPrompt.danger ? 12 : 10, cardX + pad, cardY + 24.0f, fade(primary), 24);
+	TextSingleLine(g, appPrompt.title.c_str(), cardX + pad + 34.0f, cardY + 23.0f, contentW - 34.0f,
+		28.0f, 18.0f, FontStyleBold, fade(onSurface));
+	{
+		Pen pen(fade(outline), 1.0f);
+		g.DrawLine(&pen, cardX + pad, cardY + 76.0f, cardX + cardW - pad, cardY + 76.0f);
+	}
+
+	const float bodyTop = cardY + 92.0f;
+	appPrompt.contentHeight = bodyNatural;
+	const float maxScroll = (std::max)(0.0f, bodyNatural - bodyH);
+	if (appPrompt.scroll > maxScroll) appPrompt.scroll = maxScroll;
+	if (appPrompt.scroll < 0.0f) appPrompt.scroll = 0.0f;
+	appPrompt.viewportRect = ToRect(RectF(cardX + pad, bodyTop, contentW, bodyH));
+	{
+		const GraphicsState state = g.Save();
+		g.SetClip(RectF(cardX + pad, bodyTop, contentW, bodyH));
+		Text(g, appPrompt.body.c_str(), cardX + pad, bodyTop - appPrompt.scroll, contentW, bodyNatural + 4.0f,
+			12.0f, FontStyleRegular, fade(onSurfaceVariant));
+		g.Restore(state);
+	}
+	if (maxScroll > 0.5f) {
+		const float trackX = cardX + cardW - 10.0f;
+		const float trackY = bodyTop + 2.0f;
+		const float trackH = bodyH - 4.0f;
+		const float thumbH = (std::max)(24.0f, trackH * bodyH / bodyNatural);
+		const float fraction = (std::max)(0.0f, (std::min)(1.0f, appPrompt.scroll / maxScroll));
+		FillRound(g, RectF(trackX, trackY, 4.0f, trackH), 2.0f, C(d, 212, 220, 216, 69, 78, 74));
+		FillRound(g, RectF(trackX, trackY + (trackH - thumbH) * fraction, 4.0f, thumbH), 2.0f, fade(primary));
+	}
+
+	const float buttonH = 40.0f;
+	const float buttonY = cardY + cardH - 24.0f - buttonH;
+	const float right = cardX + cardW - pad;
+	const float primaryW = 116.0f;
+	const RectF primaryRect(right - primaryW, buttonY, primaryW, buttonH);
+	PaintButton(g, primaryRect, appPrompt.confirmLabel.c_str(), kAppPromptPrimary,
+		appPrompt.danger ? ButtonStyle::Danger : ButtonStyle::Primary, 20.0f);
+	appPrompt.primaryRect = ToRect(primaryRect);
+	if (appPrompt.showCancel) {
+		const RectF secondaryRect(primaryRect.X - 10.0f - 92.0f, buttonY, 92.0f, buttonH);
+		PaintButton(g, secondaryRect, appPrompt.cancelLabel.empty() ? L"取消" : appPrompt.cancelLabel.c_str(),
+			kAppPromptSecondary, ButtonStyle::Ghost, 20.0f);
+		appPrompt.secondaryRect = ToRect(secondaryRect);
+	}
+	else {
+		appPrompt.secondaryRect = {};
+	}
+
+	auto ring = [&](int id, const RectF& rect) {
+		if (focusTarget != id) return;
+		StrokeRound(g, RectF(rect.X - 3.0f, rect.Y - 3.0f, rect.Width + 6.0f, rect.Height + 6.0f),
+			23.0f, fade(primary), 2.0f);
+	};
+	ring(kAppPromptPrimary, primaryRect);
+	if (appPrompt.showCancel && !IsRectEmpty(&appPrompt.secondaryRect)) {
+		const RECT r = appPrompt.secondaryRect;
+		ring(kAppPromptSecondary, RectF(static_cast<REAL>(r.left), static_cast<REAL>(r.top),
+			static_cast<REAL>(r.right - r.left), static_cast<REAL>(r.bottom - r.top)));
+	}
+}
+
+int MainWindow::HitAppPromptAt(POINT point) const
+{
+	if (!appPrompt.visible) return -1;
+	if (!IsRectEmpty(&appPrompt.primaryRect) && Hit(appPrompt.primaryRect, point)) return kAppPromptPrimary;
+	if (!IsRectEmpty(&appPrompt.secondaryRect) && Hit(appPrompt.secondaryRect, point)) return kAppPromptSecondary;
+	return -1;
+}
+
+bool MainWindow::HandleAppPromptClick(POINT point)
+{
+	if (!appPrompt.visible) return false;
+	const int target = HitAppPromptAt(point);
+	if (target == kAppPromptPrimary) {
+		// 先把回调取出来再关窗：CloseAppPrompt 会清掉 onConfirm。
+		std::function<void()> action = std::move(appPrompt.onConfirm);
+		CloseAppPrompt();
+		if (action) action();
+		return true;
+	}
+	if (target == kAppPromptSecondary) CloseAppPrompt();
+	// 模态弹窗：点空白处也不让下面的界面收到。
+	return true;
+}
+
+void MainWindow::ScrollAppPrompt(int notches)
+{
+	if (!appPrompt.visible || notches == 0) return;
+	const float viewH = static_cast<float>(appPrompt.viewportRect.bottom - appPrompt.viewportRect.top);
+	const float maxScroll = (std::max)(0.0f, appPrompt.contentHeight - viewH);
+	if (maxScroll <= 0.5f) return;
+	appPrompt.scroll = (std::max)(0.0f, (std::min)(maxScroll, appPrompt.scroll - notches * 60.0f));
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+// ---------------------------------------------------------------- 启动公告弹窗
+//
+// 启动后自动检查公告；有新内容就以伪窗口（圆角卡片 + scrim）浮在主界面上。
+// 不占系统对话框，样式和页内公告卡片一致。
+
+void MainWindow::TryShowNoticePopup()
+{
+	if (!noticePopupPending || noticePopupVisible) return;
+	if (launchSplashActive) return;
+	if (AgreementDialogVisible() || AppPromptVisible()) return;
+	if (UpdateDialogVisible() || ProcessPickerVisible() || ProtectDialogVisible() ||
+		FeedbackDialogVisible() || (page == Page::Market && MarketDialogVisible())) return;
+	if (page == Page::Notice || notices.empty()) {
+		noticePopupPending = false;
+		return;
+	}
+	noticePopupPending = false;
+	OpenNoticePopup();
+}
+
+void MainWindow::OpenNoticePopup()
+{
+	if (notices.empty()) return;
+	noticePopupItems = notices;
+	noticePopupVisible = true;
+	noticePopupAppear = 0.0f;
+	noticePopupScroll = 0.0f;
+	noticePopupContentHeight = 0.0f;
+	noticePopupViewportRect = {};
+	noticePopupPrimaryRect = {};
+	noticePopupSecondaryRect = {};
+	focusTarget = kNoticePopupPrimary;
+	hoverTarget = -1;
+	pressTarget = -1;
+	if (currentLogger) currentLogger->LogInfo(L"公告弹窗：展示 %d 条公告",
+		static_cast<int>(noticePopupItems.size()));
+	ApplyDialogOcclusion();
+	SetForegroundWindow(_hWnd);
+	SetFocus(_hWnd);
+	EnsureAnimationTimer();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::CloseNoticePopup()
+{
+	noticePopupVisible = false;
+	noticePopupAppear = 0.0f;
+	noticePopupScroll = 0.0f;
+	noticePopupViewportRect = {};
+	noticePopupPrimaryRect = {};
+	noticePopupSecondaryRect = {};
+	noticePopupItems.clear();
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	ApplyDialogOcclusion();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::ScrollNoticePopup(int notches)
+{
+	if (!noticePopupVisible || notches == 0) return;
+	const float viewH = static_cast<float>(noticePopupViewportRect.bottom - noticePopupViewportRect.top);
+	const float maxScroll = (std::max)(0.0f, noticePopupContentHeight - viewH);
+	if (maxScroll <= 0.5f) return;
+	noticePopupScroll = (std::max)(0.0f, (std::min)(maxScroll, noticePopupScroll - notches * 64.0f));
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::PaintNoticePopup(Graphics& g, int width, int height)
+{
+	if (!noticePopupVisible) return;
+	const bool d = darkMode;
+	const float appear = (std::max)(0.0f, (std::min)(1.0f, noticePopupAppear));
+	auto fade = [appear](const Color& color) {
+		return Color(static_cast<BYTE>(color.GetA() * appear), color.GetR(), color.GetG(), color.GetB());
+	};
+	const Color onSurface = C(d, 26, 30, 28, 232, 238, 235);
+	const Color onSurfaceVariant = C(d, 96, 104, 100, 168, 179, 174);
+	const Color outline = C(d, 130, 139, 134, 138, 149, 144);
+	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
+	const Color container = C(d, 243, 247, 245, 38, 45, 42);
+	const Color pinSurface = C(d, 183, 232, 222, 42, 79, 72);
+
+	{
+		SolidBrush veil(Color(static_cast<BYTE>((d ? 115.0f : 82.0f) * appear), 0, 0, 0));
+		g.FillRectangle(&veil, 0, 0, width, height);
+	}
+
+	const float pad = 24.0f;
+	float cardW = (std::min)(600.0f, static_cast<float>(width) - 96.0f);
+	if (cardW < 380.0f) cardW = 380.0f;
+	const float contentW = cardW - pad * 2.0f;
+	auto measureBody = [&g, contentW](const std::wstring& value) -> float {
+		if (value.empty()) return 0.0f;
+		Font* font = ResolveTextFont(12.0f, FontStyleRegular);
+		if (!font) return 0.0f;
+		RectF layout(0.0f, 0.0f, contentW, 100000.0f);
+		RectF bounds;
+		if (g.MeasureString(value.c_str(), -1, font, layout,
+			ResolveTextFormat(StringAlignmentNear), &bounds) != Ok) {
+			return 20.0f;
+		}
+		return (std::max)(18.0f, bounds.Height + 2.0f);
+	};
+
+	const float gap = 14.0f;
+	std::vector<float> bodyHeights;
+	bodyHeights.reserve(noticePopupItems.size());
+	float total = 0.0f;
+	for (const NoticeItem& item : noticePopupItems) {
+		const float bh = measureBody(item.body);
+		bodyHeights.push_back(bh);
+		total += 24.0f + (bh > 0.0f ? 4.0f + bh : 0.0f) + gap;
+	}
+	if (total > 0.0f) total -= gap;
+	const float maxBodyH = (std::max)(140.0f, static_cast<float>(height) - 264.0f);
+	const float bodyH = (std::max)(24.0f, (std::min)(total, maxBodyH));
+	const float cardH = 98.0f + bodyH + 20.0f + 40.0f + 24.0f;
+	const float cardX = (static_cast<float>(width) - cardW) / 2.0f;
+	const float cardY = (static_cast<float>(height) - cardH) / 2.0f + (1.0f - appear) * 10.0f;
+
+	SoftShadow(g, RectF(cardX, cardY, cardW, cardH), 28.0f, d, 1.6f * appear);
+	FillRound(g, RectF(cardX, cardY, cardW, cardH), 28.0f, fade(container));
+
+	DrawIcon(g, 19, cardX + pad, cardY + 24.0f, fade(primary), 24);
+	Text(g, L"公告", cardX + pad + 34.0f, cardY + 22.0f, contentW - 34.0f, 28.0f, 20,
+		FontStyleBold, fade(onSurface));
+	std::wstring subtitle = L"共 " + std::to_wstring(noticePopupItems.size()) + L" 条公告 · 置顶优先";
+	TextSingleLine(g, subtitle.c_str(), cardX + pad, cardY + 54.0f, contentW, 18.0f, 12.0f,
+		FontStyleRegular, fade(onSurfaceVariant));
+	{
+		Pen pen(fade(outline), 1.0f);
+		g.DrawLine(&pen, cardX + pad, cardY + 84.0f, cardX + cardW - pad, cardY + 84.0f);
+	}
+
+	const float listTop = cardY + 98.0f;
+	noticePopupContentHeight = total;
+	const float maxScroll = (std::max)(0.0f, total - bodyH);
+	if (noticePopupScroll > maxScroll) noticePopupScroll = maxScroll;
+	if (noticePopupScroll < 0.0f) noticePopupScroll = 0.0f;
+	noticePopupViewportRect = ToRect(RectF(cardX + pad, listTop, contentW, bodyH));
+	{
+		const GraphicsState state = g.Save();
+		g.SetClip(RectF(cardX + pad, listTop, contentW, bodyH));
+		float cy = listTop - noticePopupScroll;
+		for (size_t i = 0; i < noticePopupItems.size(); ++i) {
+			const NoticeItem& item = noticePopupItems[i];
+			const float bh = bodyHeights[i];
+			const float itemH = 24.0f + (bh > 0.0f ? 4.0f + bh : 0.0f);
+			if (cy + itemH >= listTop - 1.0f && cy <= listTop + bodyH + 1.0f) {
+				if (i > 0) {
+					Pen sep(fade(outline), 1.0f);
+					g.DrawLine(&sep, cardX + pad, cy - gap * 0.5f, cardX + cardW - pad, cy - gap * 0.5f);
+				}
+				float titleX = cardX + pad;
+				float titleW = contentW;
+				if (item.pinned) {
+					const RectF pill(titleX, cy + 2.0f, 38.0f, 18.0f);
+					FillRound(g, pill, 9.0f, fade(pinSurface));
+					Text(g, L"置顶", pill.X, pill.Y + 1.0f, pill.Width, 16.0f, 10.0f, FontStyleBold,
+						fade(primary), StringAlignmentCenter);
+					titleX += 46.0f;
+					titleW -= 46.0f;
+				}
+				if (!item.when.empty() && titleW > 130.0f) titleW -= 118.0f;
+				TextSingleLine(g, item.title.c_str(), titleX, cy, titleW, 24.0f, 15.0f,
+					FontStyleBold, fade(onSurface));
+				if (!item.when.empty()) {
+					Text(g, item.when.c_str(), cardX + cardW - pad - 118.0f, cy + 3.0f, 118.0f, 18.0f,
+						10.5f, FontStyleRegular, fade(outline), StringAlignmentFar);
+				}
+				if (bh > 0.0f) {
+					Text(g, item.body.c_str(), cardX + pad, cy + 28.0f, contentW, bh + 4.0f, 12.0f,
+						FontStyleRegular, fade(onSurfaceVariant));
+				}
+			}
+			cy += itemH + gap;
+		}
+		g.Restore(state);
+	}
+	if (maxScroll > 0.5f) {
+		const float trackX = cardX + cardW - 10.0f;
+		const float trackY = listTop + 2.0f;
+		const float trackH = bodyH - 4.0f;
+		const float thumbH = (std::max)(24.0f, trackH * bodyH / total);
+		const float fraction = (std::max)(0.0f, (std::min)(1.0f, noticePopupScroll / maxScroll));
+		FillRound(g, RectF(trackX, trackY, 4.0f, trackH), 2.0f, C(d, 212, 220, 216, 69, 78, 74));
+		FillRound(g, RectF(trackX, trackY + (trackH - thumbH) * fraction, 4.0f, thumbH), 2.0f, fade(primary));
+	}
+
+	const float buttonH = 40.0f;
+	const float buttonY = cardY + cardH - 24.0f - buttonH;
+	const float right = cardX + cardW - pad;
+	const RectF primaryRect(right - 100.0f, buttonY, 100.0f, buttonH);
+	PaintButton(g, primaryRect, L"知道了", kNoticePopupPrimary, ButtonStyle::Primary, 20.0f);
+	noticePopupPrimaryRect = ToRect(primaryRect);
+	const RectF secondaryRect(primaryRect.X - 10.0f - 120.0f, buttonY, 120.0f, buttonH);
+	PaintButton(g, secondaryRect, L"查看公告栏", kNoticePopupSecondary, ButtonStyle::Ghost, 20.0f);
+	noticePopupSecondaryRect = ToRect(secondaryRect);
+
+	auto ring = [&](int id, const RectF& rect) {
+		if (focusTarget != id) return;
+		StrokeRound(g, RectF(rect.X - 3.0f, rect.Y - 3.0f, rect.Width + 6.0f, rect.Height + 6.0f),
+			23.0f, fade(primary), 2.0f);
+	};
+	ring(kNoticePopupPrimary, primaryRect);
+	ring(kNoticePopupSecondary, secondaryRect);
+}
+
+int MainWindow::HitNoticePopupAt(POINT point) const
+{
+	if (!noticePopupVisible) return -1;
+	if (!IsRectEmpty(&noticePopupPrimaryRect) && Hit(noticePopupPrimaryRect, point)) return kNoticePopupPrimary;
+	if (!IsRectEmpty(&noticePopupSecondaryRect) && Hit(noticePopupSecondaryRect, point)) return kNoticePopupSecondary;
+	return -1;
+}
+
+bool MainWindow::HandleNoticePopupClick(POINT point)
+{
+	if (!noticePopupVisible) return false;
+	const int target = HitNoticePopupAt(point);
+	if (target == kNoticePopupPrimary) {
+		CloseNoticePopup();
+		return true;
+	}
+	if (target == kNoticePopupSecondary) {
+		CloseNoticePopup();
+		SelectPage(Page::Notice);
+		return true;
+	}
+	return true;
 }
 
 // ---------------------------------------------------------------- 聊天室实现

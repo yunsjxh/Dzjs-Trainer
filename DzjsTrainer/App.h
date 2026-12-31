@@ -52,6 +52,14 @@ public:
 	void CloseSourceDir();
 	bool CheckAntiVirusSoftware(bool showTip);
 
+	// 合规协议状态（界面在启动画面结束后询问）。
+	bool IsAgreementPending() const { return !appArgInstallMode && !appArgeementArgeed; }
+	void AcceptAgreement() {
+		appArgeementArgeed = true;
+		if (appSetting) appSetting->SetSettingBool(L"Argeed", true, L"JTArgeement");
+	}
+	bool DeclineAgreementAndUnload();
+
 	int Run(int nCmdShow);
 	int GetResult() { return appResult; }
 	void Exit(int code);

@@ -1063,6 +1063,43 @@ bool JTAppInternal::RunArgeementDialog()
 	return false;
 }
 
+bool JTAppInternal::DeclineAgreementAndUnload()
+{
+	if (appLogger) appLogger->LogInfo(L"许可协议被拒绝：卸载本次启动已加载的主驱动");
+	if (!XDriverLoaded()) {
+		if (appLogger) appLogger->LogInfo(L"许可协议被拒绝时主驱动未加载，无需卸载");
+		return true;
+	}
+	const BOOL unloaded = XUnLoadDriver();
+	if (appLogger) {
+		if (unloaded) appLogger->LogInfo(L"许可协议被拒绝：主驱动已卸载");
+		else appLogger->LogWarn(L"许可协议被拒绝：主驱动卸载失败 err=%lu",
+			static_cast<unsigned long>(GetLastError()));
+	}
+	return unloaded != FALSE;
+}
+
+extern "C" BOOL JTAppAgreementPendingDirect()
+{
+	auto app = static_cast<JTAppInternal*>(currentApp);
+	return app && app->IsAgreementPending() ? TRUE : FALSE;
+}
+
+extern "C" BOOL JTAppAgreementAcceptDirect()
+{
+	auto app = static_cast<JTAppInternal*>(currentApp);
+	if (!app) return FALSE;
+	app->AcceptAgreement();
+	return TRUE;
+}
+
+extern "C" BOOL JTAppAgreementDeclineDirect()
+{
+	auto app = static_cast<JTAppInternal*>(currentApp);
+	if (!app) return FALSE;
+	return app->DeclineAgreementAndUnload() ? TRUE : FALSE;
+}
+
 int JTAppInternal::RunInternal()
 {
 	setlocale(LC_ALL, "chs");
@@ -1240,8 +1277,9 @@ int JTAppInternal::RunInternal()
 		if (!DeleteFileW(updaterPath.c_str()))
 			currentLogger->LogError2(L"Remove updater file %s failed : %d", updaterPath.c_str(), GetLastError());
 	}
-	if (!appArgInstallMode && !appArgeementArgeed && !RunArgeementDialog())
-		return 0;
+	// 许可协议改到主界面启动画面播完之后再问（伪窗口，和主界面同一套风格）。
+	// 启动前驱动已经由 PrepareAndStartProtectionEarly 加载好；用户拒绝时由界面
+	// 调 JTAppAgreementDeclineDirect 卸载驱动并直接关窗退出。
 
 RUN_MAIN:
 

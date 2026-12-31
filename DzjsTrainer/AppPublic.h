@@ -152,6 +152,14 @@ extern "C" LPCWSTR JTAppGetCurrentDirDirect();
 extern "C" LPCWSTR JTAppGetSourceInstallerPathDirect();
 extern "C" LPCWSTR JTAppGetDriverServiceNameDirect();
 
+// 用户许可协议：不再在 UI 创建之前弹原生对话框；驱动仍先由
+// PrepareAndStartProtectionEarly 加载，主界面在启动画面播完后用自绘伪窗口询问。
+// Pending=本次启动还需要询问（安装模式/已同意时返回 FALSE）；
+// Accept=用户同意并写入 ini；Decline=卸载本次启动已加载的主驱动（供拒绝后退出）。
+extern "C" BOOL JTAppAgreementPendingDirect();
+extern "C" BOOL JTAppAgreementAcceptDirect();
+extern "C" BOOL JTAppAgreementDeclineDirect();
+
 // 教师端反控界面（JiYuTeacherGui.exe）内嵌在 exe 的 BIN 资源里，第一次用到时
 // 释放到 <exe目录>\TeacherEndpoint\。磁盘上已经有一份就原样返回，不覆盖。
 // 返回值在进程生命周期内有效，失败返回 nullptr。

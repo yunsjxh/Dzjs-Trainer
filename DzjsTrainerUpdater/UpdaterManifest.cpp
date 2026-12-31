@@ -222,26 +222,121 @@ void DiagnoseSspi()
 // ERROR_INTERNET_CANNOT_CONNECT，历史上就是为了绕开它才把探测工作推给独立的
 // 更新器进程；那个进程又会 AllocConsole 弹一个黑窗口。换成 WinHTTP 后探测可以
 // 在本进程里完成，既不依赖子进程，也不会再闪黑框。
-static HINTERNET OpenWinHttpSession(bool directOnly, DWORD timeoutMs = 6000)
-{
-	// directOnly 用于重试：第一次按系统配置走，失败后绕开代理直连一次。
-	// 之前两次都用 DEFAULT_PROXY，等于同一个可能坏掉的配置试两遍，
-	// 既不能排除代理故障，也让失败时的总耗时翻倍。
-	HINTERNET session = WinHttpOpen(L"DzjsTrainer/1.0",
-		directOnly ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-		WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-	if (!session) return nullptr;
+// ---- 连接复用 ----
+//
+// 以前每个请求都新开一个 WinHTTP 会话、用完就关：每次都要重新解析域名、建 TCP、
+// 做 TLS 握手。跨境线路上光这一项就是几百毫秒起步，点一下页面要等一两秒，感觉
+// 像"访问有延迟"。WinHTTP 的 keep-alive 只在同一个会话/连接句柄下才生效，所以
+// 这里把会话和连接缓存在进程里复用；之后的请求只花一个 RTT。
+//
+// 同时避开"自动检测设置"带来的 WPAD 探测：WINHTTP_ACCESS_TYPE_DEFAULT_PROXY 在
+// 系统开着自动检测时会先查一次 wpad，查不到再回退直连，这段时间就是肉眼可见的
+// 停顿。只有明确填了代理地址或 PAC 地址时才走系统代理。
 
-	// 显式指定协议。不写这一项时用的是系统默认集，在只装了 TLS 1.0/1.1 的
+static bool SystemProxyConfigured()
+{
+	WINHTTP_CURRENT_USER_IE_PROXY_CONFIG config{};
+	if (!WinHttpGetIEProxyConfigForCurrentUser(&config)) return false;
+	const bool configured = (config.lpszProxy && config.lpszProxy[0]) ||
+		(config.lpszAutoConfigUrl && config.lpszAutoConfigUrl[0]);
+	if (config.lpszProxy) GlobalFree(config.lpszProxy);
+	if (config.lpszProxyBypass) GlobalFree(config.lpszProxyBypass);
+	if (config.lpszAutoConfigUrl) GlobalFree(config.lpszAutoConfigUrl);
+	return configured;
+}
+
+struct HttpSessionSlot {
+	bool direct = true;
+	HINTERNET session = nullptr;
+};
+
+struct HttpConnectionSlot {
+	bool direct = true;
+	std::wstring host;
+	INTERNET_PORT port = 0;
+	HINTERNET connection = nullptr;
+};
+
+struct HttpPool {
+	SRWLOCK lock = SRWLOCK_INIT;
+	std::vector<HttpSessionSlot> sessions;
+	std::vector<HttpConnectionSlot> connections;
+};
+
+// 故意不析构：退出阶段 WinHTTP 可能已经卸载，交给系统回收更稳。
+static HttpPool& Pool()
+{
+	static HttpPool* pool = new HttpPool();
+	return *pool;
+}
+
+static HINTERNET AcquireSession(bool direct)
+{
+	HttpPool& pool = Pool();
+	AcquireSRWLockShared(&pool.lock);
+	for (const HttpSessionSlot& slot : pool.sessions) {
+		if (slot.direct == direct && slot.session) {
+			HINTERNET handle = slot.session;
+			ReleaseSRWLockShared(&pool.lock);
+			return handle;
+		}
+	}
+	ReleaseSRWLockShared(&pool.lock);
+
+	// direct: 绕开系统代理。否则按系统配置（可能走代理）。
+	// 显式指定协议：不写这一项时用的是系统默认集，在只装了 TLS 1.0/1.1 的
 	// 老系统上会拿一个服务器已经不再接受的老协议去握手，表现为
 	// "连上了但立刻失败"，而不是一眼能看懂的协议错误。
+	HINTERNET session = WinHttpOpen(L"DzjsTrainer/1.0",
+		direct ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+		WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+	if (!session) return nullptr;
 	DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
 	WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols));
+	WinHttpSetTimeouts(session, 6000, 6000, 6000, 6000);
 
-	// 每个阶段 6 秒：两个端点各试两次，最坏 24 秒，仍在主程序 60 秒的等待窗口内。
-	// 原来 8 秒的配置下最坏要 48 秒，第一个端点只要卡住，整轮必然失败。
-	WinHttpSetTimeouts(session, 6000, 6000, timeoutMs, timeoutMs);
+	AcquireSRWLockExclusive(&pool.lock);
+	pool.sessions.push_back({ direct, session });
+	ReleaseSRWLockExclusive(&pool.lock);
 	return session;
+}
+
+static HINTERNET AcquireConnection(HINTERNET session, bool direct, const wchar_t* host, INTERNET_PORT port)
+{
+	HttpPool& pool = Pool();
+	AcquireSRWLockShared(&pool.lock);
+	for (const HttpConnectionSlot& slot : pool.connections) {
+		if (slot.direct == direct && slot.port == port && slot.connection &&
+			_wcsicmp(slot.host.c_str(), host) == 0) {
+			HINTERNET handle = slot.connection;
+			ReleaseSRWLockShared(&pool.lock);
+			return handle;
+		}
+	}
+	ReleaseSRWLockShared(&pool.lock);
+
+	HINTERNET connection = WinHttpConnect(session, host, port, 0);
+	if (!connection) return nullptr;
+	AcquireSRWLockExclusive(&pool.lock);
+	pool.connections.push_back({ direct, host, port, connection });
+	ReleaseSRWLockExclusive(&pool.lock);
+	return connection;
+}
+
+// 请求在复用连接上失败（对端已把空闲连接关了之类）：把这条连接从池里摘掉，
+// 下一次请求重新建。不立刻 CloseHandle —— 可能还有别的线程正拿着同一句柄。
+static void ForgetConnection(bool direct, const wchar_t* host, INTERNET_PORT port)
+{
+	HttpPool& pool = Pool();
+	AcquireSRWLockExclusive(&pool.lock);
+	for (size_t i = 0; i < pool.connections.size(); ++i) {
+		const HttpConnectionSlot& slot = pool.connections[i];
+		if (slot.direct == direct && slot.port == port && _wcsicmp(slot.host.c_str(), host) == 0) {
+			pool.connections.erase(pool.connections.begin() + static_cast<ptrdiff_t>(i));
+			break;
+		}
+	}
+	ReleaseSRWLockExclusive(&pool.lock);
 }
 
 static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string& ticket,
@@ -249,7 +344,8 @@ static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string
 {
 	body.clear();
 	ticket.clear();
-	HINTERNET session = OpenWinHttpSession(directOnly);
+	const bool direct = directOnly || !SystemProxyConfigured();
+	HINTERNET session = AcquireSession(direct);
 	if (!session) {
 		LogTrace(L"更新探测：WinHttpOpen 失败 err=%lu", GetLastError());
 		return false;
@@ -270,7 +366,7 @@ static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string
 		LogTrace(L"更新探测：URL 解析失败 url=%s", url.c_str());
 	}
 	else {
-		connection = WinHttpConnect(session, host, parts.nPort, 0);
+		connection = AcquireConnection(session, direct, host, parts.nPort);
 		if (!connection) {
 			LogTrace(L"更新探测：WinHttpConnect 失败 err=%lu host=%s", GetLastError(), host);
 		}
@@ -281,6 +377,9 @@ static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string
 			parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
 		if (!request) {
 			LogTrace(L"更新探测：WinHttpOpenRequest 失败 err=%lu", GetLastError());
+		}
+		else {
+			WinHttpSetTimeouts(request, 6000, 6000, 6000, 6000);
 		}
 	}
 	// 证书校验保持开启：端点用有效的通配证书，安装包哈希也走这条通道。
@@ -375,8 +474,8 @@ static bool HttpGetWOnce(const std::wstring& url, std::string& body, std::string
 		LogTrace(L"更新探测：请求发送失败 err=%lu url=%s", sendError, url.c_str());
 	}
 	if (request) WinHttpCloseHandle(request);
-	if (connection) WinHttpCloseHandle(connection);
-	WinHttpCloseHandle(session);
+	// 会话与连接留在池里；失败时只把这条连接摘掉，下次重新建。
+	if (!ok && connection) ForgetConnection(direct, host, parts.nPort);
 	if (!ok) body.clear();
 	return ok;
 }
@@ -457,7 +556,8 @@ static bool HttpPostOnce(const std::wstring& url, const std::wstring& headers,
 {
 	body.clear();
 	ticket.clear();
-	HINTERNET session = OpenWinHttpSession(directOnly, timeoutMs);
+	const bool direct = directOnly || !SystemProxyConfigured();
+	HINTERNET session = AcquireSession(direct);
 	if (!session) {
 		LogTrace(L"API请求：WinHttpOpen 失败 err=%lu", GetLastError());
 		return false;
@@ -478,7 +578,7 @@ static bool HttpPostOnce(const std::wstring& url, const std::wstring& headers,
 		LogTrace(L"API请求：URL 解析失败 url=%s", url.c_str());
 	}
 	else {
-		connection = WinHttpConnect(session, host, parts.nPort, 0);
+		connection = AcquireConnection(session, direct, host, parts.nPort);
 		if (!connection) LogTrace(L"API请求：WinHttpConnect 失败 err=%lu host=%s", GetLastError(), host);
 	}
 	if (connection) {
@@ -486,6 +586,7 @@ static bool HttpPostOnce(const std::wstring& url, const std::wstring& headers,
 			WINHTTP_DEFAULT_ACCEPT_TYPES,
 			parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
 		if (!request) LogTrace(L"API请求：WinHttpOpenRequest 失败 err=%lu", GetLastError());
+		else WinHttpSetTimeouts(request, 6000, 6000, timeoutMs, timeoutMs);
 	}
 	BOOL sent = FALSE;
 	if (request) {
@@ -540,8 +641,7 @@ static bool HttpPostOnce(const std::wstring& url, const std::wstring& headers,
 		}
 	}
 	if (request) WinHttpCloseHandle(request);
-	if (connection) WinHttpCloseHandle(connection);
-	WinHttpCloseHandle(session);
+	if (!ok && connection) ForgetConnection(direct, host, parts.nPort);
 	if (!ok && body.empty()) body.clear();
 	return ok;
 }
