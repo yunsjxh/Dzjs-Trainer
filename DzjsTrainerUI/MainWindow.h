@@ -103,7 +103,7 @@ private:
 	std::deque<std::function<void()>> uiTasks;
 	struct TeacherBackend;
 	// 顺序即侧栏顺序，也即 Page 的整数值（导航用 static_cast<int>(page) 反查）。
-	enum class Page { Overview, Protection, Replacement, Advanced, Injection, Network, Repair, DriverMgr, Logs, About, Community, Sponsors };
+	enum class Page { Overview, Protection, Replacement, Advanced, Injection, Network, Repair, DriverMgr, Logs, About, Community, Sponsors, Chat, Market };
 
 	struct LogEntry {
 		std::wstring text;
@@ -308,7 +308,7 @@ private:
 	// 交互元素比早期多得多（导航 13 + 页面按钮 + 诊断列表行 + 系统修复的 24 格），
 	// 原来 80 个槽，后来 152 也不够，2026-12-06 扩到 200，驱动管理页再扩到 220。
 	// 弹窗越来越多，槽位跟着扩；索引不做边界检查，加 id 时记得同步这里。
-	std::array<float, 220> hoverProgress{};
+	std::array<float, 252> hoverProgress{};
 	// 开关滑块的插值位置（0=关，1=开）。防护策略 7 个、高级配置 6 个，
 	// 两页分槽（0-7 / 8-15），否则翻页时滑块会串味。
 	std::array<float, 24> toggleMotion{};
@@ -388,7 +388,7 @@ private:
 	bool setDoNotShowTrayIcon = false;
 	int autoShutSec = 0;
 
-	std::array<RECT, 12> navRects{};
+	std::array<RECT, 14> navRects{};
 	std::array<RECT, 5> actionRects{};
 	std::array<RECT, 10> toggleRects{};
 	// 「强制窗口化」卡片里那颗百分比胶囊的命中区。点一下换下一档。
@@ -568,6 +568,100 @@ private:
 	void FinishSponsorRefresh(bool ok, const std::string& body, const std::wstring& error);
 	void ApplySponsorText(const std::string& utf8);
 	int HitSponsorsPageAt(POINT point) const;
+	// 「聊天室」页：昵称 + 密码注册/登录，消息经服务器加密通道收发；令牌存 ini，
+	// 进入页面用 me 校验一次，登录态下每 3 秒 poll 一次。原生 EDIT 承载输入。
+	struct ChatMessage {
+		long long id = 0;
+		std::wstring name;
+		std::wstring text;
+		std::wstring when;
+		bool mine = false;
+	};
+	bool chatLoggedIn = false;
+	bool chatAuthPending = false;
+	bool chatSending = false;
+	bool chatPolling = false;
+	int chatAuthKind = 0;
+	unsigned int chatEpoch = 0;
+	std::wstring chatName;
+	std::wstring chatToken;
+	std::wstring chatStatus;
+	bool chatStatusError = false;
+	std::vector<ChatMessage> chatMessages;
+	long long chatLastId = 0;
+	unsigned long long chatLastPollAt = 0;
+	int chatScrollRows = 0;
+	int chatVisibleRows = 0;
+	RECT chatListRect{};
+	RECT chatNameRect{};
+	RECT chatPassRect{};
+	RECT chatInputRect{};
+	RECT chatLoginRect{};
+	RECT chatRegisterRect{};
+	RECT chatSendRect{};
+	RECT chatLogoutRect{};
+	HWND chatNameEdit = nullptr;
+	HWND chatPassEdit = nullptr;
+	HWND chatInputEdit = nullptr;
+	WNDPROC chatEditProc = nullptr;
+	void EnterChatPage();
+	void EnsureChatEdits();
+	void PositionChatEdits();
+	void SubmitChatAuth(bool registerAccount);
+	void SendChatMessage();
+	void LogoutChat();
+	void StartChatRequest(int kind, const std::string& request);
+	void FinishChatRequest(int kind, unsigned int epoch, bool ok, const std::string& body,
+		const std::wstring& error);
+	void PollChatIfDue();
+	void PaintChat(Gdiplus::Graphics& g, int width, int height, int offsetY);
+	int HitChatPageAt(POINT point) const;
+	static LRESULT CALLBACK ChatEditProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+	// 「应用市场」页：清单由服务器加密下发，应用包是 zip；下载后校验 sha256、
+	// 解压到 %LOCALAPPDATA%\DzjsTrainer\Market\apps\<id>\app 再运行。
+	struct MarketApp {
+		std::wstring id;
+		std::wstring name;
+		std::wstring version;
+		std::wstring author;
+		std::wstring summary;
+		std::wstring desc;
+		std::wstring url;
+		std::wstring sha256;
+		std::wstring exe;
+		std::wstring updated;
+		unsigned long long size = 0;
+		bool installed = false;
+		bool downloading = false;
+		int percent = -1;
+		std::wstring status;
+	};
+	bool marketLoading = false;
+	bool marketLoadFailed = false;
+	bool marketBusyDownload = false;
+	std::wstring marketStatus;
+	bool marketStatusError = false;
+	std::wstring marketNotice;
+	std::vector<MarketApp> marketApps;
+	int marketTop = 0;
+	int marketVisibleCards = 0;
+	RECT marketListRect{};
+	RECT marketRefreshRect{};
+	std::array<RECT, 8> marketPrimaryRects{};
+	std::array<int, 8> marketPrimaryApp{};
+	std::array<RECT, 8> marketDeleteRects{};
+	std::array<int, 8> marketDeleteApp{};
+	void StartMarketFetch(bool userInitiated);
+	void FinishMarketFetch(bool ok, const std::string& body, const std::wstring& error);
+	void PaintMarket(Gdiplus::Graphics& g, int width, int height, int offsetY);
+	int HitMarketPageAt(POINT point) const;
+	void ScrollMarket(int notches);
+	void StartMarketDownload(int appIndex);
+	void FinishMarketDownload(const std::wstring& id, bool ok, const std::wstring& error);
+	void RefreshMarketInstalledState();
+	void RunMarketApp(int appIndex);
+	void DeleteMarketApp(int appIndex);
+	std::wstring MarketAppDir(const std::wstring& id) const;
 	// 「系统修复」页：把常见的策略锁一条条放开。逐条点，也可以一次全修。
 	// 不做预扫描 —— 用户来这一页是要「修」，点下去那一下顺手读一遍现状就够了。
 	// 条目比窗口能摆下的多，左边列表按首行索引滚动，格数只装可见行 + 绝对下标。

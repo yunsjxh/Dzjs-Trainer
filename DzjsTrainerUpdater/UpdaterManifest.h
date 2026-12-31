@@ -44,6 +44,14 @@ bool FetchSponsors(std::string& body, std::wstring& error);
 // 失败时 error 里是原因，调用方可以原样显示在页面上。
 bool FetchChangelog(std::string& body, std::wstring& error);
 
+// 加密 API 调用（聊天室 / 应用市场，purpose = "chat" / "market"）。
+//
+// 上下行都加密：每次请求随机会话密钥用服务器 RSA 公钥包裹，正文 AES-256-CBC，
+// 两个方向密钥不同；另叠加上行客户端签名与下行票据签名。成功时 responsePlain
+// 是服务器回的解密后 JSON 文本；失败时 error 是原因（可能是服务器返回的错误文字）。
+bool ApiCall(const std::string& purpose, const std::string& requestJson,
+	std::string& responsePlain, std::wstring& error);
+
 // 顶点域名下的服务器根，例如 https://host/update-server/
 // 清单里给相对路径时，内置更新用它补成绝对地址。
 std::wstring ApexBaseUrl();

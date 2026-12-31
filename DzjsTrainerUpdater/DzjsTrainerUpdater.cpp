@@ -116,6 +116,39 @@ UPEXPORT_CFUNC(BOOL) JUpdater_FetchChangelog(char* bodyUtf8, size_t bodyChars,
 	return TRUE;
 }
 
+// 加密 API（聊天室 / 应用市场）。协议与加密细节在 UpdaterManifest::ApiCall。
+UPEXPORT_CFUNC(BOOL) JUpdater_ApiCallUtf8(const wchar_t* purpose, const char* requestJson,
+	char* responseUtf8, size_t responseChars, wchar_t* errorText, size_t errorChars)
+{
+	if (errorText && errorChars) errorText[0] = L'\0';
+	if (!responseUtf8 || responseChars == 0) return FALSE;
+	responseUtf8[0] = '\0';
+	if (!purpose || purpose[0] == L'\0') return FALSE;
+
+	std::string response;
+	std::wstring error;
+	std::string purposeUtf8;
+	{
+		const int count = WideCharToMultiByte(CP_UTF8, 0, purpose, -1, nullptr, 0, nullptr, nullptr);
+		if (count > 1) {
+			purposeUtf8.resize(static_cast<size_t>(count - 1));
+			WideCharToMultiByte(CP_UTF8, 0, purpose, -1, &purposeUtf8[0], count - 1, nullptr, nullptr);
+		}
+	}
+	const bool ok = UpdaterManifest::ApiCall(purposeUtf8,
+		requestJson ? std::string(requestJson) : std::string(), response, error);
+	if (errorText && errorChars) {
+		wcsncpy_s(errorText, errorChars, error.c_str(), _TRUNCATE);
+	}
+	if (!ok) return FALSE;
+
+	// 和赞助名单一样截断而不是失败：留个 NUL 结尾让调用方按 C 串用。
+	const size_t copy = response.size() < responseChars - 1 ? response.size() : responseChars - 1;
+	memcpy(responseUtf8, response.data(), copy);
+	responseUtf8[copy] = '\0';
+	return TRUE;
+}
+
 UPEXPORT_CFUNC(int) JUpdater_CompareVersion(const wchar_t* left, const wchar_t* right)
 {
 	return UpdaterManifest::CompareVersions(left ? left : L"", right ? right : L"");

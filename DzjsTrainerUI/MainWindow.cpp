@@ -269,6 +269,40 @@ constexpr UINT WM_DRIVER_SCAN_DONE = WM_APP + 52;
 constexpr UINT WM_DRIVER_UNLOAD_DONE = WM_APP + 53;
 // 驱动强拆线程把 DmForceResult* 交回 UI 线程（由 UI 线程释放）。
 constexpr UINT WM_DRIVER_FORCE_DONE = WM_APP + 54;
+// 聊天室/应用市场的加密 API 请求在工作线程里完成后交回 UI 线程。
+constexpr UINT WM_CHAT_DONE = WM_APP + 55;
+constexpr UINT WM_MARKET_DONE = WM_APP + 56;
+constexpr UINT WM_MARKET_DOWNLOAD_DONE = WM_APP + 57;
+constexpr UINT WM_MARKET_DOWNLOAD_PROGRESS = WM_APP + 58;
+
+// 聊天室 / 应用市场的后台请求上下文。线程只写自己的结构，PostMessage 把指针
+// 交回 UI 线程释放；PostMessage 失败（窗口已销毁）时由线程自己 delete。
+struct ChatApiContext {
+	HWND window = nullptr;
+	int op = 0;
+	unsigned int epoch = 0;
+	std::string request;
+	bool ok = false;
+	std::string response;
+	std::wstring error;
+};
+struct MarketApiContext {
+	HWND window = nullptr;
+	std::string request;
+	bool ok = false;
+	std::string response;
+	std::wstring error;
+};
+struct MarketDownloadContext {
+	HWND window = nullptr;
+	std::wstring id;
+	std::wstring name;
+	std::wstring url;
+	std::wstring sha256;
+	std::wstring exe;
+	bool ok = false;
+	std::wstring error;
+};
 
 // 教师端启动/关闭/崩溃探针的跨 tick 状态。放文件级静态而不是 MainWindow 成员：
 // MainWindow.h 被 App.cpp 等多个编译单元包含，改类布局会让旧 .obj 按旧偏移
@@ -361,11 +395,25 @@ const AboutCreditRow kAboutCredits[kAboutCreditCount] = {
 // 免得和页面上其它 id 撞。
 constexpr int kSponsorRefresh = 133;
 constexpr int kSponsorSupport = 134;
+// 聊天室按钮：215..218；应用市场刷新 219，卡片主按钮 220..227，删除按钮 228..235
+// （hoverProgress 已扩到 252 格）。
+constexpr int kChatLogin = 215;
+constexpr int kChatRegister = 216;
+constexpr int kChatSend = 217;
+constexpr int kChatLogout = 218;
+constexpr int kMarketRefresh = 219;
+constexpr int kMarketMaxCards = 8;
+constexpr int kMarketPrimaryFirst = 220;
+constexpr int kMarketDeleteFirst = 228;
 // 赞助页地址。键盘回车和按钮点击都往这里跳，只留一份。
 constexpr wchar_t kSponsorSupportUrl[] = L"https://ifdian.net/a/yunsjxh";
 constexpr int kFeedbackDescEdit = 47001;
 constexpr int kFeedbackReproEdit = 47002;
 constexpr int kFeedbackContactEdit = 47003;
+// 聊天室的三个原生 EDIT（昵称 / 密码 / 输入框）。
+constexpr int kChatNameEdit = 47010;
+constexpr int kChatPassEdit = 47011;
+constexpr int kChatInputEdit = 47012;
 constexpr int kProcessPickerMaxRows = 14;
 
 std::wstring FormatByteSize(unsigned long long bytes)
@@ -901,6 +949,8 @@ constexpr UINT TIMER_TOPMOST_KEEP = 26;
 // 启动后自动查一次更新。延迟触发是为了让首帧、驱动加载、宿主巡查这些启动期
 // 动作先跑完 —— 它们都要抢 CPU，叠在一起时探测反而更容易超时失败。
 constexpr UINT TIMER_AUTO_UPDATE = 27;
+// 聊天室轮询：每秒醒一次，实际请求间隔由 PollChatIfDue 按 3 秒节流。
+constexpr UINT TIMER_CHAT_POLL = 28;
 constexpr int CMD_POWER_SHUTDOWN = 41001;
 constexpr int CMD_POWER_RESTART = 41002;
 constexpr int CMD_POWER_EXIT = 41003;
@@ -944,7 +994,7 @@ std::unique_ptr<PrivateFontCollection> materialIconCollection;
 std::unique_ptr<FontFamily> materialIconFamily;
 std::map<int, std::unique_ptr<Font>> materialIconFonts;
 std::unique_ptr<StringFormat> materialIconFormat;
-std::array<bool, 16> materialIconGlyphs{};
+std::array<bool, 18> materialIconGlyphs{};
 bool materialIconFontUsable = false;
 
 const wchar_t* MaterialIconGlyph(int icon);
@@ -1149,10 +1199,10 @@ void DrawNativeButton(const DRAWITEMSTRUCT* item, HFONT font, bool dark, COLORRE
 // 顺序必须与 MainWindow.h 的 Page 枚举逐项对齐（导航用 static_cast<int>(page) 反查）。
 // 「使用帮助」页已删除，第 6 项由「进程注入」接替。
 const wchar_t* kNavLabels[] = {
-	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u7cfb\u7edf\u4fee\u590d", L"\u9a71\u52a8\u7ba1\u7406", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e\u8f6f\u4ef6", L"\u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
+	L"状态总览", L"防护策略", L"替换画面", L"高级配置", L"进程注入", L"网络工具", L"系统修复", L"驱动管理", L"运行日志", L"关于软件", L"交流群", L"赞助者", L"聊天室", L"应用市场"
 };
 const wchar_t* kPageTitles[] = {
-	L"\u72b6\u6001\u603b\u89c8", L"\u9632\u62a4\u7b56\u7565", L"\u66ff\u6362\u753b\u9762", L"\u9ad8\u7ea7\u914d\u7f6e", L"\u8fdb\u7a0b\u6ce8\u5165", L"\u7f51\u7edc\u5de5\u5177", L"\u7cfb\u7edf\u4fee\u590d", L"\u9a71\u52a8\u7ba1\u7406", L"\u8fd0\u884c\u65e5\u5fd7", L"\u5173\u4e8e Dzjs Trainer", L"QQ \u4ea4\u6d41\u7fa4", L"\u8d5e\u52a9\u8005"
+	L"状态总览", L"防护策略", L"替换画面", L"高级配置", L"进程注入", L"网络工具", L"系统修复", L"驱动管理", L"运行日志", L"关于 Dzjs Trainer", L"QQ 交流群", L"赞助者", L"聊天室", L"应用市场"
 };
 // 侧栏项数。三处循环（布局、悬停命中、点击命中）原本各写一个 11，
 // 删页时漏改任何一处都会让最后一项点不动 —— 收成一个常量，由数组长度推出，
@@ -1251,6 +1301,8 @@ const wchar_t* MaterialIconGlyph(int icon)
 	case 14: return L"\uE7EF"; // group（交流群）
 	case 15: return L"\uE869"; // build（系统修复）
 	case 16: return L"\uE322"; // memory（驱动管理）
+	case 17: return L"\uE0B7"; // chat_bubble（聊天室）
+	case 18: return L"\uE8D1"; // storefront（应用市场）
 	default: return nullptr;
 	}
 }
@@ -1372,6 +1424,21 @@ void DrawIcon(Graphics& g, int icon, float x, float y, const Color& color, float
 			g.DrawLine(&pen, X(2), Y(offset), X(5), Y(offset));
 			g.DrawLine(&pen, X(15), Y(offset), X(18), Y(offset));
 		}
+		break;
+	case 17: // chat bubble（聊天室）
+		g.DrawArc(&pen, X(2), Y(3), 16 * s, 12 * s, 200, 300);
+		g.DrawLine(&pen, X(5), Y(13), X(4), Y(17));
+		g.DrawLine(&pen, X(4), Y(17), X(9), Y(14));
+		break;
+	case 18: // storefront（应用市场）
+		g.DrawLine(&pen, X(2), Y(7), X(4), Y(3));
+		g.DrawLine(&pen, X(4), Y(3), X(16), Y(3));
+		g.DrawLine(&pen, X(16), Y(3), X(18), Y(7));
+		g.DrawLine(&pen, X(2), Y(7), X(18), Y(7));
+		g.DrawLine(&pen, X(4), Y(7), X(4), Y(17));
+		g.DrawLine(&pen, X(16), Y(7), X(16), Y(17));
+		g.DrawLine(&pen, X(4), Y(17), X(16), Y(17));
+		g.DrawRectangle(&pen, X(8), Y(10), 4 * s, 7 * s);
 		break;
 	default: g.DrawEllipse(&pen, X(3), Y(3), 14 * s, 14 * s); break;
 	}
@@ -3433,6 +3500,8 @@ bool MainWindow::RegisterWindowClass()
 bool MainWindow::Initialize()
 {
 	LoadSettings();
+	// 原生控件画刷在 ApplyTheme 里建；启动时不调一次，深色模式下 EDIT 全是白底。
+	ApplyTheme(darkMode, true);
 	LoadMaterialIconFont(JTAppGetInstanceDirect());
 	currentLogger = JTAppGetLoggerDirect();
 	::currentLogger = currentLogger;
@@ -3472,9 +3541,11 @@ bool MainWindow::Initialize()
 	}
 	CreateNetworkControls();
 	CreateAdvancedControls();
+	EnsureChatEdits();
 	InstallInputOriginHooks();
 
 	SetTimer(_hWnd, TIMER_SERVICE_POLL, 200, nullptr);
+	SetTimer(_hWnd, TIMER_CHAT_POLL, 1000, nullptr);
 	// 打开就查一次更新。用户没勾掉这项才查；查到新版本才出声，失败静默
 	// （见 FinishUpdateProbe 的 byUser 分支）。
 	if (advAlwaysUpdate) SetTimer(_hWnd, TIMER_AUTO_UPDATE, 2500, nullptr);
@@ -3659,6 +3730,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		// 搜索框是原生子窗口，几何跟着卡片走，缩放时要跟着挪。
 		self->PositionProcessPickerSearchEdit();
 		self->PositionFeedbackEdits();
+		self->PositionChatEdits();
 		InvalidateRect(hwnd, nullptr, FALSE);
 		return 0;
 	}
@@ -3721,6 +3793,22 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		}
 		if (self->page == Page::DriverMgr && PtInRect(&self->dmListRect, point)) {
 			self->ScrollDrivers(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+			return 0;
+		}
+		if (self->page == Page::Market && PtInRect(&self->marketListRect, point)) {
+			self->ScrollMarket(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+			return 0;
+		}
+		if (self->page == Page::Chat && PtInRect(&self->chatListRect, point)) {
+			const int delta = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
+			const int total = static_cast<int>(self->chatMessages.size());
+			const int visible = (std::max)(1, self->chatVisibleRows);
+			const int maxScroll = (std::max)(0, total - visible);
+			const int next = (std::max)(0, (std::min)(maxScroll, self->chatScrollRows + delta));
+			if (next != self->chatScrollRows) {
+				self->chatScrollRows = next;
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
 			return 0;
 		}
 		break;
@@ -3908,7 +3996,8 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		// 高级配置页的输入框要跟自绘的圆角框同色，否则控件那块方底色会顶出来。
 		const int controlId = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
 		if (controlId == kFeedbackDescEdit || controlId == kFeedbackReproEdit ||
-			controlId == kFeedbackContactEdit) {
+			controlId == kFeedbackContactEdit || controlId == kChatNameEdit ||
+			controlId == kChatPassEdit || controlId == kChatInputEdit) {
 			SetTextColor(controlDc, self->darkMode ? RGB(232, 238, 235) : RGB(26, 30, 28));
 			SetBkColor(controlDc, self->darkMode ? RGB(38, 45, 42) : RGB(243, 247, 245));
 			if (!self->feedbackFieldBrush) break;
@@ -4068,6 +4157,47 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		self->FinishDriverForce(result);
 		return 0;
 	}
+	case WM_CHAT_DONE: {
+		ChatApiContext* context = reinterpret_cast<ChatApiContext*>(lParam);
+		if (context) {
+			self->FinishChatRequest(context->op, context->epoch, context->ok,
+				context->response, context->error);
+			delete context;
+		}
+		return 0;
+	}
+	case WM_MARKET_DONE: {
+		MarketApiContext* context = reinterpret_cast<MarketApiContext*>(lParam);
+		if (context) {
+			self->FinishMarketFetch(context->ok, context->response, context->error);
+			delete context;
+		}
+		return 0;
+	}
+	case WM_MARKET_DOWNLOAD_PROGRESS: {
+		MarketDownloadContext* context = reinterpret_cast<MarketDownloadContext*>(lParam);
+		if (context) {
+			for (MainWindow::MarketApp& app : self->marketApps) {
+				if (app.id == context->id) {
+					app.percent = static_cast<int>(wParam);
+					app.status = app.percent >= 0
+						? (L"下载中 " + std::to_wstring(app.percent) + L"%")
+						: std::wstring(L"正在下载…");
+					InvalidateRect(hwnd, nullptr, FALSE);
+					break;
+				}
+			}
+		}
+		return 0;
+	}
+	case WM_MARKET_DOWNLOAD_DONE: {
+		MarketDownloadContext* context = reinterpret_cast<MarketDownloadContext*>(lParam);
+		if (context) {
+			self->FinishMarketDownload(context->id, context->ok, context->error);
+			delete context;
+		}
+		return 0;
+	}
 	case WM_MY_SHUTDOWN_BLOCKED: {
 		const bool logoff = wParam != 0;
 		if (self->currentLogger) {
@@ -4199,6 +4329,8 @@ void MainWindow::Paint()
 	case Page::About: PaintAbout(g, width, height, offset); break;
 	case Page::Community: PaintCommunity(g, width, height, offset); break;
 	case Page::Sponsors: PaintSponsors(g, width, height, offset); break;
+	case Page::Chat: PaintChat(g, width, height, offset); break;
+	case Page::Market: PaintMarket(g, width, height, offset); break;
 	case Page::Injection: PaintInjection(g, width, height, offset); break;
 	}
 	// 键盘焦点环。只在 Tab 导航时出现，鼠标点击会清掉。
@@ -4305,7 +4437,7 @@ void MainWindow::PaintNavigation(Graphics& g, int height)
 	const float step = (std::min)(45.0f,
 		(static_cast<float>(height) - 220.0f) / static_cast<float>(kNavCount));
 	const float itemH = (std::min)(40.0f, step - 3.0f);
-	const int navIcons[] = { 0, 1, 5, 6, 6, 0, 3, 16, 15, 6, 14, 13 };
+	const int navIcons[] = { 0, 1, 5, 6, 6, 0, 3, 16, 15, 6, 14, 13, 17, 18 };
 	static_assert(sizeof(navIcons) / sizeof(navIcons[0]) == sizeof(kNavLabels) / sizeof(kNavLabels[0]),
 		"navIcons and kNavLabels must have the same length");
 	for (int i = 0; i < kNavCount; ++i) {
@@ -9138,6 +9270,14 @@ int MainWindow::HitTargetAt(POINT point)
 		if (Hit(sponsorSupportRect, point)) target = kSponsorSupport;
 		if (Hit(sponsorRefreshRect, point)) target = kSponsorRefresh;
 	}
+	if (page == Page::Chat) {
+		const int chatTarget = HitChatPageAt(point);
+		if (chatTarget >= 0) target = chatTarget;
+	}
+	if (page == Page::Market) {
+		const int marketTarget = HitMarketPageAt(point);
+		if (marketTarget >= 0) target = marketTarget;
+	}
 	if ((page == Page::Protection || page == Page::Replacement) && Hit(temporaryVideoPreviewRect, point)) target = 85;
 	return target;
 }
@@ -9161,7 +9301,7 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case kFeedbackSubmit: found = feedbackSubmitRect; break;
 	case 0: case 1: case 2: case 3: case 4:
 	case 5: case 6: case 7: case 8: case 9: case 10:
-	case 11: case 12:
+	case 11: case 12: case 13:
 		found = navRects[target];
 		break;
 	case kOverviewActionFirst: case 141: case 142: case 143: case 144:
@@ -9195,6 +9335,21 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 		break;
 	case kSponsorRefresh: found = sponsorRefreshRect; break;
 	case kSponsorSupport: found = sponsorSupportRect; break;
+	case kChatLogin: found = chatLoginRect; break;
+	case kChatRegister: found = chatRegisterRect; break;
+	case kChatSend: found = chatSendRect; break;
+	case kChatLogout: found = chatLogoutRect; break;
+	case kMarketRefresh: found = marketRefreshRect; break;
+	case kMarketPrimaryFirst: case kMarketPrimaryFirst + 1: case kMarketPrimaryFirst + 2:
+	case kMarketPrimaryFirst + 3: case kMarketPrimaryFirst + 4: case kMarketPrimaryFirst + 5:
+	case kMarketPrimaryFirst + 6: case kMarketPrimaryFirst + 7:
+		found = marketPrimaryRects[target - kMarketPrimaryFirst];
+		break;
+	case kMarketDeleteFirst: case kMarketDeleteFirst + 1: case kMarketDeleteFirst + 2:
+	case kMarketDeleteFirst + 3: case kMarketDeleteFirst + 4: case kMarketDeleteFirst + 5:
+	case kMarketDeleteFirst + 6: case kMarketDeleteFirst + 7:
+		found = marketDeleteRects[target - kMarketDeleteFirst];
+		break;
 	case kCommunityJoin: found = communityJoinRect; break;
 	case kCommunitySite: found = communitySiteRect; break;
 	case kCommunityRetry: found = communityRetryRect; break;
@@ -9335,6 +9490,17 @@ std::vector<int> MainWindow::FocusableTargets() const
 		break;
 	case Page::Sponsors:
 		push(kSponsorSupport); push(kSponsorRefresh);
+		break;
+	case Page::Chat:
+		if (chatLoggedIn) { push(kChatSend); push(kChatLogout); }
+		else { push(kChatLogin); push(kChatRegister); }
+		break;
+	case Page::Market:
+		push(kMarketRefresh);
+		for (int slot = 0; slot < kMarketMaxCards; ++slot) {
+			if (marketPrimaryApp[slot] >= 0) push(kMarketPrimaryFirst + slot);
+			if (marketDeleteApp[slot] >= 0) push(kMarketDeleteFirst + slot);
+		}
 		break;
 	case Page::Injection:
 		for (int i = 0; i < 3; ++i) push(110 + i);
@@ -9502,6 +9668,32 @@ void MainWindow::HandleClick(POINT point)
 			// 用默认浏览器打开。失败不弹框：这个动作失败不影响任何功能，
 			// 用户自己也能去官网找到链接。
 			ShellExecuteW(_hWnd, L"open", kSponsorSupportUrl, nullptr, nullptr, SW_SHOWNORMAL);
+			return;
+		}
+	}
+	if (page == Page::Chat) {
+		const int target = HitChatPageAt(point);
+		if (target == kChatLogin) { SubmitChatAuth(false); return; }
+		if (target == kChatRegister) { SubmitChatAuth(true); return; }
+		if (target == kChatSend) { SendChatMessage(); return; }
+		if (target == kChatLogout) { LogoutChat(); return; }
+	}
+	if (page == Page::Market) {
+		const int target = HitMarketPageAt(point);
+		if (target == kMarketRefresh) { StartMarketFetch(true); return; }
+		if (target >= kMarketPrimaryFirst && target < kMarketPrimaryFirst + kMarketMaxCards) {
+			const int slot = target - kMarketPrimaryFirst;
+			const int appIndex = slot >= 0 && slot < kMarketMaxCards ? marketPrimaryApp[slot] : -1;
+			if (appIndex >= 0 && appIndex < static_cast<int>(marketApps.size())) {
+				if (marketApps[static_cast<size_t>(appIndex)].installed) RunMarketApp(appIndex);
+				else StartMarketDownload(appIndex);
+			}
+			return;
+		}
+		if (target >= kMarketDeleteFirst && target < kMarketDeleteFirst + kMarketMaxCards) {
+			const int slot = target - kMarketDeleteFirst;
+			const int appIndex = slot >= 0 && slot < kMarketMaxCards ? marketDeleteApp[slot] : -1;
+			if (appIndex >= 0 && appIndex < static_cast<int>(marketApps.size())) DeleteMarketApp(appIndex);
 			return;
 		}
 	}
@@ -10121,7 +10313,7 @@ void MainWindow::ApplyDialogOcclusion()
 	for (HWND control : networkControls) if (control) ShowWindow(control, SW_HIDE);
 	for (HWND control : { teacherHostWindow, teacherLaunchButton, teacherRefreshButton, teacherViewButton,
 		teacherStudentList, teacherChatInput, teacherChatButton, teacherBlackButton, teacherUnlockButton,
-		teacherShutdownButton, teacherRebootButton }) {
+		teacherShutdownButton, teacherRebootButton, chatNameEdit, chatPassEdit, chatInputEdit }) {
 		if (control) ShowWindow(control, SW_HIDE);
 	}
 }
@@ -10197,6 +10389,13 @@ void MainWindow::SelectPage(Page target)
 	page = target;
 	// 赞助者页每次进来都取一次名单：不做本地缓存，看到的就是服务器当前值。
 	if (target == Page::Sponsors) OpenSponsorsPage();
+	if (target == Page::Chat) EnterChatPage();
+	if (target == Page::Market) {
+		focusTarget = -1;
+		hoverTarget = -1;
+		pressTarget = -1;
+		StartMarketFetch(false);
+	}
 	// 交流群页：日志只在进页面时取一次，已有结果就不重复请求。
 	if (target == Page::Community) {
 		focusTarget = -1;
@@ -10211,9 +10410,10 @@ void MainWindow::SelectPage(Page target)
 		}
 		StartDriverScan(false);
 	}
-	// 网络页里有真实的子窗口（教师端宿主），高级配置页里有原生热键控件：
-	// 这些 HWND 不会跟着自绘内容一起平移，所以这两页直接跳过入场位移。
-	pageMotion = (target == Page::Network || target == Page::Advanced) ? 1.0 : 0.0;
+	// 网络页里有真实的子窗口（教师端宿主），高级配置页里有原生热键控件，
+	// 聊天室页有原生输入框：这些 HWND 不会跟着自绘内容一起平移，这几页跳过入场位移。
+	pageMotion = (target == Page::Network || target == Page::Advanced ||
+		target == Page::Chat || target == Page::Market) ? 1.0 : 0.0;
 	pressTarget = -1;
 	EnsureAnimationTimer();
 	LayoutEmbeddedWindows();
@@ -10225,6 +10425,7 @@ void MainWindow::LayoutEmbeddedWindows()
 	if (!_hWnd) return;
 	LayoutNetworkControls();
 	LayoutAdvancedControls();
+	PositionChatEdits();
 }
 
 void MainWindow::CreateAdvancedControls()
@@ -12086,6 +12287,10 @@ void MainWindow::LoadSettings()
 	temporaryVideoFilePath = settings->GetSettingStr(L"VideoModifyVideo", L"", MAX_PATH);
 	temporaryVideoLoop = settings->GetSettingBool(L"VideoModifyLoop", true);
 	temporaryVideoPreview.reset();
+	// 聊天室：昵称留着方便下次登录；令牌在进入页面时用 me 校验一次，失效自动清掉。
+	chatName = settings->GetSettingStr(L"ChatName", L"", 128);
+	chatToken = settings->GetSettingStr(L"ChatToken", L"", 2048);
+	chatLoggedIn = false;
 
 	// 2026-11-14：钩子默认改成「只记录不拦截」。老版本把 ProhibitKillProcess /
 	// ProhibitCloseWindow 默认写成 TRUE、AllowControl 写成 FALSE —— 这些是出厂默认，
@@ -12348,6 +12553,10 @@ void MainWindow::OnWmTimer(WPARAM timer)
 		PollTeacherService();
 		return;
 	}
+	if (timer == TIMER_CHAT_POLL) {
+		PollChatIfDue();
+		return;
+	}
 	if (timer == TIMER_ANIMATION) {
 		// 按真实时间推进，而不是每 tick 固定加一个量：定时器抖动时动画速度不变，
 		// 从别的窗口切回来也不会突然"跳"一大步。
@@ -12473,6 +12682,7 @@ void MainWindow::OnWmDestroy()
 	SaveSettingsOnQuit();
 	KillTimer(_hWnd, TIMER_ANIMATION);
 	KillTimer(_hWnd, TIMER_SERVICE_POLL);
+	KillTimer(_hWnd, TIMER_CHAT_POLL);
 	animationTimerRunning = false;
 	KillTimer(_hWnd, TIMER_TRAY_REPAIR);
 	KillTimer(_hWnd, TIMER_TOPMOST_KEEP);
@@ -13207,5 +13417,1463 @@ void MainWindow::PaintDrivers(Graphics& g, int width, int height, int offsetY)
 	for (const wchar_t* line : kNotes) {
 		TextSingleLine(g, line, tx + 22, sy, sideW - 44, 16, 10, FontStyleRegular, mutedColor);
 		sy += 20.0f;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 「聊天室」与「应用市场」
+//
+// 请求格式、加密信封与票据都在 DzjsTrainerUpdater（JUpdater_ApiCallUtf8）；
+// 下载、SHA-256、URL 白名单同样复用更新器的导出。这里只负责：
+//   · UTF-8 / JSON 编解码（响应很小，不引第三方库）
+//   · 后台线程 + PostMessage 收结果
+//   · 页面绘制、输入框、下载后的解压与运行
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr int kChatOpLogin = 1;
+constexpr int kChatOpRegister = 2;
+constexpr int kChatOpSend = 3;
+constexpr int kChatOpPoll = 4;
+constexpr int kChatOpMe = 5;
+
+std::string ChatUtf8(const std::wstring& text)
+{
+	if (text.size() > 0x7FFFFFFF) return std::string();
+	const int count = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+		nullptr, 0, nullptr, nullptr);
+	if (count <= 0) return std::string();
+	std::string out(static_cast<size_t>(count), '\0');
+	WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+		&out[0], count, nullptr, nullptr);
+	return out;
+}
+
+std::wstring ChatWide(const std::string& text)
+{
+	if (text.size() > 0x7FFFFFFF) return std::wstring();
+	const int count = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+		nullptr, 0);
+	if (count <= 0) return std::wstring();
+	std::wstring out(static_cast<size_t>(count), L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()),
+		&out[0], count);
+	return out;
+}
+
+// 带引号的 JSON 字符串字面量（UTF-8 字节）。
+std::string ChatQuote(const std::wstring& text)
+{
+	return std::string("\"") + ChatUtf8(JsonEscape(text)) + "\"";
+}
+
+std::wstring TrimText(const std::wstring& text)
+{
+	size_t begin = 0, end = text.size();
+	while (begin < end && (text[begin] == L' ' || text[begin] == L'\t' ||
+		text[begin] == L'\r' || text[begin] == L'\n')) ++begin;
+	while (end > begin && (text[end - 1] == L' ' || text[end - 1] == L'\t' ||
+		text[end - 1] == L'\r' || text[end - 1] == L'\n')) --end;
+	return text.substr(begin, end - begin);
+}
+
+std::wstring FormatChatTime(long long unixSeconds)
+{
+	time_t value = static_cast<time_t>(unixSeconds);
+	struct tm local{};
+	if (localtime_s(&local, &value) != 0) return std::wstring();
+	wchar_t text[16] = {};
+	swprintf_s(text, L"%02d:%02d", local.tm_hour, local.tm_min);
+	return text;
+}
+
+std::wstring FormatSizeText(unsigned long long bytes)
+{
+	wchar_t text[48] = {};
+	if (bytes >= 1024ULL * 1024ULL) swprintf_s(text, L"%.1f MB", bytes / (1024.0 * 1024.0));
+	else if (bytes >= 1024ULL) swprintf_s(text, L"%.0f KB", bytes / 1024.0);
+	else swprintf_s(text, L"%llu B", bytes);
+	return text;
+}
+
+// ---------------------------------------------------------------- 极简 JSON
+// 只覆盖对象/数组/字符串/数字/布尔/null。响应来自自家服务器，但仍按不可信
+// 数据解析：深度上限、越界检查、非法转义一律返回失败。
+
+struct JsonValue {
+	enum class Type { Null, Bool, Number, String, Array, Object };
+	Type type = Type::Null;
+	bool boolean = false;
+	double number = 0.0;
+	std::wstring string;
+	std::vector<JsonValue> array;
+	std::vector<std::pair<std::wstring, JsonValue>> object;
+
+	const JsonValue* Find(const wchar_t* key) const {
+		if (type != Type::Object) return nullptr;
+		for (const auto& entry : object) {
+			if (entry.first == key) return &entry.second;
+		}
+		return nullptr;
+	}
+	std::wstring Str(const wchar_t* key, const wchar_t* fallback = L"") const {
+		const JsonValue* value = Find(key);
+		return value && value->type == Type::String ? value->string : std::wstring(fallback);
+	}
+	long long Int(const wchar_t* key, long long fallback = 0) const {
+		const JsonValue* value = Find(key);
+		if (!value) return fallback;
+		if (value->type == Type::Number) return static_cast<long long>(value->number);
+		if (value->type == Type::String) return _wtoi64(value->string.c_str());
+		return fallback;
+	}
+	bool Bool(const wchar_t* key, bool fallback = false) const {
+		const JsonValue* value = Find(key);
+		if (!value) return fallback;
+		if (value->type == Type::Bool) return value->boolean;
+		if (value->type == Type::Number) return value->number != 0.0;
+		return fallback;
+	}
+};
+
+class JsonReader {
+public:
+	explicit JsonReader(const std::wstring& source) : text(source) {}
+	bool Parse(JsonValue& out) {
+		Skip();
+		if (!ParseValue(out, 0)) return false;
+		Skip();
+		return true;
+	}
+private:
+	const std::wstring& text;
+	size_t pos = 0;
+
+	void Skip() {
+		while (pos < text.size() && (text[pos] == L' ' || text[pos] == L'\t' ||
+			text[pos] == L'\r' || text[pos] == L'\n')) ++pos;
+	}
+	bool Literal(const wchar_t* word) {
+		const size_t length = wcslen(word);
+		if (pos + length > text.size()) return false;
+		if (text.compare(pos, length, word) != 0) return false;
+		pos += length;
+		return true;
+	}
+	static int HexDigit(wchar_t ch) {
+		if (ch >= L'0' && ch <= L'9') return ch - L'0';
+		if (ch >= L'a' && ch <= L'f') return ch - L'a' + 10;
+		if (ch >= L'A' && ch <= L'F') return ch - L'A' + 10;
+		return -1;
+	}
+	bool ParseHex4(unsigned& value) {
+		if (pos + 4 > text.size()) return false;
+		value = 0;
+		for (int i = 0; i < 4; ++i) {
+			const int digit = HexDigit(text[pos + i]);
+			if (digit < 0) return false;
+			value = value * 16 + static_cast<unsigned>(digit);
+		}
+		pos += 4;
+		return true;
+	}
+	bool ParseString(std::wstring& out) {
+		if (pos >= text.size() || text[pos] != L'"') return false;
+		++pos;
+		out.clear();
+		while (pos < text.size()) {
+			const wchar_t ch = text[pos++];
+			if (ch == L'"') return true;
+			if (ch != L'\\') { out.push_back(ch); continue; }
+			if (pos >= text.size()) return false;
+			const wchar_t esc = text[pos++];
+			switch (esc) {
+			case L'"': out.push_back(L'"'); break;
+			case L'\\': out.push_back(L'\\'); break;
+			case L'/': out.push_back(L'/'); break;
+			case L'b': out.push_back(L'\b'); break;
+			case L'f': out.push_back(L'\f'); break;
+			case L'n': out.push_back(L'\n'); break;
+			case L'r': out.push_back(L'\r'); break;
+			case L't': out.push_back(L'\t'); break;
+			case L'u': {
+				unsigned code = 0;
+				if (!ParseHex4(code)) return false;
+				if (code >= 0xD800 && code <= 0xDBFF && pos + 1 < text.size() &&
+					text[pos] == L'\\' && text[pos + 1] == L'u') {
+					const size_t save = pos;
+					pos += 2;
+					unsigned low = 0;
+					if (ParseHex4(low) && low >= 0xDC00 && low <= 0xDFFF) {
+						code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+					}
+					else {
+						pos = save;
+					}
+				}
+				if (code >= 0x10000) {
+					code -= 0x10000;
+					out.push_back(static_cast<wchar_t>(0xD800 + (code >> 10)));
+					out.push_back(static_cast<wchar_t>(0xDC00 + (code & 0x3FF)));
+				}
+				else {
+					out.push_back(static_cast<wchar_t>(code));
+				}
+				break;
+			}
+			default: return false;
+			}
+		}
+		return false;
+	}
+	bool ParseValue(JsonValue& out, int depth) {
+		if (depth > 24) return false;
+		Skip();
+		if (pos >= text.size()) return false;
+		const wchar_t ch = text[pos];
+		if (ch == L'{') {
+			++pos;
+			out.type = JsonValue::Type::Object;
+			Skip();
+			if (pos < text.size() && text[pos] == L'}') { ++pos; return true; }
+			for (;;) {
+				Skip();
+				std::wstring key;
+				if (!ParseString(key)) return false;
+				Skip();
+				if (pos >= text.size() || text[pos] != L':') return false;
+				++pos;
+				JsonValue value;
+				if (!ParseValue(value, depth + 1)) return false;
+				out.object.emplace_back(std::move(key), std::move(value));
+				Skip();
+				if (pos >= text.size()) return false;
+				if (text[pos] == L',') { ++pos; continue; }
+				if (text[pos] == L'}') { ++pos; return true; }
+				return false;
+			}
+		}
+		if (ch == L'[') {
+			++pos;
+			out.type = JsonValue::Type::Array;
+			Skip();
+			if (pos < text.size() && text[pos] == L']') { ++pos; return true; }
+			for (;;) {
+				JsonValue value;
+				if (!ParseValue(value, depth + 1)) return false;
+				out.array.push_back(std::move(value));
+				Skip();
+				if (pos >= text.size()) return false;
+				if (text[pos] == L',') { ++pos; continue; }
+				if (text[pos] == L']') { ++pos; return true; }
+				return false;
+			}
+		}
+		if (ch == L'"') { out.type = JsonValue::Type::String; return ParseString(out.string); }
+		if (ch == L't' && Literal(L"true")) { out.type = JsonValue::Type::Bool; out.boolean = true; return true; }
+		if (ch == L'f' && Literal(L"false")) { out.type = JsonValue::Type::Bool; out.boolean = false; return true; }
+		if (ch == L'n' && Literal(L"null")) { out.type = JsonValue::Type::Null; return true; }
+		const size_t start = pos;
+		if (text[pos] == L'-') ++pos;
+		bool digits = false;
+		while (pos < text.size() && text[pos] >= L'0' && text[pos] <= L'9') { ++pos; digits = true; }
+		if (pos < text.size() && text[pos] == L'.') {
+			++pos;
+			while (pos < text.size() && text[pos] >= L'0' && text[pos] <= L'9') ++pos;
+		}
+		if (pos < text.size() && (text[pos] == L'e' || text[pos] == L'E')) {
+			++pos;
+			if (pos < text.size() && (text[pos] == L'+' || text[pos] == L'-')) ++pos;
+			while (pos < text.size() && text[pos] >= L'0' && text[pos] <= L'9') ++pos;
+		}
+		if (!digits) return false;
+		const std::wstring numberText = text.substr(start, pos - start);
+		out.type = JsonValue::Type::Number;
+		out.number = wcstod(numberText.c_str(), nullptr);
+		return true;
+	}
+};
+
+bool ParseJsonUtf8(const std::string& utf8, JsonValue& root)
+{
+	const std::wstring wide = ChatWide(utf8);
+	JsonReader reader(wide);
+	return reader.Parse(root);
+}
+
+// ---------------------------------------------------------------- 后台线程
+// JUpdater_ApiCallUtf8 是同步阻塞的（内部要签 RSA、等 TLS），只能放后台线程。
+// 新线程会继承模拟令牌，先 RevertToSelf；结果连同上下文 PostMessage 回 UI。
+
+DWORD WINAPI ChatApiThread(LPVOID parameter)
+{
+	ChatApiContext* context = static_cast<ChatApiContext*>(parameter);
+	if (!context) return 0;
+	RevertToSelf();
+	std::vector<char> buffer(262144, 0);
+	wchar_t error[256] = {};
+	context->ok = JUpdater_ApiCallUtf8(L"chat", context->request.c_str(),
+		buffer.data(), buffer.size(), error, _countof(error)) != FALSE;
+	if (context->ok) context->response.assign(buffer.data());
+	else context->error = error;
+	if (!PostMessageW(context->window, WM_CHAT_DONE, 0, reinterpret_cast<LPARAM>(context))) {
+		delete context;
+	}
+	return 0;
+}
+
+DWORD WINAPI MarketApiThread(LPVOID parameter)
+{
+	MarketApiContext* context = static_cast<MarketApiContext*>(parameter);
+	if (!context) return 0;
+	RevertToSelf();
+	std::vector<char> buffer(262144, 0);
+	wchar_t error[256] = {};
+	context->ok = JUpdater_ApiCallUtf8(L"market", context->request.c_str(),
+		buffer.data(), buffer.size(), error, _countof(error)) != FALSE;
+	if (context->ok) context->response.assign(buffer.data());
+	else context->error = error;
+	if (!PostMessageW(context->window, WM_MARKET_DONE, 0, reinterpret_cast<LPARAM>(context))) {
+		delete context;
+	}
+	return 0;
+}
+
+// ---------------------------------------------------------------- 市场下载/解压
+
+bool EnsureDirectoryTree(const std::wstring& path)
+{
+	if (path.empty()) return false;
+	std::wstring normalized = path;
+	for (wchar_t& ch : normalized) if (ch == L'/') ch = L'\\';
+	while (normalized.size() > 3 && normalized.back() == L'\\') normalized.pop_back();
+	size_t pos = 0;
+	if (normalized.size() >= 2 && normalized[1] == L':') pos = 3;
+	for (;;) {
+		const size_t slash = normalized.find(L'\\', pos);
+		const std::wstring part = slash == std::wstring::npos ? normalized : normalized.substr(0, slash);
+		if (!part.empty() && part != L"\\") {
+			const DWORD attr = GetFileAttributesW(part.c_str());
+			if (attr == INVALID_FILE_ATTRIBUTES) {
+				if (!CreateDirectoryW(part.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) return false;
+			}
+			else if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+				return false;
+			}
+		}
+		if (slash == std::wstring::npos) break;
+		pos = slash + 1;
+	}
+	return true;
+}
+
+void RemoveDirectoryTree(const std::wstring& path)
+{
+	const DWORD attr = GetFileAttributesW(path.c_str());
+	if (attr == INVALID_FILE_ATTRIBUTES) return;
+	if ((attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+		SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+		DeleteFileW(path.c_str());
+		return;
+	}
+	WIN32_FIND_DATAW data{};
+	HANDLE find = FindFirstFileW((path + L"\\*").c_str(), &data);
+	if (find != INVALID_HANDLE_VALUE) {
+		do {
+			if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+			const std::wstring child = path + L"\\" + data.cFileName;
+			if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+				RemoveDirectoryTree(child);
+			}
+			else {
+				SetFileAttributesW(child.c_str(), FILE_ATTRIBUTE_NORMAL);
+				DeleteFileW(child.c_str());
+			}
+		} while (FindNextFileW(find, &data));
+		FindClose(find);
+	}
+	RemoveDirectoryW(path.c_str());
+}
+
+bool ExtractZipArchive(const std::wstring& zipPath, const std::wstring& targetDir, std::wstring& error)
+{
+	wchar_t systemDir[MAX_PATH] = {};
+	const UINT systemLength = GetSystemDirectoryW(systemDir, _countof(systemDir));
+	if (systemLength == 0 || systemLength >= _countof(systemDir)) {
+		error = L"无法定位系统目录";
+		return false;
+	}
+	const std::wstring tar = std::wstring(systemDir) + L"\\tar.exe";
+	if (GetFileAttributesW(tar.c_str()) == INVALID_FILE_ATTRIBUTES) {
+		error = L"系统缺少 tar.exe，无法解压";
+		return false;
+	}
+	std::wstring command = L"\"" + tar + L"\" -xf \"" + zipPath + L"\" -C \"" + targetDir + L"\"";
+	std::vector<wchar_t> commandLine(command.begin(), command.end());
+	commandLine.push_back(L'\0');
+	STARTUPINFOW startup{};
+	startup.cb = sizeof(startup);
+	PROCESS_INFORMATION process{};
+	if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, FALSE,
+		CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+		error = L"无法启动解压程序";
+		return false;
+	}
+	WaitForSingleObject(process.hProcess, 120000);
+	DWORD code = 1;
+	GetExitCodeProcess(process.hProcess, &code);
+	CloseHandle(process.hThread);
+	CloseHandle(process.hProcess);
+	if (code != 0) {
+		wchar_t message[64] = {};
+		swprintf_s(message, L"解压失败（tar 退出码 %lu）", code);
+		error = message;
+		return false;
+	}
+	return true;
+}
+
+std::wstring MarketAppsRoot()
+{
+	wchar_t buffer[MAX_PATH] = {};
+	DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, _countof(buffer));
+	std::wstring base;
+	if (length > 0 && length < _countof(buffer)) {
+		base.assign(buffer, length);
+	}
+	else {
+		length = GetEnvironmentVariableW(L"USERPROFILE", buffer, _countof(buffer));
+		if (length > 0 && length < _countof(buffer)) {
+			base.assign(buffer, length);
+			base += L"\\AppData\\Local";
+		}
+	}
+	if (base.empty()) base = L".";
+	return base + L"\\DzjsTrainer\\Market\\apps";
+}
+
+void __stdcall MarketDownloadProgress(unsigned long long done, unsigned long long total, void* parameter)
+{
+	MarketDownloadContext* context = static_cast<MarketDownloadContext*>(parameter);
+	if (!context || !context->window) return;
+	int percent = -1;
+	if (total > 0) percent = static_cast<int>((done * 100ULL) / total);
+	if (percent > 100) percent = 100;
+	PostMessageW(context->window, WM_MARKET_DOWNLOAD_PROGRESS,
+		static_cast<WPARAM>(percent), reinterpret_cast<LPARAM>(context));
+}
+
+DWORD WINAPI MarketDownloadThread(LPVOID parameter)
+{
+	MarketDownloadContext* context = static_cast<MarketDownloadContext*>(parameter);
+	if (!context) return 0;
+	RevertToSelf();
+	auto fail = [context](const std::wstring& message) {
+		context->ok = false;
+		context->error = message;
+	};
+	do {
+		if (context->id.empty() || context->url.empty() || context->sha256.size() != 64) {
+			fail(L"应用信息不完整");
+			break;
+		}
+		wchar_t resolved[2048] = {};
+		if (!JUpdater_ResolveUrl(context->url.c_str(), resolved, _countof(resolved))) {
+			fail(L"下载地址无效");
+			break;
+		}
+		const std::wstring root = MarketAppsRoot() + L"\\" + context->id;
+		if (!EnsureDirectoryTree(root)) { fail(L"无法创建应用目录"); break; }
+		const std::wstring zipPath = root + L"\\package.zip";
+		DeleteFileW(zipPath.c_str());
+		if (!JUpdater_DownloadPackage(resolved, zipPath.c_str(), MarketDownloadProgress, context)) {
+			fail(L"下载失败（网络异常或服务器身份校验未通过）");
+			DeleteFileW(zipPath.c_str());
+			break;
+		}
+		wchar_t hash[80] = {};
+		if (!JUpdater_FileSha256(zipPath.c_str(), hash, _countof(hash))) {
+			fail(L"无法计算下载文件的 SHA-256");
+			DeleteFileW(zipPath.c_str());
+			break;
+		}
+		if (_wcsicmp(hash, context->sha256.c_str()) != 0) {
+			fail(L"SHA-256 校验失败，已丢弃下载文件");
+			DeleteFileW(zipPath.c_str());
+			break;
+		}
+		const std::wstring appDir = root + L"\\app";
+		RemoveDirectoryTree(appDir);
+		if (!EnsureDirectoryTree(appDir)) {
+			fail(L"无法创建解压目录");
+			DeleteFileW(zipPath.c_str());
+			break;
+		}
+		std::wstring extractError;
+		if (!ExtractZipArchive(zipPath, appDir, extractError)) {
+			RemoveDirectoryTree(appDir);
+			DeleteFileW(zipPath.c_str());
+			fail(extractError.empty() ? L"解压失败" : extractError);
+			break;
+		}
+		DeleteFileW(zipPath.c_str());
+		context->ok = true;
+	} while (false);
+	if (!PostMessageW(context->window, WM_MARKET_DOWNLOAD_DONE, 0, reinterpret_cast<LPARAM>(context))) {
+		delete context;
+	}
+	return 0;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- 聊天室实现
+
+void MainWindow::EnsureChatEdits()
+{
+	auto ensure = [this](HWND& edit, int id, DWORD style) {
+		if (edit) return;
+		edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | style,
+			0, 0, 10, 10, _hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+			JTAppGetInstanceDirect(), nullptr);
+		if (!edit) return;
+		if (controlFont) SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont), TRUE);
+	};
+	ensure(chatNameEdit, kChatNameEdit, ES_AUTOHSCROLL);
+	ensure(chatPassEdit, kChatPassEdit, ES_AUTOHSCROLL | ES_PASSWORD);
+	ensure(chatInputEdit, kChatInputEdit, ES_AUTOHSCROLL);
+	if (chatNameEdit) SendMessageW(chatNameEdit, EM_SETLIMITTEXT, 32, 0);
+	if (chatPassEdit) SendMessageW(chatPassEdit, EM_SETLIMITTEXT, 64, 0);
+	if (chatInputEdit) SendMessageW(chatInputEdit, EM_SETLIMITTEXT, 500, 0);
+	if (chatEditProc) return;
+	for (HWND edit : { chatNameEdit, chatPassEdit, chatInputEdit }) {
+		if (!edit) continue;
+		chatEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(edit, GWLP_WNDPROC,
+			reinterpret_cast<LONG_PTR>(ChatEditProc)));
+	}
+}
+
+void MainWindow::PositionChatEdits()
+{
+	const bool onPage = page == Page::Chat && !ModalDialogVisible();
+	auto place = [this, onPage](HWND edit, const RECT& box, bool show) {
+		if (!edit) return;
+		if (!onPage || !show || IsRectEmpty(&box)) {
+			if (IsWindowVisible(edit)) ShowWindow(edit, SW_HIDE);
+			return;
+		}
+		RECT target{};
+		target.left = ToPhysical(static_cast<int>(box.left) + 12);
+		target.top = ToPhysical(static_cast<int>(box.top) + 7);
+		target.right = ToPhysical(static_cast<int>(box.right) - 12);
+		target.bottom = ToPhysical(static_cast<int>(box.bottom) - 7);
+		RECT current{};
+		GetWindowRect(edit, &current);
+		MapWindowPoints(HWND_DESKTOP, _hWnd, reinterpret_cast<POINT*>(&current), 2);
+		if (!EqualRect(&current, &target)) {
+			SetWindowPos(edit, HWND_TOP, target.left, target.top,
+				target.right - target.left, target.bottom - target.top, SWP_NOACTIVATE);
+		}
+		if (!IsWindowVisible(edit)) ShowWindow(edit, SW_SHOW);
+	};
+	place(chatNameEdit, chatNameRect, !chatLoggedIn);
+	place(chatPassEdit, chatPassRect, !chatLoggedIn);
+	place(chatInputEdit, chatInputRect, chatLoggedIn);
+}
+
+LRESULT CALLBACK MainWindow::ChatEditProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+	MainWindow* self = currentMainWindow;
+	if (self && message == WM_KEYDOWN) {
+		if (wParam == VK_RETURN) {
+			if (hwnd == self->chatInputEdit) self->SendChatMessage();
+			else self->SubmitChatAuth(false);
+			return 0;
+		}
+		if (wParam == VK_ESCAPE) {
+			SetFocus(self->_hWnd);
+			return 0;
+		}
+		if (wParam == VK_TAB) {
+			HWND order[3] = { self->chatNameEdit, self->chatPassEdit, self->chatInputEdit };
+			int current = 0;
+			for (int i = 0; i < 3; ++i) if (order[i] == hwnd) current = i;
+			const int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 2 : 1;
+			for (int n = 1; n <= 3; ++n) {
+				HWND candidate = order[(current + step * n) % 3];
+				if (candidate && IsWindowVisible(candidate)) {
+					SetFocus(candidate);
+					break;
+				}
+			}
+			return 0;
+		}
+	}
+	if (self && self->chatEditProc) {
+		return CallWindowProcW(self->chatEditProc, hwnd, message, wParam, lParam);
+	}
+	return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+void MainWindow::EnterChatPage()
+{
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	EnsureChatEdits();
+	if (!chatLoggedIn && !chatToken.empty() && !chatAuthPending && !chatSending) {
+		if (chatNameEdit && ReadControlText(chatNameEdit).empty() && !chatName.empty()) {
+			SetWindowTextW(chatNameEdit, chatName.c_str());
+		}
+		const std::string json = "{\"op\":\"me\",\"token\":" + ChatQuote(chatToken) + "}";
+		chatStatus = L"正在恢复上次登录…";
+		chatStatusError = false;
+		StartChatRequest(kChatOpMe, json);
+	}
+	else if (!chatLoggedIn && chatNameEdit && ReadControlText(chatNameEdit).empty() && !chatName.empty()) {
+		SetWindowTextW(chatNameEdit, chatName.c_str());
+	}
+	if (chatLoggedIn) {
+		chatLastPollAt = 0;
+		PollChatIfDue();
+	}
+	PositionChatEdits();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::SubmitChatAuth(bool registerAccount)
+{
+	if (chatLoggedIn || chatAuthPending || chatSending) return;
+	const std::wstring name = TrimText(ReadControlText(chatNameEdit));
+	const std::wstring password = ReadControlText(chatPassEdit);
+	if (name.size() < 2 || name.size() > 16) {
+		chatStatus = L"昵称需为 2-16 位中文、字母、数字、下划线或减号";
+		chatStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	if (password.size() < 6 || password.size() > 64) {
+		chatStatus = L"密码长度需为 6-64 位";
+		chatStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	const std::string json = std::string("{\"op\":\"") + (registerAccount ? "register" : "login") +
+		"\",\"name\":" + ChatQuote(name) + ",\"password\":" + ChatQuote(password) + "}";
+	chatStatus = registerAccount ? L"正在注册…" : L"正在登录…";
+	chatStatusError = false;
+	StartChatRequest(registerAccount ? kChatOpRegister : kChatOpLogin, json);
+	PositionChatEdits();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::SendChatMessage()
+{
+	if (!chatLoggedIn || chatAuthPending || chatSending) return;
+	const std::wstring raw = ReadControlText(chatInputEdit);
+	// 和服务端同样折叠：控制字符丢弃，连续空白压成一个空格。
+	std::wstring clean;
+	bool space = false;
+	for (wchar_t ch : raw) {
+		if (ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n') { space = true; continue; }
+		if (ch < 0x20 || ch == 0x7F) continue;
+		if (space && !clean.empty()) clean.push_back(L' ');
+		space = false;
+		clean.push_back(ch);
+	}
+	if (clean.empty()) {
+		ShowFastTip(L"先输入消息内容");
+		return;
+	}
+	if (clean.size() > 500) clean.resize(500);
+	const std::string json = "{\"op\":\"send\",\"token\":" + ChatQuote(chatToken) +
+		",\"text\":" + ChatQuote(clean) + "}";
+	StartChatRequest(kChatOpSend, json);
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::LogoutChat()
+{
+	++chatEpoch;
+	const std::wstring previous = chatName;
+	chatLoggedIn = false;
+	chatAuthPending = false;
+	chatSending = false;
+	chatPolling = false;
+	chatAuthKind = 0;
+	chatName.clear();
+	chatToken.clear();
+	chatMessages.clear();
+	chatLastId = 0;
+	chatScrollRows = 0;
+	chatLastPollAt = 0;
+	chatStatus.clear();
+	chatStatusError = false;
+	JTAppGetSettingsDirect()->SetSettingStr(L"ChatToken", L"");
+	if (chatNameEdit) SetWindowTextW(chatNameEdit, previous.c_str());
+	if (chatPassEdit) SetWindowTextW(chatPassEdit, L"");
+	if (chatInputEdit) SetWindowTextW(chatInputEdit, L"");
+	if (GetFocus() == chatInputEdit || GetFocus() == chatNameEdit || GetFocus() == chatPassEdit) {
+		SetFocus(_hWnd);
+	}
+	PositionChatEdits();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::StartChatRequest(int kind, const std::string& request)
+{
+	auto* context = new (std::nothrow) ChatApiContext;
+	if (!context) {
+		chatStatus = L"内存不足，无法发起请求";
+		chatStatusError = true;
+		return;
+	}
+	context->window = _hWnd;
+	context->op = kind;
+	context->epoch = chatEpoch;
+	context->request = request;
+	HANDLE thread = CreateThread(nullptr, 0, ChatApiThread, context, 0, nullptr);
+	if (!thread) {
+		delete context;
+		chatStatus = L"无法创建网络线程";
+		chatStatusError = true;
+		return;
+	}
+	CloseHandle(thread);
+	if (kind == kChatOpPoll) chatPolling = true;
+	else if (kind == kChatOpSend) chatSending = true;
+	else {
+		chatAuthPending = true;
+		chatAuthKind = kind;
+	}
+}
+
+void MainWindow::PollChatIfDue()
+{
+	if (page != Page::Chat || !chatLoggedIn || chatPolling || chatSending || chatAuthPending) return;
+	const ULONGLONG now = GetTickCount64();
+	if (chatLastPollAt != 0 && now - chatLastPollAt < 3000) return;
+	chatLastPollAt = now;
+	const std::string json = "{\"op\":\"poll\",\"token\":" + ChatQuote(chatToken) +
+		",\"after\":" + std::to_string(chatLastId) + "}";
+	StartChatRequest(kChatOpPoll, json);
+}
+
+void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const std::string& body,
+	const std::wstring& error)
+{
+	if (epoch != chatEpoch) return;
+	switch (kind) {
+	case kChatOpPoll: chatPolling = false; break;
+	case kChatOpSend: chatSending = false; break;
+	default:
+		chatAuthPending = false;
+		chatAuthKind = 0;
+		break;
+	}
+
+	JsonValue root;
+	const bool parsed = ok && ParseJsonUtf8(body, root);
+	const bool success = parsed && root.Bool(L"ok", false);
+	const std::wstring apiError = parsed ? root.Str(L"error") : std::wstring();
+	const std::wstring transport = error.empty() ? std::wstring(L"网络错误") : error;
+	auto isExpired = [](const std::wstring& message) {
+		return message.find(L"过期") != std::wstring::npos ||
+			message.find(L"重新登录") != std::wstring::npos ||
+			message.find(L"令牌") != std::wstring::npos;
+	};
+	auto finishPaint = [this]() {
+		PositionChatEdits();
+		InvalidateRect(_hWnd, nullptr, FALSE);
+	};
+
+	if (kind == kChatOpPoll) {
+		if (!success) {
+			const std::wstring message = !apiError.empty() ? apiError
+				: (ok ? std::wstring(L"服务器返回了无法解析的内容") : (L"连不上服务器：" + transport));
+			if (isExpired(message)) {
+				LogoutChat();
+				chatStatus = message;
+				chatStatusError = true;
+			}
+			else if (ok) {
+				chatStatus = message;
+				chatStatusError = true;
+			}
+			finishPaint();
+			return;
+		}
+		if (chatStatusError) {
+			chatStatus.clear();
+			chatStatusError = false;
+		}
+		const JsonValue* messages = root.Find(L"messages");
+		if (messages && messages->type == JsonValue::Type::Array) {
+			for (const JsonValue& item : messages->array) {
+				const long long id = item.Int(L"id", 0);
+				if (id <= chatLastId) continue;
+				ChatMessage message;
+				message.id = id;
+				message.name = item.Str(L"name");
+				message.text = item.Str(L"text");
+				message.when = FormatChatTime(item.Int(L"t", 0));
+				message.mine = !chatName.empty() &&
+					lstrcmpiW(message.name.c_str(), chatName.c_str()) == 0;
+				if (message.name.empty() || message.text.empty()) continue;
+				chatMessages.push_back(std::move(message));
+				chatLastId = id;
+			}
+			if (chatMessages.size() > 300) {
+				chatMessages.erase(chatMessages.begin(),
+					chatMessages.begin() + static_cast<ptrdiff_t>(chatMessages.size() - 300));
+			}
+		}
+		finishPaint();
+		return;
+	}
+
+	if (kind == kChatOpSend) {
+		if (success) {
+			if (chatInputEdit) SetWindowTextW(chatInputEdit, L"");
+			chatStatus.clear();
+			chatStatusError = false;
+			chatLastPollAt = 0;
+			finishPaint();
+			PollChatIfDue();
+			return;
+		}
+		const std::wstring message = !apiError.empty() ? apiError
+			: (ok ? std::wstring(L"发送失败") : (L"发送失败：" + transport));
+		if (isExpired(message)) {
+			LogoutChat();
+			chatStatus = message;
+			chatStatusError = true;
+		}
+		else {
+			chatStatus = message;
+			chatStatusError = true;
+		}
+		finishPaint();
+		return;
+	}
+
+	// login / register / me
+	if (success) {
+		std::wstring token = root.Str(L"token");
+		if (kind == kChatOpMe) token = chatToken;
+		const std::wstring name = root.Str(L"name");
+		if (token.empty() || name.empty()) {
+			chatStatus = L"服务器返回的登录信息不完整";
+			chatStatusError = true;
+			finishPaint();
+			return;
+		}
+		chatToken = token;
+		chatName = name;
+		chatLoggedIn = true;
+		chatMessages.clear();
+		chatLastId = 0;
+		chatScrollRows = 0;
+		chatStatus.clear();
+		chatStatusError = false;
+		chatLastPollAt = 0;
+		auto settings = JTAppGetSettingsDirect();
+		settings->SetSettingStr(L"ChatName", chatName);
+		settings->SetSettingStr(L"ChatToken", chatToken);
+		if (chatPassEdit) SetWindowTextW(chatPassEdit, L"");
+		if (chatInputEdit) SetWindowTextW(chatInputEdit, L"");
+		if (currentLogger) {
+			currentLogger->LogInfo(L"聊天室：%s成功（%s）",
+				kind == kChatOpRegister ? L"注册" : (kind == kChatOpMe ? L"恢复登录" : L"登录"),
+				chatName.c_str());
+		}
+		finishPaint();
+		PollChatIfDue();
+		return;
+	}
+	if (kind == kChatOpMe) {
+		if (ok && !apiError.empty()) {
+			chatToken.clear();
+			JTAppGetSettingsDirect()->SetSettingStr(L"ChatToken", L"");
+			chatStatus = apiError;
+			chatStatusError = true;
+		}
+		else {
+			chatStatus = L"连不上服务器：" + transport;
+			chatStatusError = true;
+		}
+		finishPaint();
+		return;
+	}
+	chatStatus = !apiError.empty() ? apiError
+		: (ok ? std::wstring(L"服务器返回了无法解析的内容") : (L"连不上服务器：" + transport));
+	chatStatusError = true;
+	finishPaint();
+}
+
+int MainWindow::HitChatPageAt(POINT point) const
+{
+	if (page != Page::Chat) return -1;
+	if (!chatLoggedIn) {
+		if (Hit(chatLoginRect, point)) return kChatLogin;
+		if (Hit(chatRegisterRect, point)) return kChatRegister;
+		return -1;
+	}
+	if (Hit(chatSendRect, point)) return kChatSend;
+	if (Hit(chatLogoutRect, point)) return kChatLogout;
+	return -1;
+}
+
+void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
+{
+	const float x = 248.0f;
+	const float y = 94.0f + offsetY;
+	const float w = static_cast<float>(width - 276);
+	const bool d = darkMode;
+	const Color titleColor = C(d, 30, 36, 33, 225, 233, 229);
+	const Color bodyColor = C(d, 81, 91, 86, 171, 183, 177);
+	const Color mutedColor = C(d, 116, 125, 120, 146, 158, 152);
+	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
+	const Color errorColor = C(d, 155, 45, 36, 244, 178, 165);
+	const Color surface = C(d, 255, 255, 255, 33, 40, 37);
+	const Color fieldFill = C(d, 243, 247, 245, 38, 45, 42);
+	const Color fieldLine = C(d, 210, 220, 214, 52, 62, 57);
+
+	chatListRect = {};
+	chatNameRect = {};
+	chatPassRect = {};
+	chatInputRect = {};
+	chatLoginRect = {};
+	chatRegisterRect = {};
+	chatSendRect = {};
+	chatLogoutRect = {};
+	chatVisibleRows = 0;
+
+	if (!chatLoggedIn) {
+		const float cardW = 460.0f;
+		const float cardH = 372.0f;
+		const float cx = x + (w - cardW) * 0.5f;
+		const float availH = static_cast<float>(height) - y;
+		const float cy = y + (std::max)(8.0f, (availH - cardH) * 0.5f - 8.0f);
+		SoftShadow(g, RectF(cx, cy, cardW, cardH), 14, d);
+		FillRound(g, RectF(cx, cy, cardW, cardH), 14, surface);
+		DrawIcon(g, 17, cx + 30, cy + 26, primary, 26);
+		Text(g, L"聊天室", cx + 68, cy + 22, 240, 30, 20, FontStyleBold, titleColor);
+		TextSingleLine(g, L"取个昵称、设个密码即可使用；消息经双向加密通道发送。",
+			cx + 30, cy + 58, cardW - 60, 18, 10, FontStyleRegular, mutedColor);
+
+		Text(g, L"昵称", cx + 30, cy + 92, 120, 16, 10, FontStyleBold, bodyColor);
+		chatNameRect = ToRect(RectF(cx + 30, cy + 112, cardW - 60, 42));
+		FillRound(g, RectF(cx + 30, cy + 112, cardW - 60, 42), 12, fieldFill);
+		StrokeRound(g, RectF(cx + 30, cy + 112, cardW - 60, 42), 12,
+			GetFocus() == chatNameEdit ? primary : fieldLine, GetFocus() == chatNameEdit ? 1.6f : 1.0f);
+
+		Text(g, L"密码", cx + 30, cy + 168, 120, 16, 10, FontStyleBold, bodyColor);
+		chatPassRect = ToRect(RectF(cx + 30, cy + 188, cardW - 60, 42));
+		FillRound(g, RectF(cx + 30, cy + 188, cardW - 60, 42), 12, fieldFill);
+		StrokeRound(g, RectF(cx + 30, cy + 188, cardW - 60, 42), 12,
+			GetFocus() == chatPassEdit ? primary : fieldLine, GetFocus() == chatPassEdit ? 1.6f : 1.0f);
+
+		TextSingleLine(g, L"昵称 2-16 位；密码至少 6 位。同一网络每天最多注册 2 个账号。",
+			cx + 30, cy + 240, cardW - 60, 18, 10, FontStyleRegular, mutedColor);
+
+		const bool loginPending = chatAuthPending && chatAuthKind == kChatOpLogin;
+		const bool registerPending = chatAuthPending && chatAuthKind == kChatOpRegister;
+		chatLoginRect = ToRect(RectF(cx + 30, cy + 272, 150, 40));
+		chatRegisterRect = ToRect(RectF(cx + 192, cy + 272, 112, 40));
+		PaintButton(g, RectF(cx + 30, cy + 272, 150, 40),
+			loginPending ? L"登录中…" : L"登录", kChatLogin, ButtonStyle::Primary, 20, -1, !chatAuthPending);
+		PaintButton(g, RectF(cx + 192, cy + 272, 112, 40),
+			registerPending ? L"注册中…" : L"注册", kChatRegister, ButtonStyle::Tonal, 20, -1, !chatAuthPending);
+
+		if (!chatStatus.empty()) {
+			Text(g, chatStatus.c_str(), cx + 30, cy + 322, cardW - 60, 40, 10,
+				chatStatusError ? FontStyleBold : FontStyleRegular,
+				chatStatusError ? errorColor : primary);
+		}
+		PositionChatEdits();
+		return;
+	}
+
+	const float topH = 54.0f;
+	const float gap = 12.0f;
+	const float bottomH = 84.0f;
+	const float listY = y + topH + gap;
+	const float listH = (std::max)(120.0f, static_cast<float>(height) - listY - bottomH - 20.0f);
+
+	SoftShadow(g, RectF(x, y, w, topH), 12, d);
+	FillRound(g, RectF(x, y, w, topH), 12, surface);
+	FillRound(g, RectF(x + 16, y + 11, 32, 32), 16, primary);
+	if (!chatName.empty()) {
+		const std::wstring initial(1, chatName[0]);
+		Text(g, initial.c_str(), x + 16, y + 15, 32, 24, 13, FontStyleBold,
+			C(d, 255, 255, 255, 0, 55, 49), StringAlignmentCenter);
+	}
+	TextSingleLine(g, chatName.c_str(), x + 58, y + 10, 260, 22, 14, FontStyleBold, titleColor);
+	TextSingleLine(g, L"已登录 · 公共聊天室，所有登录用户可见 · 服务器保留最近 500 条",
+		x + 58, y + 32, w - 180, 16, 9, FontStyleRegular, mutedColor);
+	chatLogoutRect = ToRect(RectF(x + w - 112, y + 11, 96, 32));
+	PaintButton(g, RectF(x + w - 112, y + 11, 96, 32), L"退出登录", kChatLogout,
+		ButtonStyle::Ghost, 16, -1);
+
+	SoftShadow(g, RectF(x, listY, w, listH), 12, d);
+	FillRound(g, RectF(x, listY, w, listH), 12, surface);
+	chatListRect = ToRect(RectF(x + 8, listY + 8, w - 16, listH - 16));
+
+	const float rowH = 62.0f;
+	const float areaTop = listY + 12.0f;
+	const float areaH = listH - 24.0f;
+	chatVisibleRows = (std::max)(1, static_cast<int>(std::floor(areaH / rowH)));
+	const int total = static_cast<int>(chatMessages.size());
+	const int maxScroll = (std::max)(0, total - chatVisibleRows);
+	chatScrollRows = (std::max)(0, (std::min)(chatScrollRows, maxScroll));
+	if (total == 0) {
+		const wchar_t* line = L"还没有人说话，来说第一句吧。";
+		Text(g, line, x + 20, listY + listH * 0.5f - 12, w - 40, 24, 12, FontStyleRegular,
+			mutedColor, StringAlignmentCenter);
+	}
+	else {
+		const int end = total - chatScrollRows;
+		const int start = (std::max)(0, end - chatVisibleRows);
+		float ry = areaTop;
+		for (int i = start; i < end; ++i) {
+			const ChatMessage& message = chatMessages[static_cast<size_t>(i)];
+			if (message.mine) {
+				FillRound(g, RectF(x + 14, ry - 2, w - 28, rowH - 6), 8,
+					C(d, 226, 241, 234, 43, 76, 69));
+			}
+			TextSingleLine(g, message.name.c_str(), x + 26, ry + 4, w - 160, 18, 11,
+				FontStyleBold, message.mine ? primary : titleColor);
+			TextSingleLine(g, message.when.c_str(), x + w - 96, ry + 6, 72, 16, 9,
+				FontStyleRegular, mutedColor);
+			Text(g, message.text.c_str(), x + 26, ry + 23, w - 52, 36, 11,
+				FontStyleRegular, bodyColor);
+			ry += rowH;
+		}
+		if (chatScrollRows > 0) {
+			TextSingleLine(g, L"上面还有更早的消息 · 滚轮向下回到最新", x + 20, listY + listH - 20,
+				w - 40, 14, 9, FontStyleRegular, mutedColor);
+		}
+	}
+
+	const float inputY = listY + listH + gap;
+	SoftShadow(g, RectF(x, inputY, w, bottomH), 12, d);
+	FillRound(g, RectF(x, inputY, w, bottomH), 12, surface);
+	const float sendW = 92.0f;
+	const float fieldW = w - sendW - 44.0f;
+	chatInputRect = ToRect(RectF(x + 16, inputY + 10, fieldW, 40));
+	chatSendRect = ToRect(RectF(x + w - sendW - 14, inputY + 10, sendW, 40));
+	FillRound(g, RectF(x + 16, inputY + 10, fieldW, 40), 12, fieldFill);
+	StrokeRound(g, RectF(x + 16, inputY + 10, fieldW, 40), 12,
+		GetFocus() == chatInputEdit ? primary : fieldLine, GetFocus() == chatInputEdit ? 1.6f : 1.0f);
+	PaintButton(g, RectF(x + w - sendW - 14, inputY + 10, sendW, 40),
+		chatSending ? L"发送中…" : L"发送", kChatSend, ButtonStyle::Primary, 20, -1, !chatSending);
+	const std::wstring hint = chatStatus.empty()
+		? std::wstring(L"Enter 发送 · 同一账号 3 秒内只能发一条 · 单条最多 500 字")
+		: chatStatus;
+	TextSingleLine(g, hint.c_str(), x + 20, inputY + 56, w - 40, 18, 10,
+		chatStatusError ? FontStyleBold : FontStyleRegular,
+		chatStatusError ? errorColor : mutedColor);
+	PositionChatEdits();
+}
+
+// ---------------------------------------------------------------- 应用市场实现
+
+std::wstring MainWindow::MarketAppDir(const std::wstring& id) const
+{
+	return MarketAppsRoot() + L"\\" + id;
+}
+
+void MainWindow::RefreshMarketInstalledState()
+{
+	for (MarketApp& app : marketApps) {
+		if (app.downloading) continue;
+		const std::wstring appDir = MarketAppDir(app.id) + L"\\app";
+		if (GetFileAttributesW(appDir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+			app.installed = false;
+			continue;
+		}
+		if (app.exe.empty()) {
+			app.installed = true;
+			continue;
+		}
+		std::wstring relative = app.exe;
+		for (wchar_t& ch : relative) if (ch == L'/') ch = L'\\';
+		app.installed = GetFileAttributesW((appDir + L"\\" + relative).c_str()) != INVALID_FILE_ATTRIBUTES;
+	}
+}
+
+void MainWindow::StartMarketFetch(bool userInitiated)
+{
+	if (marketLoading) return;
+	if (!userInitiated && !marketApps.empty()) return;
+	marketLoading = true;
+	marketLoadFailed = false;
+	marketStatus.clear();
+	marketStatusError = false;
+	auto* context = new (std::nothrow) MarketApiContext;
+	if (!context) {
+		marketLoading = false;
+		marketLoadFailed = true;
+		marketStatus = L"内存不足，无法获取应用清单";
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	context->window = _hWnd;
+	context->request = "{\"op\":\"list\"}";
+	HANDLE thread = CreateThread(nullptr, 0, MarketApiThread, context, 0, nullptr);
+	if (!thread) {
+		delete context;
+		marketLoading = false;
+		marketLoadFailed = true;
+		marketStatus = L"无法创建网络线程";
+	}
+	else {
+		CloseHandle(thread);
+		if (currentLogger) {
+			currentLogger->LogInfo(L"应用市场：开始获取清单（%s）", userInitiated ? L"手动" : L"进入页面");
+		}
+	}
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::FinishMarketFetch(bool ok, const std::string& body, const std::wstring& error)
+{
+	marketLoading = false;
+	JsonValue root;
+	const bool parsed = ok && ParseJsonUtf8(body, root);
+	if (!parsed || !root.Bool(L"ok", false)) {
+		marketLoadFailed = true;
+		const std::wstring apiError = parsed ? root.Str(L"error") : std::wstring();
+		if (!apiError.empty()) marketStatus = apiError;
+		else if (!ok) marketStatus = L"连不上服务器：" + (error.empty() ? std::wstring(L"网络错误") : error);
+		else marketStatus = L"服务器返回了无法解析的内容";
+		marketStatusError = true;
+		if (currentLogger) currentLogger->LogWarn(L"应用市场：获取清单失败 —— %s", marketStatus.c_str());
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	marketLoadFailed = false;
+	marketStatus.clear();
+	marketStatusError = false;
+	marketNotice = root.Str(L"notice");
+	std::vector<MarketApp> fresh;
+	const JsonValue* apps = root.Find(L"apps");
+	if (apps && apps->type == JsonValue::Type::Array) {
+		for (const JsonValue& item : apps->array) {
+			MarketApp app;
+			app.id = item.Str(L"id");
+			if (app.id.empty()) continue;
+			app.name = item.Str(L"name");
+			app.version = item.Str(L"version");
+			app.author = item.Str(L"author");
+			app.summary = item.Str(L"summary");
+			app.desc = item.Str(L"desc");
+			app.url = item.Str(L"url");
+			app.sha256 = item.Str(L"sha256");
+			app.exe = item.Str(L"exe");
+			app.updated = item.Str(L"updated");
+			app.size = static_cast<unsigned long long>(item.Int(L"size", 0));
+			if (app.name.empty()) app.name = app.id;
+			for (const MarketApp& old : marketApps) {
+				if (old.id == app.id && old.downloading) {
+					app.downloading = true;
+					app.percent = old.percent;
+					app.status = old.status;
+				}
+			}
+			fresh.push_back(std::move(app));
+		}
+	}
+	marketApps = std::move(fresh);
+	RefreshMarketInstalledState();
+	if (marketTop < 0) marketTop = 0;
+	if (marketTop > static_cast<int>(marketApps.size()) - 1) {
+		marketTop = (std::max)(0, static_cast<int>(marketApps.size()) - 1);
+	}
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+int MainWindow::HitMarketPageAt(POINT point) const
+{
+	if (page != Page::Market) return -1;
+	if (Hit(marketRefreshRect, point)) return kMarketRefresh;
+	for (int slot = 0; slot < kMarketMaxCards; ++slot) {
+		if (marketPrimaryApp[slot] >= 0 && Hit(marketPrimaryRects[slot], point)) {
+			return kMarketPrimaryFirst + slot;
+		}
+	}
+	for (int slot = 0; slot < kMarketMaxCards; ++slot) {
+		if (marketDeleteApp[slot] >= 0 && Hit(marketDeleteRects[slot], point)) {
+			return kMarketDeleteFirst + slot;
+		}
+	}
+	return -1;
+}
+
+void MainWindow::ScrollMarket(int notches)
+{
+	if (notches == 0) return;
+	const int visible = (std::max)(1, marketVisibleCards);
+	const int maxTop = (std::max)(0, static_cast<int>(marketApps.size()) - visible);
+	const int next = (std::max)(0, (std::min)(maxTop, marketTop - notches));
+	if (next == marketTop) return;
+	marketTop = next;
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::StartMarketDownload(int appIndex)
+{
+	if (marketBusyDownload) return;
+	if (appIndex < 0 || appIndex >= static_cast<int>(marketApps.size())) return;
+	MarketApp& app = marketApps[static_cast<size_t>(appIndex)];
+	if (app.downloading || app.installed) return;
+	if (app.url.empty() || app.sha256.size() != 64) {
+		marketStatus = L"这个应用的清单信息不完整，无法下载";
+		marketStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	auto* context = new (std::nothrow) MarketDownloadContext;
+	if (!context) {
+		marketStatus = L"内存不足，无法开始下载";
+		marketStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	context->window = _hWnd;
+	context->id = app.id;
+	context->name = app.name;
+	context->url = app.url;
+	context->sha256 = app.sha256;
+	context->exe = app.exe;
+	app.downloading = true;
+	app.percent = -1;
+	app.status = L"准备下载…";
+	marketBusyDownload = true;
+	marketStatus.clear();
+	marketStatusError = false;
+	HANDLE thread = CreateThread(nullptr, 0, MarketDownloadThread, context, 0, nullptr);
+	if (!thread) {
+		delete context;
+		app.downloading = false;
+		app.percent = -1;
+		app.status.clear();
+		marketBusyDownload = false;
+		marketStatus = L"无法创建下载线程";
+		marketStatusError = true;
+	}
+	else {
+		CloseHandle(thread);
+		if (currentLogger) currentLogger->LogInfo(L"应用市场：开始下载 %s", app.name.c_str());
+	}
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::FinishMarketDownload(const std::wstring& id, bool ok, const std::wstring& error)
+{
+	marketBusyDownload = false;
+	for (MarketApp& app : marketApps) {
+		if (app.id != id) continue;
+		app.downloading = false;
+		app.percent = -1;
+		if (ok) {
+			app.installed = true;
+			app.status.clear();
+			marketStatus = L"「" + app.name + L"」已下载完成，可以运行了";
+			marketStatusError = false;
+			ShowFastTip((L"已下载：" + app.name).c_str());
+			if (currentLogger) currentLogger->LogInfo(L"应用市场：%s 下载校验并解压完成", app.name.c_str());
+		}
+		else {
+			app.status = error.empty() ? L"下载失败" : error;
+			marketStatus = L"「" + app.name + L"」下载失败：" + (error.empty() ? L"未知错误" : error);
+			marketStatusError = true;
+			ShowFastTip(marketStatus.c_str());
+			if (currentLogger) currentLogger->LogWarn(L"应用市场：%s 下载失败 —— %s",
+				app.name.c_str(), app.status.c_str());
+		}
+		break;
+	}
+	RefreshMarketInstalledState();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::RunMarketApp(int appIndex)
+{
+	if (appIndex < 0 || appIndex >= static_cast<int>(marketApps.size())) return;
+	const MarketApp& app = marketApps[static_cast<size_t>(appIndex)];
+	const std::wstring appDir = MarketAppDir(app.id) + L"\\app";
+	if (GetFileAttributesW(appDir.c_str()) == INVALID_FILE_ATTRIBUTES) {
+		ShowFastTip(L"应用目录不存在，请重新下载");
+		RefreshMarketInstalledState();
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	if (app.exe.empty()) {
+		ShellExecuteW(_hWnd, L"open", appDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+		return;
+	}
+	std::wstring relative = app.exe;
+	for (wchar_t& ch : relative) if (ch == L'/') ch = L'\\';
+	if (relative.find(L"..") != std::wstring::npos || relative.find(L':') != std::wstring::npos) {
+		ShowFastTip(L"清单里的启动文件路径不合法");
+		return;
+	}
+	const std::wstring exePath = appDir + L"\\" + relative;
+	if (GetFileAttributesW(exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+		ShowFastTip((L"没找到启动文件：" + relative).c_str());
+		return;
+	}
+	HINSTANCE result = ShellExecuteW(_hWnd, L"open", exePath.c_str(), nullptr, appDir.c_str(), SW_SHOWNORMAL);
+	if (reinterpret_cast<INT_PTR>(result) <= 32) {
+		ShowFastTip(L"启动失败：可能被杀毒软件拦截了");
+	}
+	if (currentLogger) currentLogger->LogInfo(L"应用市场：运行 %s（%s）", app.name.c_str(), exePath.c_str());
+}
+
+void MainWindow::DeleteMarketApp(int appIndex)
+{
+	if (appIndex < 0 || appIndex >= static_cast<int>(marketApps.size())) return;
+	MarketApp& app = marketApps[static_cast<size_t>(appIndex)];
+	if (app.downloading) return;
+	RemoveDirectoryTree(MarketAppDir(app.id));
+	app.status.clear();
+	RefreshMarketInstalledState();
+	ShowFastTip(app.installed ? (L"删除不完整：" + app.name).c_str() : (L"已删除：" + app.name).c_str());
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
+{
+	const float x = 248.0f;
+	const float y = 94.0f + offsetY;
+	const float w = static_cast<float>(width - 276);
+	const bool d = darkMode;
+	const Color titleColor = C(d, 30, 36, 33, 225, 233, 229);
+	const Color bodyColor = C(d, 81, 91, 86, 171, 183, 177);
+	const Color mutedColor = C(d, 116, 125, 120, 146, 158, 152);
+	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
+	const Color errorColor = C(d, 155, 45, 36, 244, 178, 165);
+	const Color surface = C(d, 255, 255, 255, 33, 40, 37);
+
+	marketVisibleCards = 0;
+	marketRefreshRect = {};
+	for (RECT& rect : marketPrimaryRects) rect = {};
+	for (RECT& rect : marketDeleteRects) rect = {};
+	for (int& slot : marketPrimaryApp) slot = -1;
+	for (int& slot : marketDeleteApp) slot = -1;
+
+	const float headH = 76.0f;
+	SoftShadow(g, RectF(x, y, w, headH), 12, d);
+	FillRound(g, RectF(x, y, w, headH), 12, surface);
+	DrawIcon(g, 18, x + 24, y + 22, primary, 28);
+	Text(g, L"应用市场", x + 66, y + 12, 200, 26, 16, FontStyleBold, titleColor);
+	const std::wstring headLine = !marketStatus.empty() ? marketStatus
+		: (marketNotice.empty()
+			? std::wstring(L"清单由服务器加密下发；下载后校验 SHA-256 并解压到本机目录，不写注册表。")
+			: marketNotice);
+	TextSingleLine(g, headLine.c_str(), x + 66, y + 42, w - 66 - 140, 18, 10,
+		(!marketStatus.empty() && marketStatusError) ? FontStyleBold : FontStyleRegular,
+		(!marketStatus.empty() && marketStatusError) ? errorColor : mutedColor);
+	marketRefreshRect = ToRect(RectF(x + w - 116, y + 20, 96, 36));
+	PaintButton(g, RectF(x + w - 116, y + 20, 96, 36),
+		marketLoading ? L"刷新中…" : L"刷新", kMarketRefresh, ButtonStyle::Tonal, 18, -1, !marketLoading);
+
+	const float listY = y + headH + 12.0f;
+	const float listBottom = static_cast<float>(height) - 20.0f;
+	const float cardH = 112.0f;
+	const float gap = 10.0f;
+	const float availH = (std::max)(cardH, listBottom - listY);
+	marketListRect = ToRect(RectF(x, listY, w, availH));
+	const int maxFit = (std::max)(1, static_cast<int>((availH + gap) / (cardH + gap)));
+	const int visible = (std::min)(kMarketMaxCards, maxFit);
+	const int total = static_cast<int>(marketApps.size());
+	const int maxTop = (std::max)(0, total - visible);
+	if (marketTop > maxTop) marketTop = maxTop;
+	if (marketTop < 0) marketTop = 0;
+
+	if (marketApps.empty()) {
+		const std::wstring line = marketLoading ? std::wstring(L"正在获取应用清单…")
+			: (marketLoadFailed
+				? (marketStatus.empty() ? std::wstring(L"暂时取不到应用清单") : marketStatus)
+				: std::wstring(L"服务器还没有上架应用"));
+		Text(g, line.c_str(), x + 20, listY + 80, w - 40, 30, 12, FontStyleRegular,
+			marketLoadFailed ? errorColor : mutedColor, StringAlignmentCenter);
+		return;
+	}
+
+	float cy = listY;
+	for (int index = marketTop; index < total && marketVisibleCards < visible; ++index) {
+		const MarketApp& app = marketApps[static_cast<size_t>(index)];
+		const int slot = marketVisibleCards;
+		++marketVisibleCards;
+		SoftShadow(g, RectF(x, cy, w, cardH), 10, d);
+		FillRound(g, RectF(x, cy, w, cardH), 12, surface);
+		FillRound(g, RectF(x + 18, cy + 26, 60, 60), 14, C(d, 226, 241, 234, 43, 76, 69));
+		DrawIcon(g, app.installed ? 11 : 10, x + 34, cy + 42,
+			app.installed ? primary : C(d, 0, 107, 95, 130, 213, 199), 28);
+
+		const bool installed = app.installed;
+		const float reserveRight = installed
+			? (18.0f + 68.0f + 10.0f + 104.0f + 14.0f)
+			: (18.0f + 104.0f + 14.0f);
+		const float tx = x + 96.0f;
+		const float textW = (std::max)(160.0f, w - 96.0f - reserveRight);
+
+		TextSingleLine(g, app.name.c_str(), tx, cy + 12, textW, 24, 15, FontStyleBold, titleColor);
+		std::wstring meta;
+		if (!app.version.empty()) meta += L"v" + app.version;
+		if (!app.author.empty()) { if (!meta.empty()) meta += L" · "; meta += app.author; }
+		if (app.size > 0) { if (!meta.empty()) meta += L" · "; meta += FormatSizeText(app.size); }
+		if (!app.updated.empty()) { if (!meta.empty()) meta += L" · "; meta += app.updated; }
+		TextSingleLine(g, meta.c_str(), tx, cy + 38, textW, 16, 10, FontStyleRegular, mutedColor);
+		const std::wstring summary = app.summary.empty() ? app.desc : app.summary;
+		TextSingleLine(g, summary.c_str(), tx, cy + 58, textW, 18, 11, FontStyleRegular, bodyColor);
+		if (!app.status.empty()) {
+			TextSingleLine(g, app.status.c_str(), tx, cy + 82, textW, 18, 10,
+				app.downloading ? FontStyleBold : FontStyleRegular,
+				app.downloading ? primary : errorColor);
+		}
+
+		const float btnY = cy + (cardH - 34.0f) * 0.5f;
+		const float primaryW = 104.0f;
+		const float deleteW = 68.0f;
+		const float deleteX = x + w - 18.0f - deleteW;
+		const float primaryX = installed ? (deleteX - 10.0f - primaryW) : (x + w - 18.0f - primaryW);
+		const RectF primaryRect(primaryX, btnY, primaryW, 34.0f);
+		marketPrimaryRects[slot] = ToRect(primaryRect);
+		marketPrimaryApp[slot] = index;
+		const bool otherBusy = marketBusyDownload && !app.downloading;
+		if (installed) {
+			PaintButton(g, primaryRect, app.exe.empty() ? L"打开目录" : L"运行",
+				kMarketPrimaryFirst + slot, ButtonStyle::Primary, 17, -1, !otherBusy);
+			const RectF deleteRect(deleteX, btnY, deleteW, 34.0f);
+			marketDeleteRects[slot] = ToRect(deleteRect);
+			marketDeleteApp[slot] = index;
+			PaintButton(g, deleteRect, L"删除", kMarketDeleteFirst + slot,
+				ButtonStyle::Ghost, 17, -1, !otherBusy);
+		}
+		else if (app.downloading) {
+			PaintButton(g, primaryRect, L"下载中…", kMarketPrimaryFirst + slot,
+				ButtonStyle::Tonal, 17, -1, false);
+		}
+		else {
+			PaintButton(g, primaryRect, L"下载", kMarketPrimaryFirst + slot,
+				ButtonStyle::Primary, 17, -1, !otherBusy);
+		}
+		cy += cardH + gap;
+	}
+
+	if (maxTop > 0) {
+		const float trackX = x + w - 8.0f;
+		const float trackY = listY + 4.0f;
+		const float trackH = availH - 8.0f;
+		const float thumbH = (std::max)(28.0f, trackH * static_cast<float>(visible) / static_cast<float>(total));
+		const float fraction = static_cast<float>(marketTop) / static_cast<float>(maxTop);
+		const float thumbY = trackY + (trackH - thumbH) * fraction;
+		FillRound(g, RectF(trackX, trackY, 4.0f, trackH), 2, C(d, 212, 220, 216, 69, 78, 74));
+		FillRound(g, RectF(trackX, thumbY, 4.0f, thumbH), 2, primary);
 	}
 }

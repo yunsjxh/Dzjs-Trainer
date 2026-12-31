@@ -12,6 +12,8 @@
 #include "UpdaterTicket.h"
 // 赞助名单的上行签名。与反馈共用同一把客户端私钥和同一套 canonical 约定。
 #include "FeedbackSign.h"
+// 聊天室 / 应用市场的双向加密信封（AES-256-CBC + HMAC + RSA 公钥包裹会话密钥）。
+#include "ApiCrypto.h"
 #pragma comment(lib, "Winhttp.lib")
 #include "../DzjsTrainer/AppPublic.h"
 #include "../DzjsTrainer/DzjsTrainer.h"
@@ -432,6 +434,129 @@ static bool HttpGetManifest(std::string& body, std::wstring& error)
 	return false;
 }
 
+// ---------------------------------------------------------------- API POST
+
+// 把清单端点换成某个加密接口（chat.php / market.php），域名候选策略沿用清单的。
+static std::vector<std::wstring> ApiEndpoints(const std::string& purpose)
+{
+	std::vector<std::wstring> endpoints = UpdateEndpoints();
+	const std::wstring manifestTail = L"/update.php";
+	const std::wstring apiTail = L"/" + WideFromUtf8(purpose) + L".php";
+	for (std::wstring& url : endpoints) {
+		if (url.size() >= manifestTail.size() &&
+			url.compare(url.size() - manifestTail.size(), manifestTail.size(), manifestTail) == 0) {
+			url.replace(url.size() - manifestTail.size(), manifestTail.size(), apiTail);
+		}
+	}
+	return endpoints;
+}
+
+static bool HttpPostOnce(const std::wstring& url, const std::wstring& headers,
+	const std::string& requestBody, std::string& body, std::string& ticket, bool directOnly)
+{
+	body.clear();
+	ticket.clear();
+	HINTERNET session = OpenWinHttpSession(directOnly);
+	if (!session) {
+		LogTrace(L"API请求：WinHttpOpen 失败 err=%lu", GetLastError());
+		return false;
+	}
+
+	URL_COMPONENTS parts{};
+	parts.dwStructSize = sizeof(parts);
+	WCHAR host[256] = {};
+	WCHAR path[2048] = {};
+	parts.lpszHostName = host;
+	parts.dwHostNameLength = _countof(host);
+	parts.lpszUrlPath = path;
+	parts.dwUrlPathLength = _countof(path);
+	bool ok = false;
+	HINTERNET connection = nullptr;
+	HINTERNET request = nullptr;
+	if (!WinHttpCrackUrl(url.c_str(), static_cast<DWORD>(url.size()), 0, &parts)) {
+		LogTrace(L"API请求：URL 解析失败 url=%s", url.c_str());
+	}
+	else {
+		connection = WinHttpConnect(session, host, parts.nPort, 0);
+		if (!connection) LogTrace(L"API请求：WinHttpConnect 失败 err=%lu host=%s", GetLastError(), host);
+	}
+	if (connection) {
+		request = WinHttpOpenRequest(connection, L"POST", path, nullptr, WINHTTP_NO_REFERER,
+			WINHTTP_DEFAULT_ACCEPT_TYPES,
+			parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+		if (!request) LogTrace(L"API请求：WinHttpOpenRequest 失败 err=%lu", GetLastError());
+	}
+	BOOL sent = FALSE;
+	if (request) {
+		sent = WinHttpSendRequest(request,
+			headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
+			headers.empty() ? 0 : static_cast<DWORD>(-1),
+			const_cast<char*>(requestBody.data()), static_cast<DWORD>(requestBody.size()),
+			static_cast<DWORD>(requestBody.size()), 0);
+		if (!sent) LogTrace(L"API请求：SendRequest 失败 err=%lu", GetLastError());
+	}
+	BOOL received = FALSE;
+	if (sent) {
+		received = WinHttpReceiveResponse(request, nullptr);
+		if (!received) LogTrace(L"API请求：ReceiveResponse 失败 err=%lu", GetLastError());
+	}
+	if (received) {
+		DWORD status = 0;
+		DWORD statusSize = sizeof(status);
+		const BOOL queried = WinHttpQueryHeaders(request,
+			WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+			WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+		if (!queried) {
+			LogTrace(L"API请求：取状态码失败 err=%lu", GetLastError());
+		}
+		else if (status < 200 || status >= 300) {
+			// 错误响应（限流、验签失败等）是纯文本，带回来给上层做诊断用；
+			// 成功响应才要求票据和加密信封。
+			for (;;) {
+				DWORD available = 0;
+				if (!WinHttpQueryDataAvailable(request, &available) || available == 0) break;
+				char buffer[4096];
+				DWORD read = 0;
+				if (!WinHttpReadData(request, buffer, sizeof(buffer), &read) || read == 0) break;
+				body.append(buffer, read);
+			}
+			LogTrace(L"API请求：HTTP %lu body=%u", status, static_cast<unsigned>(body.size()));
+		}
+		else {
+			ok = true;
+			for (;;) {
+				DWORD available = 0;
+				if (!WinHttpQueryDataAvailable(request, &available)) { ok = false; break; }
+				if (available == 0) break;
+				char buffer[8192];
+				DWORD read = 0;
+				const DWORD want = (available < sizeof(buffer)) ? available : static_cast<DWORD>(sizeof(buffer));
+				if (!WinHttpReadData(request, buffer, want, &read) || read == 0) { ok = false; break; }
+				body.append(buffer, read);
+			}
+			if (!ok) LogTrace(L"API请求：读取响应体失败 err=%lu", GetLastError());
+			if (ok) jup_ticket::ReadTicketHeader(request, ticket);
+		}
+	}
+	if (request) WinHttpCloseHandle(request);
+	if (connection) WinHttpCloseHandle(connection);
+	WinHttpCloseHandle(session);
+	if (!ok && body.empty()) body.clear();
+	return ok;
+}
+
+static bool HttpPostW(const std::wstring& url, const std::wstring& headers,
+	const std::string& requestBody, std::string& body, std::string& ticket)
+{
+	if (HttpPostOnce(url, headers, requestBody, body, ticket, false)) return true;
+	// 保留第一次的错误正文（服务端 4xx 的说明文本），供上层展示。
+	const std::string firstBody = body;
+	if (!HttpPostOnce(url, headers, requestBody, body, ticket, true) && body.empty()) {
+		body = firstBody;
+	}
+	return false;
+}
+
 // ---------------------------------------------------------------- sponsors
 
 // 把清单端点换成名单端点：同一台服务器、同一个目录，只换最后一段文件名。
@@ -618,6 +743,129 @@ static bool JsonString(const std::string& json, const char* key, std::string& va
 		default: result.push_back(escape); break;
 		}
 	}
+	return false;
+}
+
+// ---------------------------------------------------------------- encrypted API
+
+static bool JsonUint64(const std::string& json, const char* key, unsigned long long& value)
+{
+	const std::string needle = std::string("\"") + key + "\"";
+	size_t pos = json.find(needle);
+	if (pos == std::string::npos) return false;
+	pos = json.find(':', pos + needle.size());
+	if (pos == std::string::npos) return false;
+	++pos;
+	while (pos < json.size() && static_cast<unsigned char>(json[pos]) <= ' ') ++pos;
+	unsigned long long result = 0;
+	size_t digits = 0;
+	while (pos < json.size() && json[pos] >= '0' && json[pos] <= '9') {
+		result = result * 10ull + static_cast<unsigned long long>(json[pos] - '0');
+		++pos;
+		++digits;
+	}
+	if (digits == 0) return false;
+	value = result;
+	return true;
+}
+
+// 加密 API 调用（DZJS-API/1）。成功后 responsePlain 是解密出来的 JSON 文本。
+//
+// 每一次请求都重新生成随机会话密钥 K 与 nonce：服务器那边还有 nonce 去重 +
+// 时间窗，重放同一个请求包没有意义。
+bool ApiCall(const std::string& purpose, const std::string& requestJson,
+	std::string& responsePlain, std::wstring& error)
+{
+	responsePlain.clear();
+	error.clear();
+
+	// 1. 生成会话密钥与 nonce。
+	unsigned char keyRaw[32] = {};
+	jup_ticket::RandomBytes(keyRaw, sizeof(keyRaw));
+	const std::string master(reinterpret_cast<const char*>(keyRaw), sizeof(keyRaw));
+	jup_ticket::SecureZero(keyRaw, sizeof(keyRaw));
+	const jup_api::SessionKeys keys = jup_api::DeriveKeys(master);
+
+	unsigned char nonceRaw[16] = {};
+	jup_ticket::RandomBytes(nonceRaw, sizeof(nonceRaw));
+	const std::string nonce = jup_ticket::ToHex(nonceRaw, sizeof(nonceRaw));
+	const unsigned long long timestamp = jup_ticket::UnixNow();
+
+	// 2. 加密载荷、包裹密钥。
+	std::string blob, mac, wrapped;
+	if (!jup_api::Seal(keys.c2sEnc, keys.c2sMac,
+		jup_api::RequestAad(purpose, nonce, timestamp), requestJson, blob, mac)) {
+		error = L"请求加密失败";
+		return false;
+	}
+	if (!jup_api::RsaEncryptPublic(master, wrapped)) {
+		error = L"会话密钥加密失败";
+		LogTrace(L"API[%S]：RSA 公钥加密失败", purpose.c_str());
+		return false;
+	}
+
+	std::string body = "{";
+	body += "\"v\":\"" + std::string(CURRENT_VERSION) + "\",";
+	body += "\"p\":\"" + purpose + "\",";
+	body += "\"n\":\"" + nonce + "\",";
+	body += "\"t\":" + std::to_string(timestamp) + ",";
+	body += "\"k\":\"" + jup_api::B64Encode(wrapped) + "\",";
+	body += "\"e\":\"" + blob + "\",";
+	body += "\"m\":\"" + mac + "\"}";
+
+	// 3. 上行签名：官方客户端身份。
+	const std::string canonical = "DZJS-API/1|" + std::to_string(timestamp) + "|" + nonce + "|" +
+		jup_api::Sha256Hex(body);
+	std::string signature;
+	std::wstring signError;
+	if (!jup_feedback_sign::Sign(canonical, signature, signError)) {
+		error = signError.empty() ? L"请求签名失败" : signError;
+		LogTrace(L"API[%S]：上行签名失败 —— %s", purpose.c_str(), error.c_str());
+		return false;
+	}
+
+	const std::wstring headers = L"Content-Type: application/json\r\nX-Dzjs-Api-Sig: 1|" +
+		std::to_wstring(timestamp) + L"|" + WideFromUtf8(nonce) + L"|" +
+		WideFromUtf8(signature) + L"\r\n";
+
+	// 4. 依次尝试端点，每个都要过票据、MAC 与解密三道校验。
+	int index = 0;
+	for (const std::wstring& endpoint : ApiEndpoints(purpose)) {
+		++index;
+		std::string response, ticket;
+		if (!HttpPostW(endpoint, headers, body, response, ticket)) {
+			error = response.empty() ? L"无法连接服务器，或服务器拒绝了本次请求"
+				: L"服务器返回错误：" + WideFromUtf8(response);
+			LogTrace(L"API[%S]：端点 %d 请求失败 —— %s", purpose.c_str(), index, error.c_str());
+			continue;
+		}
+		const jup_ticket::VerifyResult verdict = jup_ticket::Verify(ticket, nonce, response);
+		if (!verdict.Ok()) {
+			error = verdict.Text();
+			LogTrace(L"API[%S]：端点 %d 票据校验失败 —— %s", purpose.c_str(), index, verdict.Text());
+			continue;
+		}
+		unsigned long long serverTs = 0;
+		std::string encBlob, respMac;
+		if (!JsonUint64(response, "t", serverTs) || !JsonString(response, "e", encBlob) ||
+			!JsonString(response, "m", respMac)) {
+			error = L"服务器响应格式错误";
+			LogTrace(L"API[%S]：端点 %d 响应字段缺失", purpose.c_str(), index);
+			continue;
+		}
+		std::string plain;
+		if (!jup_api::Open(keys.s2cEnc, keys.s2cMac,
+			jup_api::ResponseAad(purpose, nonce, serverTs), encBlob, respMac, plain)) {
+			error = L"服务器响应解密失败";
+			LogTrace(L"API[%S]：端点 %d 响应 MAC 或解密不符", purpose.c_str(), index);
+			continue;
+		}
+		responsePlain = plain;
+		LogTrace(L"API[%S]：端点 %d 成功 plain=%u 字节", purpose.c_str(), index,
+			static_cast<unsigned>(plain.size()));
+		return true;
+	}
+	LogTrace(L"API[%S]：全部端点失败", purpose.c_str());
 	return false;
 }
 

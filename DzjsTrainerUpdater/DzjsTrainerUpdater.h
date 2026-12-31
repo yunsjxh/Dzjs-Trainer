@@ -66,6 +66,13 @@ UPEXPORT_CFUNC(BOOL) JUpdater_FetchSponsors(char* bodyUtf8, size_t bodyChars,
 UPEXPORT_CFUNC(BOOL) JUpdater_FetchChangelog(char* bodyUtf8, size_t bodyChars,
 	wchar_t* errorText, size_t errorChars);
 
+// 加密 API 调用：purpose 是 "chat" 或 "market"，requestJson 是明文请求 JSON，
+// 响应解密后的 JSON 文本写进 responseUtf8（超出截断并补 NUL）。
+// 加密、签名与票据校验都在库内完成；同步阻塞，调用方放后台线程。
+// 返回 TRUE 只代表通信与加解密成功，业务错误要看响应 JSON 里的 ok 字段。
+UPEXPORT_CFUNC(BOOL) JUpdater_ApiCallUtf8(const wchar_t* purpose, const char* requestJson,
+	char* responseUtf8, size_t responseChars, wchar_t* errorText, size_t errorChars);
+
 // 旧路径：释放内嵌更新器、让它以 `--manifest <临时文件>` 代取清单。
 // WinHTTP 版本可用后它只作为兜底（代理/防火墙下 WinHTTP 不通时）。
 // 该模式下更新器已改成不建控制台，不会再闪黑窗口。
