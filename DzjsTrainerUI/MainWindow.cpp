@@ -4517,6 +4517,7 @@ struct SplashAssets {
 	std::unique_ptr<Bitmap> flower;
 	std::unique_ptr<Bitmap> hand;
 	std::unique_ptr<Bitmap> avatar;
+	std::unique_ptr<Bitmap> avatarMengyu;
 	bool attempted = false;
 };
 
@@ -4553,6 +4554,7 @@ SplashAssets& EnsureSplashAssets()
 	assets.flower = LoadSplashPng(155);
 	assets.hand = LoadSplashPng(156);
 	assets.avatar = LoadSplashPng(157);
+	assets.avatarMengyu = LoadSplashPng(158);
 	return assets;
 }
 
@@ -4618,6 +4620,7 @@ void ReleaseLaunchSplashAssets()
 	assets.flower.reset();
 	assets.hand.reset();
 	assets.avatar.reset();
+	assets.avatarMengyu.reset();
 	assets.attempted = false;
 }
 
@@ -4648,7 +4651,8 @@ void MainWindow::PaintLaunchSplash(Graphics& g, int width, int height, float mas
 		(std::min)(width * 0.30f, height * 0.52f)));
 	const float titleSize = (std::min)(46.0f, iconSize * 0.145f);
 	const float taglineSize = (std::min)(18.0f, iconSize * 0.05625f);
-	const float avatarSize = 56.0f;
+	const float avatarSize = 48.0f;
+	const float devRowGap = 12.0f;
 	// 品牌列按最宽的一行（标题 “Dzjs Trainer”）留宽，整组才真正水平居中。
 	const float brandWidth = 270.0f;
 	const float gap = 54.0f;
@@ -4659,7 +4663,9 @@ void MainWindow::PaintLaunchSplash(Graphics& g, int width, int height, float mas
 	const float colX = iconX + iconSize + gap;
 	const float titleBoxHeight = titleSize * 1.22f;
 	const float taglineBoxHeight = taglineSize * 1.45f;
-	const float blockHeight = titleBoxHeight + 6.0f + taglineBoxHeight + 34.0f + avatarSize;
+	// 开发者两行：头像 + 名称 + GitHub，上下各一位。
+	const float devBlockHeight = avatarSize * 2.0f + devRowGap;
+	const float blockHeight = titleBoxHeight + 6.0f + taglineBoxHeight + 34.0f + devBlockHeight;
 	const float blockTop = (height - blockHeight) * 0.5f;
 	const float titleY = blockTop;
 	const float taglineY = titleY + titleBoxHeight + 6.0f;
@@ -4841,34 +4847,48 @@ void MainWindow::PaintLaunchSplash(Graphics& g, int width, int height, float mas
 			brandWidth + 60.0f, taglineBoxHeight + 8.0f, taglineSize, FontStyleRegular, 158, 198, 190,
 			tagE * masterOpacity, uiScale);
 
-		const float devP = SplashProgress(elapsed, 2040, 520);
-		const float devE = SplashBezier(0.2f, 0.8f, 0.2f, 1.0f, devP);
-		const float devRise = (1.0f - devE) * 14.0f;
-		const float devOpacity = devE * masterOpacity;
-		if (assets.avatar && devOpacity > 0.002f) {
-			SplashSetMatrix(g, SplashTranslate(colX, devY + devRise), uiScale);
-			ColorMatrix colorMatrix;
-			memset(&colorMatrix, 0, sizeof(colorMatrix));
-			colorMatrix.m[0][0] = 1.0f;
-			colorMatrix.m[1][1] = 1.0f;
-			colorMatrix.m[2][2] = 1.0f;
-			colorMatrix.m[3][3] = devOpacity;
-			colorMatrix.m[4][4] = 1.0f;
-			ImageAttributes attributes;
-			attributes.SetColorMatrix(&colorMatrix);
-			const REAL avatarSource = static_cast<REAL>(assets.avatar->GetWidth());
-			g.DrawImage(assets.avatar.get(), RectF(0, 0, avatarSize, avatarSize),
-				0, 0, avatarSource, avatarSource, UnitPixel, &attributes);
-			SplashSetIdentity(g, uiScale);
-			Pen ring(SplashColor(255, 255, 255, 0.26f * devOpacity), 1.5f);
-			g.DrawEllipse(&ring, colX + 0.75f, devY + devRise + 0.75f,
-				avatarSize - 1.5f, avatarSize - 1.5f);
-		}
+		// 开发者：维护者 云散皆星河在前、原作者 快乐的梦鱼在后，各占一行。
+		const struct {
+			Bitmap* avatar;
+			const wchar_t* name;
+			const wchar_t* handle;
+			double delay;
+		} developers[2] = {
+			{ assets.avatar.get(), L"云散皆星河", L"GitHub · yunsjxh", 2040.0 },
+			{ assets.avatarMengyu.get(), L"快乐的梦鱼", L"GitHub · imengyu", 2120.0 },
+		};
 		const float devTextX = colX + avatarSize + 14.0f;
-		SplashText(g, L"云散皆星河", devTextX, devY + 7.0f + devRise, 240.0f, 26.0f,
-			17.0f, FontStyleBold, 238, 248, 245, devOpacity, uiScale);
-		SplashText(g, L"GitHub · yunsjxh", devTextX, devY + 31.0f + devRise, 240.0f, 20.0f,
-			12.5f, FontStyleRegular, 130, 164, 157, devOpacity, uiScale);
+		for (int i = 0; i < 2; ++i) {
+			const float rowY = devY + static_cast<float>(i) * (avatarSize + devRowGap);
+			const float devP = SplashProgress(elapsed, developers[i].delay, 520);
+			const float devE = SplashBezier(0.2f, 0.8f, 0.2f, 1.0f, devP);
+			const float devRise = (1.0f - devE) * 14.0f;
+			const float devOpacity = devE * masterOpacity;
+			if (devOpacity <= 0.002f) continue;
+			if (developers[i].avatar) {
+				SplashSetMatrix(g, SplashTranslate(colX, rowY + devRise), uiScale);
+				ColorMatrix colorMatrix;
+				memset(&colorMatrix, 0, sizeof(colorMatrix));
+				colorMatrix.m[0][0] = 1.0f;
+				colorMatrix.m[1][1] = 1.0f;
+				colorMatrix.m[2][2] = 1.0f;
+				colorMatrix.m[3][3] = devOpacity;
+				colorMatrix.m[4][4] = 1.0f;
+				ImageAttributes attributes;
+				attributes.SetColorMatrix(&colorMatrix);
+				const REAL avatarSource = static_cast<REAL>(developers[i].avatar->GetWidth());
+				g.DrawImage(developers[i].avatar, RectF(0, 0, avatarSize, avatarSize),
+					0, 0, avatarSource, avatarSource, UnitPixel, &attributes);
+				SplashSetIdentity(g, uiScale);
+				Pen ring(SplashColor(255, 255, 255, 0.26f * devOpacity), 1.5f);
+				g.DrawEllipse(&ring, colX + 0.75f, rowY + devRise + 0.75f,
+					avatarSize - 1.5f, avatarSize - 1.5f);
+			}
+			SplashText(g, developers[i].name, devTextX, rowY + 2.0f + devRise, 240.0f, 25.0f,
+				16.5f, FontStyleBold, 238, 248, 245, devOpacity, uiScale);
+			SplashText(g, developers[i].handle, devTextX, rowY + 25.0f + devRise, 240.0f, 19.0f,
+				12.0f, FontStyleRegular, 130, 164, 157, devOpacity, uiScale);
+		}
 	}
 
 	// 跳过提示
