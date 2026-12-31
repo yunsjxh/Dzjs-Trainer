@@ -398,9 +398,11 @@ const AboutCreditRow kAboutCredits[kAboutCreditCount] = {
 constexpr int kSponsorRefresh = 133;
 constexpr int kSponsorSupport = 134;
 // 聊天室按钮：215..218；应用市场刷新 219，卡片主按钮 220..227，删除按钮 228..235
-// 聊天室新增：返回大厅 236，在线名单行 240..255（最多 16 行）。
+// 聊天室新增：返回大厅 236，用户名单行 240..255（最多 16 行可见）。
 // 应用市场新增：上传按钮 260，授权弹窗允许/拒绝 261/262，上传弹窗选择/提交/取消 263..265。
-// hoverProgress 已扩到 280 格。
+// 聊天室发送文件/图片 266/267，消息里的文件链接 270..293（最多 24 条）。
+// 应用市场卡片评价按钮 294..301，评价弹窗提交/取消 302/303，评分星星 304..308。
+// hoverProgress 已扩到 320 格。
 constexpr int kChatLogin = 215;
 constexpr int kChatRegister = 216;
 constexpr int kChatSend = 217;
@@ -408,6 +410,10 @@ constexpr int kChatLogout = 218;
 constexpr int kChatBackPublic = 236;
 constexpr int kChatOnlineRowFirst = 240;
 constexpr int kChatOnlineMaxRows = 16;
+constexpr int kChatPickFile = 266;
+constexpr int kChatPickImage = 267;
+constexpr int kChatFileFirst = 270;
+constexpr int kChatFileMaxLinks = 24;
 constexpr int kMarketRefresh = 219;
 constexpr int kMarketMaxCards = 8;
 constexpr int kMarketPrimaryFirst = 220;
@@ -418,6 +424,10 @@ constexpr int kMarketAuthDeny = 262;
 constexpr int kMarketUpPick = 263;
 constexpr int kMarketUpSubmit = 264;
 constexpr int kMarketUpCancel = 265;
+constexpr int kMarketReviewFirst = 294;
+constexpr int kMarketReviewSubmit = 302;
+constexpr int kMarketReviewCancel = 303;
+constexpr int kMarketStarFirst = 304;
 // 赞助页地址。键盘回车和按钮点击都往这里跳，只留一份。
 constexpr wchar_t kSponsorSupportUrl[] = L"https://ifdian.net/a/yunsjxh";
 constexpr int kFeedbackDescEdit = 47001;
@@ -427,12 +437,14 @@ constexpr int kFeedbackContactEdit = 47003;
 constexpr int kChatNameEdit = 47010;
 constexpr int kChatPassEdit = 47011;
 constexpr int kChatInputEdit = 47012;
-// 上传应用弹窗的五个原生 EDIT（名称 / 版本 / 简介 / 说明 / 启动程序）。
+// 上传 / 更新应用弹窗的五个原生 EDIT（名称 / 版本 / 简介 / 说明 / 启动程序）。
 constexpr int kUpNameEdit = 47013;
 constexpr int kUpVersionEdit = 47014;
 constexpr int kUpSummaryEdit = 47015;
 constexpr int kUpDescEdit = 47016;
 constexpr int kUpExeEdit = 47017;
+// 评价弹窗的输入框（最多 200 字）。
+constexpr int kMarketReviewEdit = 47018;
 constexpr int kProcessPickerMaxRows = 14;
 
 std::wstring FormatByteSize(unsigned long long bytes)
@@ -3819,6 +3831,18 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			self->ScrollMarket(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
 			return 0;
 		}
+		if (self->page == Page::Chat && PtInRect(&self->chatOnlineRect, point)) {
+			const int delta = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
+			const int total = static_cast<int>(self->chatUsers.size());
+			const int visible = (std::max)(1, self->chatUserVisibleRows);
+			const int maxScroll = (std::max)(0, total - visible);
+			const int next = (std::max)(0, (std::min)(maxScroll, self->chatUserScroll - delta));
+			if (next != self->chatUserScroll) {
+				self->chatUserScroll = next;
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+		}
 		if (self->page == Page::Chat && PtInRect(&self->chatListRect, point)) {
 			const int delta = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
 			const int total = self->chatVisibleCount;
@@ -3973,10 +3997,11 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			}
 			return 0;
 		}
-		// 应用市场弹窗（授权 / 上传）：Esc 关、Tab 换按钮、回车触发。
+		// 应用市场弹窗（授权 / 上传 / 评价）：Esc 关、Tab 换按钮、回车触发。
 		if (self->page == Page::Market && self->MarketDialogVisible()) {
 			if (wParam == VK_ESCAPE) {
 				if (self->marketAuthOpen) self->DenyMarketAuth();
+				else if (self->marketReviewOpen) self->CloseMarketReviewDialog();
 				else self->CloseMarketUploadDialog();
 				return 0;
 			}
@@ -4045,7 +4070,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			controlId == kChatPassEdit || controlId == kChatInputEdit ||
 			controlId == kUpNameEdit || controlId == kUpVersionEdit ||
 			controlId == kUpSummaryEdit || controlId == kUpDescEdit ||
-			controlId == kUpExeEdit) {
+			controlId == kUpExeEdit || controlId == kMarketReviewEdit) {
 			SetTextColor(controlDc, self->darkMode ? RGB(232, 238, 235) : RGB(26, 30, 28));
 			SetBkColor(controlDc, self->darkMode ? RGB(38, 45, 42) : RGB(243, 247, 245));
 			if (!self->feedbackFieldBrush) break;
@@ -4217,8 +4242,11 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 	case WM_MARKET_DONE: {
 		MarketApiContext* context = reinterpret_cast<MarketApiContext*>(lParam);
 		if (context) {
-			if (context->op == 1) {
+			if (context->op == 1 || context->op == 3) {
 				self->FinishMarketUpload(context->ok, context->response, context->error);
+			}
+			else if (context->op == 2) {
+				self->FinishMarketReview(context->ok, context->response, context->error);
 			}
 			else {
 				self->FinishMarketFetch(context->ok, context->response, context->error);
@@ -9394,6 +9422,22 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case kChatSend: found = chatSendRect; break;
 	case kChatLogout: found = chatLogoutRect; break;
 	case kChatBackPublic: found = chatBackPublicRect; break;
+	case kChatPickFile: found = chatPickFileRect; break;
+	case kChatPickImage: found = chatPickImageRect; break;
+	case kChatFileFirst: case kChatFileFirst + 1: case kChatFileFirst + 2:
+	case kChatFileFirst + 3: case kChatFileFirst + 4: case kChatFileFirst + 5:
+	case kChatFileFirst + 6: case kChatFileFirst + 7: case kChatFileFirst + 8:
+	case kChatFileFirst + 9: case kChatFileFirst + 10: case kChatFileFirst + 11:
+	case kChatFileFirst + 12: case kChatFileFirst + 13: case kChatFileFirst + 14:
+	case kChatFileFirst + 15: case kChatFileFirst + 16: case kChatFileFirst + 17:
+	case kChatFileFirst + 18: case kChatFileFirst + 19: case kChatFileFirst + 20:
+	case kChatFileFirst + 21: case kChatFileFirst + 22: case kChatFileFirst + 23: {
+		const int index = target - kChatFileFirst;
+		if (index >= 0 && index < static_cast<int>(chatFileLinks.size())) {
+			found = chatFileLinks[static_cast<size_t>(index)].rect;
+		}
+		break;
+	}
 	case kChatOnlineRowFirst: case kChatOnlineRowFirst + 1: case kChatOnlineRowFirst + 2:
 	case kChatOnlineRowFirst + 3: case kChatOnlineRowFirst + 4: case kChatOnlineRowFirst + 5:
 	case kChatOnlineRowFirst + 6: case kChatOnlineRowFirst + 7: case kChatOnlineRowFirst + 8:
@@ -9409,6 +9453,17 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case kMarketUpPick: found = marketUpPickRect; break;
 	case kMarketUpSubmit: found = marketUpSubmitRect; break;
 	case kMarketUpCancel: found = marketUpCancelRect; break;
+	case kMarketReviewSubmit: found = marketReviewSubmitRect; break;
+	case kMarketReviewCancel: found = marketReviewCancelRect; break;
+	case kMarketStarFirst: case kMarketStarFirst + 1: case kMarketStarFirst + 2:
+	case kMarketStarFirst + 3: case kMarketStarFirst + 4:
+		found = marketReviewStarRects[target - kMarketStarFirst];
+		break;
+	case kMarketReviewFirst: case kMarketReviewFirst + 1: case kMarketReviewFirst + 2:
+	case kMarketReviewFirst + 3: case kMarketReviewFirst + 4: case kMarketReviewFirst + 5:
+	case kMarketReviewFirst + 6: case kMarketReviewFirst + 7:
+		found = marketReviewRects[target - kMarketReviewFirst];
+		break;
 	case kMarketPrimaryFirst: case kMarketPrimaryFirst + 1: case kMarketPrimaryFirst + 2:
 	case kMarketPrimaryFirst + 3: case kMarketPrimaryFirst + 4: case kMarketPrimaryFirst + 5:
 	case kMarketPrimaryFirst + 6: case kMarketPrimaryFirst + 7:
@@ -9500,6 +9555,16 @@ std::vector<int> MainWindow::FocusableTargets() const
 		}
 		return list;
 	}
+	if (page == Page::Market && marketReviewOpen) {
+		if (!marketReviewInFlight) {
+			for (int i = 0; i < 5; ++i) {
+				if (!IsRectEmpty(&marketReviewStarRects[i])) list.push_back(kMarketStarFirst + i);
+			}
+			if (!IsRectEmpty(&marketReviewSubmitRect)) list.push_back(kMarketReviewSubmit);
+			if (!IsRectEmpty(&marketReviewCancelRect)) list.push_back(kMarketReviewCancel);
+		}
+		return list;
+	}
 	for (int i = 0; i < kNavCount; ++i) list.push_back(i);
 	list.push_back(80);   // 超级置顶
 	list.push_back(41);   // 明暗主题
@@ -9576,9 +9641,13 @@ std::vector<int> MainWindow::FocusableTargets() const
 	case Page::Chat:
 		if (chatLoggedIn) {
 			push(kChatSend); push(kChatLogout);
+			push(kChatPickFile); push(kChatPickImage);
 			if (!IsRectEmpty(&chatBackPublicRect)) push(kChatBackPublic);
 			for (int i = 0; i < kChatOnlineMaxRows && i < static_cast<int>(chatOnlineRowNames.size()); ++i) {
 				if (!IsRectEmpty(&chatOnlineRowRects[i])) push(kChatOnlineRowFirst + i);
+			}
+			for (int i = 0; i < kChatFileMaxLinks && i < static_cast<int>(chatFileLinks.size()); ++i) {
+				if (!IsRectEmpty(&chatFileLinks[static_cast<size_t>(i)].rect)) push(kChatFileFirst + i);
 			}
 		}
 		else { push(kChatLogin); push(kChatRegister); }
@@ -9592,6 +9661,7 @@ std::vector<int> MainWindow::FocusableTargets() const
 			for (int slot = 0; slot < kMarketMaxCards; ++slot) {
 				if (marketPrimaryApp[slot] >= 0) push(kMarketPrimaryFirst + slot);
 				if (marketDeleteApp[slot] >= 0) push(kMarketDeleteFirst + slot);
+				if (marketReviewApp[slot] >= 0) push(kMarketReviewFirst + slot);
 			}
 		}
 		break;
@@ -9798,6 +9868,12 @@ void MainWindow::HandleClick(POINT point)
 			}
 			return;
 		}
+		if (target == kChatPickFile) { PickChatFile(false); return; }
+		if (target == kChatPickImage) { PickChatFile(true); return; }
+		if (target >= kChatFileFirst && target < kChatFileFirst + kChatFileMaxLinks) {
+			OpenChatFile(static_cast<size_t>(target - kChatFileFirst));
+			return;
+		}
 	}
 	if (page == Page::Market) {
 		if (MarketDialogVisible()) {
@@ -9823,6 +9899,12 @@ void MainWindow::HandleClick(POINT point)
 			const int slot = target - kMarketDeleteFirst;
 			const int appIndex = slot >= 0 && slot < kMarketMaxCards ? marketDeleteApp[slot] : -1;
 			if (appIndex >= 0 && appIndex < static_cast<int>(marketApps.size())) DeleteMarketApp(appIndex);
+			return;
+		}
+		if (target >= kMarketReviewFirst && target < kMarketReviewFirst + kMarketMaxCards) {
+			const int slot = target - kMarketReviewFirst;
+			const int appIndex = slot >= 0 && slot < kMarketMaxCards ? marketReviewApp[slot] : -1;
+			if (appIndex >= 0 && appIndex < static_cast<int>(marketApps.size())) OpenMarketReviewDialog(appIndex);
 			return;
 		}
 	}
@@ -13566,6 +13648,7 @@ constexpr int kChatOpRegister = 2;
 constexpr int kChatOpSend = 3;
 constexpr int kChatOpPoll = 4;
 constexpr int kChatOpMe = 5;
+constexpr int kChatOpFile = 6; // 下载聊天文件
 
 std::string ChatUtf8(const std::wstring& text)
 {
@@ -13670,6 +13753,65 @@ std::string ChatBase64(const std::string& bytes)
 	return out;
 }
 
+bool ChatBase64Decode(const std::string& text, std::string& bytes)
+{
+	bytes.clear();
+	if (text.empty()) return false;
+	static const int kMap[256] = {
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, 62,-1,-1,-1, 63, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, -1,-1,-1,-1,-1,-1,
+		-1,  0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, -1,-1,-1,-1,-1,
+		-1, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, -1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	};
+	unsigned value = 0;
+	int bits = 0;
+	for (char ch : text) {
+		if (ch == '=' || ch == '\r' || ch == '\n' || ch == ' ') continue;
+		const int digit = kMap[static_cast<unsigned char>(ch)];
+		if (digit < 0) return false;
+		value = (value << 6) | static_cast<unsigned>(digit);
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			bytes.push_back(static_cast<char>((value >> bits) & 0xFF));
+		}
+	}
+	return !bytes.empty();
+}
+
+// 聊天文件保存在 %LOCALAPPDATA%\DzjsTrainer\ChatFiles；文件名前加 md5 前缀避免重名。
+std::wstring ChatDownloadsRoot()
+{
+	wchar_t buffer[MAX_PATH] = {};
+	DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", buffer, _countof(buffer));
+	std::wstring base;
+	if (length > 0 && length < _countof(buffer)) base.assign(buffer, length);
+	else {
+		length = GetEnvironmentVariableW(L"USERPROFILE", buffer, _countof(buffer));
+		if (length > 0 && length < _countof(buffer)) { base.assign(buffer, length); base += L"\\AppData\\Local"; }
+	}
+	if (base.empty()) base = L".";
+	return base + L"\\DzjsTrainer\\ChatFiles";
+}
+
+std::wstring ChatDownloadPath(const std::wstring& md5, const std::wstring& name)
+{
+	std::wstring clean;
+	for (wchar_t ch : name) {
+		if (ch < 0x20 || ch == L'<' || ch == L'>' || ch == L':' || ch == L'"' ||
+			ch == L'/' || ch == L'\\' || ch == L'|' || ch == L'?' || ch == L'*') clean.push_back(L'_');
+		else clean.push_back(ch);
+	}
+	if (clean.empty()) clean = L"file";
+	if (clean.size() > 80) clean.resize(80);
+	const std::wstring prefix = md5.size() >= 8 ? md5.substr(0, 8) + L"_" : std::wstring();
+	return ChatDownloadsRoot() + L"\\" + prefix + clean;
+}
+
 bool ReadFileBytesLimited(const std::wstring& path, unsigned long long maxBytes,
 	std::string& bytes, std::wstring& error)
 {
@@ -13710,6 +13852,7 @@ bool ReadFileBytesLimited(const std::wstring& path, unsigned long long maxBytes,
 }
 
 constexpr unsigned long long kMarketUploadMaxZip = 5ull * 1024ull * 1024ull;
+constexpr unsigned long long kChatFileMax = 5ull * 1024ull * 1024ull; // 聊天文件 / 图片上限 5 MB
 
 // ---------------------------------------------------------------- 极简 JSON
 // 只覆盖对象/数组/字符串/数字/布尔/null。响应来自自家服务器，但仍按不可信
@@ -13925,7 +14068,9 @@ DWORD WINAPI ChatApiThread(LPVOID parameter)
 	ChatApiContext* context = static_cast<ChatApiContext*>(parameter);
 	if (!context) return 0;
 	RevertToSelf();
-	std::vector<char> buffer(262144, 0);
+	// 下载聊天文件时响应里有几 MB 的 base64 数据，普通请求 256 KB 足够。
+	const size_t bufferSize = context->op == kChatOpFile ? (10u * 1024u * 1024u) : 262144u;
+	std::vector<char> buffer(bufferSize, 0);
 	wchar_t error[256] = {};
 	context->ok = JUpdater_ApiCallUtf8(L"chat", context->request.c_str(),
 		buffer.data(), buffer.size(), error, _countof(error)) != FALSE;
@@ -14314,6 +14459,82 @@ void MainWindow::SendChatMessage()
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
+void MainWindow::PickChatFile(bool image)
+{
+	if (!chatLoggedIn || chatAuthPending || chatSending || chatFileDownloading) return;
+	wchar_t file[MAX_PATH * 2] = {};
+	OPENFILENAMEW ofn{};
+	ofn.lStructSize = sizeof(ofn);
+	ofn.hwndOwner = _hWnd;
+	ofn.lpstrFilter = image
+		? L"图片 (*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp\0所有文件 (*.*)\0*.*\0"
+		: L"所有文件 (*.*)\0*.*\0";
+	ofn.nFilterIndex = 1;
+	ofn.lpstrFile = file;
+	ofn.nMaxFile = _countof(file);
+	ofn.lpstrTitle = image ? L"选择要发送的图片（最大 5 MB）" : L"选择要发送的文件（最大 5 MB）";
+	ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+	if (!GetOpenFileNameW(&ofn)) return;
+	const std::wstring path = file;
+	std::wstring name = path;
+	const size_t slash = name.find_last_of(L"\\/");
+	if (slash != std::wstring::npos) name = name.substr(slash + 1);
+	if (name.empty()) name = L"file";
+	if (name.size() > 120) {
+		const size_t dot = name.find_last_of(L'.');
+		if (dot != std::wstring::npos && dot > 0 && name.size() - dot <= 12 && 120 > (name.size() - dot)) {
+			name = name.substr(0, 120 - (name.size() - dot)) + name.substr(dot);
+		}
+		else {
+			name.resize(120);
+		}
+	}
+	std::string bytes;
+	std::wstring error;
+	if (!ReadFileBytesLimited(path, kChatFileMax, bytes, error)) {
+		chatStatus = (error.empty() ? std::wstring(L"读取文件失败") : error) + L"（最大 5 MB）";
+		chatStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	const std::string data = ChatBase64(bytes);
+	std::string json = "{\"op\":\"send\",\"token\":" + ChatQuote(chatToken) + ",\"text\":\"\"";
+	if (!chatTarget.empty()) json += ",\"to\":" + ChatQuote(chatTarget);
+	json += ",\"file\":{\"name\":" + ChatQuote(name) +
+		",\"kind\":\"" + (image ? "image" : "file") +
+		"\",\"data\":\"" + data + "\"}}";
+	chatStatus = image ? L"正在发送图片…" : L"正在发送文件…";
+	chatStatusError = false;
+	StartChatRequest(kChatOpSend, json);
+	PositionChatEdits();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::OpenChatFile(size_t index)
+{
+	if (!chatLoggedIn || chatAuthPending || chatSending || chatFileDownloading) return;
+	if (index >= chatFileLinks.size()) return;
+	const ChatFileLink link = chatFileLinks[index];
+	if (link.md5.empty()) return;
+	if (link.expired) {
+		ShowFastTip(L"文件已过期：超过 14 天已自动销毁");
+		return;
+	}
+	const std::wstring path = ChatDownloadPath(link.md5, link.name);
+	if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+		ShellExecuteW(_hWnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+		return;
+	}
+	chatFileDownloadName = link.name;
+	chatStatus = L"正在下载文件…";
+	chatStatusError = false;
+	const std::string json = "{\"op\":\"file\",\"token\":" + ChatQuote(chatToken) +
+		",\"md5\":" + ChatQuote(link.md5) + "}";
+	StartChatRequest(kChatOpFile, json);
+	PositionChatEdits();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
 void MainWindow::LogoutChat()
 {
 	++chatEpoch;
@@ -14326,12 +14547,19 @@ void MainWindow::LogoutChat()
 	chatName.clear();
 	chatToken.clear();
 	chatTarget.clear();
-	chatOnline.clear();
+	chatUsers.clear();
 	chatOnlineCount = 0;
+	chatUserScroll = 0;
+	chatUserVisibleRows = 0;
 	chatMessages.clear();
 	chatLastId = 0;
 	chatScrollRows = 0;
 	chatLastPollAt = 0;
+	chatFileDownloading = false;
+	chatFileDownloadName.clear();
+	chatFileLinks.clear();
+	chatPickFileRect = {};
+	chatPickImageRect = {};
 	chatStatus.clear();
 	chatStatusError = false;
 	JTAppGetSettingsDirect()->SetSettingStr(L"ChatToken", L"");
@@ -14343,9 +14571,21 @@ void MainWindow::LogoutChat()
 	marketAuthStatusError = false;
 	marketUploadOpen = false;
 	marketUploadInFlight = false;
+	marketUploadIsUpdate = false;
 	marketUploadStatus.clear();
 	marketUploadStatusError = false;
 	marketUploadZipPath.clear();
+	marketReviewOpen = false;
+	marketReviewInFlight = false;
+	marketReviewStatus.clear();
+	marketReviewStatusError = false;
+	marketReviewAppId.clear();
+	marketReviewAppName.clear();
+	marketReviewRating = 0;
+	marketReviewTextRect = {};
+	marketReviewSubmitRect = {};
+	marketReviewCancelRect = {};
+	for (RECT& rect : marketReviewStarRects) rect = {};
 	marketAuthAllowRect = {};
 	marketAuthDenyRect = {};
 	marketUpPickRect = {};
@@ -14358,7 +14598,7 @@ void MainWindow::LogoutChat()
 	marketNotice.clear();
 	marketTop = 0;
 	marketVisibleCards = 0;
-	SetMarketMy(false, L"", L"", L"", L"", L"");
+	SetMarketMy(false, L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"");
 	if (chatNameEdit) SetWindowTextW(chatNameEdit, previous.c_str());
 	if (chatPassEdit) SetWindowTextW(chatPassEdit, L"");
 	if (chatInputEdit) SetWindowTextW(chatInputEdit, L"");
@@ -14395,6 +14635,7 @@ void MainWindow::StartChatRequest(int kind, const std::string& request)
 	CloseHandle(thread);
 	if (kind == kChatOpPoll) chatPolling = true;
 	else if (kind == kChatOpSend) chatSending = true;
+	else if (kind == kChatOpFile) chatFileDownloading = true;
 	else {
 		chatAuthPending = true;
 		chatAuthKind = kind;
@@ -14404,7 +14645,7 @@ void MainWindow::StartChatRequest(int kind, const std::string& request)
 
 void MainWindow::PollChatIfDue()
 {
-	if (page != Page::Chat || !chatLoggedIn || chatPolling || chatSending || chatAuthPending) return;
+	if (page != Page::Chat || !chatLoggedIn || chatPolling || chatSending || chatFileDownloading || chatAuthPending) return;
 	const ULONGLONG now = GetTickCount64();
 	if (chatLastPollAt != 0 && now - chatLastPollAt < 3000) return;
 	chatLastPollAt = now;
@@ -14420,6 +14661,7 @@ void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const 
 	switch (kind) {
 	case kChatOpPoll: chatPolling = false; break;
 	case kChatOpSend: chatSending = false; break;
+	case kChatOpFile: chatFileDownloading = false; break;
 	default:
 		chatAuthPending = false;
 		chatAuthKind = 0;
@@ -14479,7 +14721,16 @@ void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const 
 				message.when = FormatChatTime(item.Int(L"t", 0));
 				message.mine = !chatName.empty() &&
 					lstrcmpiW(message.name.c_str(), chatName.c_str()) == 0;
-				if (message.name.empty() || message.text.empty()) continue;
+				const JsonValue* file = item.Find(L"file");
+				if (file && file->type == JsonValue::Type::Object) {
+					message.hasFile = true;
+					message.fileMd5 = file->Str(L"md5");
+					message.fileName = file->Str(L"name");
+					message.fileKind = file->Str(L"kind");
+					message.fileSize = static_cast<unsigned long long>(file->Int(L"size", 0));
+					message.fileExpired = file->Bool(L"expired", false);
+				}
+				if (message.name.empty() || (message.text.empty() && !message.hasFile)) continue;
 				chatMessages.push_back(std::move(message));
 				chatLastId = id;
 			}
@@ -14488,16 +14739,100 @@ void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const 
 					chatMessages.begin() + static_cast<ptrdiff_t>(chatMessages.size() - 300));
 			}
 		}
-		const JsonValue* online = root.Find(L"online");
-		if (online && online->type == JsonValue::Type::Array) {
-			chatOnline.clear();
-			for (const JsonValue& item : online->array) {
-				if (item.type == JsonValue::Type::String && !item.string.empty()) {
-					chatOnline.push_back(item.string);
+		const JsonValue* users = root.Find(L"users");
+		if (users && users->type == JsonValue::Type::Array) {
+			chatUsers.clear();
+			int onlineCount = 0;
+			for (const JsonValue& item : users->array) {
+				if (item.type != JsonValue::Type::Object) continue;
+				ChatUser user;
+				user.name = item.Str(L"name");
+				if (user.name.empty()) continue;
+				user.online = item.Bool(L"online", false);
+				if (user.online) ++onlineCount;
+				chatUsers.push_back(std::move(user));
+			}
+			chatOnlineCount = onlineCount;
+		}
+		else {
+			const JsonValue* online = root.Find(L"online");
+			if (online && online->type == JsonValue::Type::Array) {
+				chatUsers.clear();
+				for (const JsonValue& item : online->array) {
+					if (item.type == JsonValue::Type::String && !item.string.empty()) {
+						ChatUser user;
+						user.name = item.string;
+						user.online = true;
+						chatUsers.push_back(std::move(user));
+					}
+				}
+				chatOnlineCount = static_cast<int>(chatUsers.size());
+			}
+		}
+		finishPaint();
+		return;
+	}
+
+	if (kind == kChatOpFile) {
+		if (success) {
+			const std::wstring md5 = root.Str(L"md5");
+			std::wstring name = root.Str(L"name");
+			if (name.empty()) {
+				name = chatFileDownloadName.empty() ? std::wstring(L"file") : chatFileDownloadName;
+			}
+			std::string bytes;
+			if (!md5.empty() && ChatBase64Decode(ChatUtf8(root.Str(L"data")), bytes) && !bytes.empty()) {
+				const std::wstring path = ChatDownloadPath(md5, name);
+				EnsureDirectoryTree(ChatDownloadsRoot());
+				bool written = false;
+				HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+					FILE_ATTRIBUTE_NORMAL, nullptr);
+				if (file != INVALID_HANDLE_VALUE) {
+					DWORD writtenBytes = 0;
+					written = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()),
+						&writtenBytes, nullptr) && writtenBytes == bytes.size();
+					CloseHandle(file);
+				}
+				if (written) {
+					chatStatus.clear();
+					chatStatusError = false;
+					ShowFastTip((L"文件已保存：" + path).c_str());
+					if (currentLogger) {
+						currentLogger->LogInfo(L"聊天室：文件已保存到 %s（%llu 字节）",
+							path.c_str(), static_cast<unsigned long long>(bytes.size()));
+					}
+					ShellExecuteW(_hWnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+				}
+				else {
+					chatStatus = L"文件保存失败";
+					chatStatusError = true;
 				}
 			}
-			chatOnlineCount = static_cast<int>(chatOnline.size());
+			else {
+				chatStatus = L"文件数据无法解析";
+				chatStatusError = true;
+			}
 		}
+		else {
+			const std::wstring message = !apiError.empty() ? apiError
+				: (ok ? std::wstring(L"文件下载失败") : (L"下载失败：" + transport));
+			if (message.find(L"不存在") != std::wstring::npos ||
+				message.find(L"14 天") != std::wstring::npos ||
+				message.find(L"保留期") != std::wstring::npos) {
+				chatStatus = message;
+				chatStatusError = true;
+			}
+			else if (isExpired(message)) {
+				LogoutChat();
+				chatStatus = message;
+				chatStatusError = true;
+			}
+			else {
+				chatStatus = message;
+				chatStatusError = true;
+			}
+		}
+		chatFileDownloadName.clear();
 		finishPaint();
 		return;
 	}
@@ -14541,11 +14876,16 @@ void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const 
 		chatName = name;
 		chatLoggedIn = true;
 		chatTarget.clear();
-		chatOnline.clear();
+		chatUsers.clear();
 		chatOnlineCount = 0;
+		chatUserScroll = 0;
+		chatUserVisibleRows = 0;
 		chatMessages.clear();
 		chatLastId = 0;
 		chatScrollRows = 0;
+		chatFileLinks.clear();
+		chatFileDownloading = false;
+		chatFileDownloadName.clear();
 		chatStatus.clear();
 		chatStatusError = false;
 		chatLastPollAt = 0;
@@ -14603,6 +14943,12 @@ int MainWindow::HitChatPageAt(POINT point) const
 	if (Hit(chatSendRect, point)) return kChatSend;
 	if (Hit(chatLogoutRect, point)) return kChatLogout;
 	if (!IsRectEmpty(&chatBackPublicRect) && Hit(chatBackPublicRect, point)) return kChatBackPublic;
+	if (!IsRectEmpty(&chatPickFileRect) && Hit(chatPickFileRect, point)) return kChatPickFile;
+	if (!IsRectEmpty(&chatPickImageRect) && Hit(chatPickImageRect, point)) return kChatPickImage;
+	for (int i = 0; i < kChatFileMaxLinks && i < static_cast<int>(chatFileLinks.size()); ++i) {
+		const RECT& rect = chatFileLinks[static_cast<size_t>(i)].rect;
+		if (!IsRectEmpty(&rect) && Hit(rect, point)) return kChatFileFirst + i;
+	}
 	for (int i = 0; i < kChatOnlineMaxRows && i < static_cast<int>(chatOnlineRowNames.size()); ++i) {
 		if (!IsRectEmpty(&chatOnlineRowRects[i]) && Hit(chatOnlineRowRects[i], point)) {
 			return kChatOnlineRowFirst + i;
@@ -14635,10 +14981,14 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 	chatSendRect = {};
 	chatLogoutRect = {};
 	chatBackPublicRect = {};
+	chatPickFileRect = {};
+	chatPickImageRect = {};
 	chatOnlineRect = {};
 	chatVisibleRows = 0;
 	chatVisibleCount = 0;
+	chatUserVisibleRows = 0;
 	chatOnlineRowNames.clear();
+	chatFileLinks.clear();
 	for (RECT& rect : chatOnlineRowRects) rect = {};
 
 	if (!chatLoggedIn) {
@@ -14730,10 +15080,11 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 	for (size_t i = 0; i < chatMessages.size(); ++i) {
 		if (ChatMessageVisibleIn(chatMessages[i], chatTarget)) visible.push_back(i);
 	}
-	const float rowH = 62.0f;
+	const float baseRowH = 62.0f;
+	const float fileRowExtra = 32.0f;
 	const float areaTop = listY + 12.0f;
 	const float areaH = listH - 24.0f;
-	chatVisibleRows = (std::max)(1, static_cast<int>(std::floor(areaH / rowH)));
+	chatVisibleRows = (std::max)(1, static_cast<int>(std::floor(areaH / baseRowH)));
 	const int total = static_cast<int>(visible.size());
 	chatVisibleCount = total;
 	const int maxScroll = (std::max)(0, total - chatVisibleRows);
@@ -14747,10 +15098,19 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 	}
 	else {
 		const int end = total - chatScrollRows;
-		const int start = (std::max)(0, end - chatVisibleRows);
+		int start = end;
+		float usedH = 0.0f;
+		while (start > 0) {
+			const ChatMessage& prev = chatMessages[visible[static_cast<size_t>(start - 1)]];
+			const float nextH = baseRowH + (prev.hasFile ? fileRowExtra : 0.0f);
+			if (usedH + nextH > areaH && start < end) break;
+			usedH += nextH;
+			--start;
+		}
 		float ry = areaTop;
 		for (int k = start; k < end; ++k) {
 			const ChatMessage& message = chatMessages[visible[static_cast<size_t>(k)]];
+			const float rowH = baseRowH + (message.hasFile ? fileRowExtra : 0.0f);
 			if (message.mine) {
 				FillRound(g, RectF(x + 14, ry - 2, msgW - 28, rowH - 6), 8,
 					C(d, 226, 241, 234, 43, 76, 69));
@@ -14761,8 +15121,31 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 				FontStyleBold, message.mine ? primary : titleColor);
 			TextSingleLine(g, message.when.c_str(), x + msgW - 92, ry + 6, 72, 16, 9,
 				FontStyleRegular, mutedColor);
-			Text(g, message.text.c_str(), x + 26, ry + 23, msgW - 52, 36, 11,
-				FontStyleRegular, bodyColor);
+			if (!message.text.empty()) {
+				Text(g, message.text.c_str(), x + 26, ry + 23, msgW - 52, 34, 11,
+					FontStyleRegular, bodyColor);
+			}
+			if (message.hasFile) {
+				const float fileY = ry + (message.text.empty() ? 26.0f : 57.0f);
+				const float cardW = (std::min)(msgW - 52.0f, 340.0f);
+				const RectF cardRect(x + 26, fileY, cardW, 26.0f);
+				FillRound(g, cardRect, 8, fieldFill);
+				StrokeRound(g, cardRect, 8, message.fileExpired ? errorColor : fieldLine, 1.0f);
+				std::wstring label = message.fileKind == L"image" ? L"[图片] " : L"[文件] ";
+				label += message.fileName.empty() ? std::wstring(L"未命名") : message.fileName;
+				label += L" · " + FormatSizeText(message.fileSize);
+				if (message.fileExpired) label += L" · 已过期";
+				TextSingleLine(g, label.c_str(), x + 36, fileY + 4, cardW - 20, 18, 10,
+					FontStyleRegular, message.fileExpired ? errorColor : primary);
+				if (chatFileLinks.size() < static_cast<size_t>(kChatFileMaxLinks)) {
+					ChatFileLink link;
+					link.md5 = message.fileMd5;
+					link.name = message.fileName;
+					link.expired = message.fileExpired;
+					link.rect = ToRect(cardRect);
+					chatFileLinks.push_back(std::move(link));
+				}
+			}
 			ry += rowH;
 		}
 		if (chatScrollRows > 0) {
@@ -14771,51 +15154,70 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 		}
 	}
 
-	// 在线名单：点击其他用户昵称切到与该用户的私聊。
+	// 用户名单：已注册用户全部列出，在线的置顶并带绿点；点击昵称切到私聊。
 	const float ox = x + msgW + colGap;
 	SoftShadow(g, RectF(ox, listY, onlineW, listH), 12, d);
 	FillRound(g, RectF(ox, listY, onlineW, listH), 12, surface);
 	chatOnlineRect = ToRect(RectF(ox, listY, onlineW, listH));
-	const std::wstring onlineTitle = L"在线 " + std::to_wstring(chatOnlineCount);
+	const int userTotal = static_cast<int>(chatUsers.size());
+	const std::wstring onlineTitle = L"用户 " + std::to_wstring(userTotal) +
+		L" · 在线 " + std::to_wstring(chatOnlineCount);
 	Text(g, onlineTitle.c_str(), ox + 14, listY + 12, onlineW - 28, 22, 12, FontStyleBold, titleColor);
-	TextSingleLine(g, L"点击昵称私聊", ox + 14, listY + 36, onlineW - 28, 16, 9, FontStyleRegular, mutedColor);
+	TextSingleLine(g, L"点击昵称私聊 · 绿点为在线", ox + 14, listY + 36, onlineW - 28, 16, 9,
+		FontStyleRegular, mutedColor);
 	{
-		const float onlineRowH = 30.0f;
+		const float userRowH = 30.0f;
 		const float rowsTop = listY + 58.0f;
-		int maxRows = static_cast<int>((listH - 58.0f - 14.0f) / onlineRowH);
+		int maxRows = static_cast<int>((listH - 58.0f - 18.0f) / userRowH);
 		if (maxRows < 1) maxRows = 1;
 		if (maxRows > kChatOnlineMaxRows) maxRows = kChatOnlineMaxRows;
+		chatUserVisibleRows = maxRows;
+		const int userMaxScroll = (std::max)(0, userTotal - maxRows);
+		chatUserScroll = (std::max)(0, (std::min)(chatUserScroll, userMaxScroll));
 		float ry = rowsTop;
 		int slot = 0;
-		int hidden = 0;
-		for (size_t i = 0; i < chatOnline.size(); ++i) {
-			if (static_cast<int>(i) >= maxRows) { hidden = static_cast<int>(chatOnline.size() - i); break; }
-			const std::wstring& name = chatOnline[i];
-			const bool self = lstrcmpiW(name.c_str(), chatName.c_str()) == 0;
-			const bool selected = !chatTarget.empty() && lstrcmpiW(name.c_str(), chatTarget.c_str()) == 0;
+		int drawn = 0;
+		for (int i = chatUserScroll; i < userTotal && drawn < maxRows; ++i, ++drawn) {
+			const ChatUser& user = chatUsers[static_cast<size_t>(i)];
+			const bool self = lstrcmpiW(user.name.c_str(), chatName.c_str()) == 0;
+			const bool selected = !chatTarget.empty() && lstrcmpiW(user.name.c_str(), chatTarget.c_str()) == 0;
 			if (selected) {
-				FillRound(g, RectF(ox + 8, ry, onlineW - 16, onlineRowH - 4), 8,
+				FillRound(g, RectF(ox + 8, ry, onlineW - 16, userRowH - 4), 8,
 					C(d, 226, 241, 234, 43, 76, 69));
 			}
+			if (user.online) {
+				SolidBrush dot(C(d, 22, 163, 96, 74, 217, 152));
+				g.FillEllipse(&dot, ox + 13.0f, ry + 10.0f, 8.0f, 8.0f);
+			}
+			else {
+				SolidBrush dot(C(d, 168, 176, 171, 104, 114, 108));
+				g.FillEllipse(&dot, ox + 15.0f, ry + 12.0f, 4.0f, 4.0f);
+			}
 			if (!self && slot < kChatOnlineMaxRows) {
-				chatOnlineRowRects[slot] = ToRect(RectF(ox + 8, ry, onlineW - 16, onlineRowH - 4));
-				chatOnlineRowNames.push_back(name);
+				chatOnlineRowRects[slot] = ToRect(RectF(ox + 8, ry, onlineW - 16, userRowH - 4));
+				chatOnlineRowNames.push_back(user.name);
 				++slot;
 			}
-			std::wstring label = name;
+			std::wstring label = user.name;
 			if (self) label += L"（我）";
-			TextSingleLine(g, label.c_str(), ox + 16, ry + 5, onlineW - 32, 18, 10,
-				self ? FontStyleRegular : FontStyleBold,
-				selected ? primary : (self ? mutedColor : titleColor));
-			ry += onlineRowH;
+			TextSingleLine(g, label.c_str(), ox + 26, ry + 5, onlineW - 40, 18, 10,
+				user.online && !self ? FontStyleBold : FontStyleRegular,
+				selected ? primary : (self ? mutedColor : (user.online ? titleColor : bodyColor)));
+			ry += userRowH;
 		}
-		if (chatOnline.empty()) {
-			TextSingleLine(g, L"暂时没有在线用户", ox + 14, rowsTop + 4, onlineW - 28, 18, 10,
+		if (userTotal == 0) {
+			TextSingleLine(g, L"还没有注册用户", ox + 14, rowsTop + 4, onlineW - 28, 18, 10,
 				FontStyleRegular, mutedColor);
 		}
-		else if (hidden > 0) {
-			const std::wstring more = L"还有 " + std::to_wstring(hidden) + L" 人在线";
-			TextSingleLine(g, more.c_str(), ox + 14, ry, onlineW - 28, 16, 9, FontStyleRegular, mutedColor);
+		else if (userTotal > chatUserScroll + maxRows) {
+			const std::wstring more = L"还有 " + std::to_wstring(userTotal - chatUserScroll - maxRows) +
+				L" 人 · 滚轮查看";
+			TextSingleLine(g, more.c_str(), ox + 14, ry + 2, onlineW - 28, 16, 9,
+				FontStyleRegular, mutedColor);
+		}
+		else if (chatUserScroll > 0) {
+			TextSingleLine(g, L"滚轮向上查看名单", ox + 14, ry + 2, onlineW - 28, 16, 9,
+				FontStyleRegular, mutedColor);
 		}
 	}
 
@@ -14823,17 +15225,29 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 	SoftShadow(g, RectF(x, inputY, w, bottomH), 12, d);
 	FillRound(g, RectF(x, inputY, w, bottomH), 12, surface);
 	const float sendW = 92.0f;
-	const float fieldW = w - sendW - 44.0f;
+	const float pickW = 52.0f;
+	const float btnGap = 8.0f;
+	const float sendX = x + w - sendW - 14.0f;
+	const float imageX = sendX - btnGap - pickW;
+	const float fileX = imageX - btnGap - pickW;
+	const float fieldW = (std::max)(120.0f, fileX - btnGap - (x + 16.0f));
+	const bool chatBusy = chatSending || chatFileDownloading;
 	chatInputRect = ToRect(RectF(x + 16, inputY + 10, fieldW, 40));
-	chatSendRect = ToRect(RectF(x + w - sendW - 14, inputY + 10, sendW, 40));
+	chatPickFileRect = ToRect(RectF(fileX, inputY + 10, pickW, 40));
+	chatPickImageRect = ToRect(RectF(imageX, inputY + 10, pickW, 40));
+	chatSendRect = ToRect(RectF(sendX, inputY + 10, sendW, 40));
 	FillRound(g, RectF(x + 16, inputY + 10, fieldW, 40), 12, fieldFill);
 	StrokeRound(g, RectF(x + 16, inputY + 10, fieldW, 40), 12,
 		GetFocus() == chatInputEdit ? primary : fieldLine, GetFocus() == chatInputEdit ? 1.6f : 1.0f);
-	PaintButton(g, RectF(x + w - sendW - 14, inputY + 10, sendW, 40),
-		chatSending ? L"发送中…" : L"发送", kChatSend, ButtonStyle::Primary, 20, -1, !chatSending);
+	PaintButton(g, RectF(fileX, inputY + 10, pickW, 40), L"文件", kChatPickFile,
+		ButtonStyle::Tonal, 16, -1, !chatBusy);
+	PaintButton(g, RectF(imageX, inputY + 10, pickW, 40), L"图片", kChatPickImage,
+		ButtonStyle::Tonal, 16, -1, !chatBusy);
+	PaintButton(g, RectF(sendX, inputY + 10, sendW, 40),
+		chatSending ? L"发送中…" : L"发送", kChatSend, ButtonStyle::Primary, 20, -1, !chatBusy);
 	const std::wstring defaultHint = chatTarget.empty()
-		? std::wstring(L"Enter 发送 · 同一账号 3 秒内只能发一条 · 单条最多 500 字")
-		: (L"正在私聊 " + chatTarget + L" · 只有你们两人能看到 · Enter 发送");
+		? std::wstring(L"Enter 发送 · 3 秒一条 · 单条 500 字 · 文件/图片 ≤5MB，保留 14 天")
+		: (L"正在私聊 " + chatTarget + L" · 文件/图片 ≤5MB，保留 14 天 · Enter 发送");
 	const std::wstring hint = chatStatus.empty() ? defaultHint : chatStatus;
 	TextSingleLine(g, hint.c_str(), x + 20, inputY + 56, w - 40, 18, 10,
 		chatStatusError ? FontStyleBold : FontStyleRegular,
@@ -14849,7 +15263,10 @@ std::wstring MainWindow::MarketAppDir(const std::wstring& id) const
 }
 
 void MainWindow::SetMarketMy(bool has, const std::wstring& id, const std::wstring& name,
-	const std::wstring& version, const std::wstring& status, const std::wstring& note)
+	const std::wstring& version, const std::wstring& status, const std::wstring& note,
+	const std::wstring& summary, const std::wstring& desc, const std::wstring& exe,
+	const std::wstring& updateStatus, const std::wstring& updateVersion,
+	const std::wstring& updateNote)
 {
 	marketHasMy = has;
 	marketMyId = has ? id : std::wstring();
@@ -14857,6 +15274,12 @@ void MainWindow::SetMarketMy(bool has, const std::wstring& id, const std::wstrin
 	marketMyVersion = has ? version : std::wstring();
 	marketMyStatus = has ? status : std::wstring();
 	marketMyNote = has ? note : std::wstring();
+	marketMySummary = has ? summary : std::wstring();
+	marketMyDesc = has ? desc : std::wstring();
+	marketMyExe = has ? exe : std::wstring();
+	marketMyUpdateStatus = has ? updateStatus : std::wstring();
+	marketMyUpdateVersion = has ? updateVersion : std::wstring();
+	marketMyUpdateNote = has ? updateNote : std::wstring();
 }
 
 void MainWindow::EnterMarketPage()
@@ -14869,9 +15292,21 @@ void MainWindow::EnterMarketPage()
 	marketAuthOpen = false;
 	marketUploadOpen = false;
 	marketUploadInFlight = false;
+	marketUploadIsUpdate = false;
 	marketUploadStatus.clear();
 	marketUploadStatusError = false;
 	marketUploadZipPath.clear();
+	marketReviewOpen = false;
+	marketReviewInFlight = false;
+	marketReviewStatus.clear();
+	marketReviewStatusError = false;
+	marketReviewAppId.clear();
+	marketReviewAppName.clear();
+	marketReviewRating = 0;
+	marketReviewTextRect = {};
+	marketReviewSubmitRect = {};
+	marketReviewCancelRect = {};
+	for (RECT& rect : marketReviewStarRects) rect = {};
 	marketAuthAllowRect = {};
 	marketAuthDenyRect = {};
 	marketUpPickRect = {};
@@ -14950,7 +15385,7 @@ void MainWindow::DenyMarketAuth()
 	marketStatusError = false;
 	marketLoadFailed = false;
 	marketNotice.clear();
-	SetMarketMy(false, L"", L"", L"", L"", L"");
+	SetMarketMy(false, L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"");
 	focusTarget = -1;
 	hoverTarget = -1;
 	pressTarget = -1;
@@ -14973,13 +15408,16 @@ void MainWindow::EnsureMarketEdits()
 	ensure(upSummaryEdit, kUpSummaryEdit, ES_AUTOHSCROLL);
 	ensure(upDescEdit, kUpDescEdit, ES_AUTOHSCROLL);
 	ensure(upExeEdit, kUpExeEdit, ES_AUTOHSCROLL);
+	ensure(marketReviewEdit, kMarketReviewEdit, ES_AUTOHSCROLL);
 	if (upNameEdit) SendMessageW(upNameEdit, EM_SETLIMITTEXT, 32, 0);
 	if (upVersionEdit) SendMessageW(upVersionEdit, EM_SETLIMITTEXT, 16, 0);
 	if (upSummaryEdit) SendMessageW(upSummaryEdit, EM_SETLIMITTEXT, 80, 0);
 	if (upDescEdit) SendMessageW(upDescEdit, EM_SETLIMITTEXT, 500, 0);
 	if (upExeEdit) SendMessageW(upExeEdit, EM_SETLIMITTEXT, 80, 0);
+	if (marketReviewEdit) SendMessageW(marketReviewEdit, EM_SETLIMITTEXT, 200, 0);
 	if (marketEditProc) return;
-	for (HWND edit : { upNameEdit, upVersionEdit, upSummaryEdit, upDescEdit, upExeEdit }) {
+	for (HWND edit : { upNameEdit, upVersionEdit, upSummaryEdit, upDescEdit, upExeEdit,
+		marketReviewEdit }) {
 		if (!edit) continue;
 		marketEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(edit, GWLP_WNDPROC,
 			reinterpret_cast<LONG_PTR>(MarketEditProc)));
@@ -14988,8 +15426,9 @@ void MainWindow::EnsureMarketEdits()
 
 void MainWindow::PositionMarketEdits()
 {
-	const bool show = page == Page::Market && marketUploadOpen && !marketAuthOpen;
-	auto place = [this, show](HWND edit, const RECT& box) {
+	const bool uploadShow = page == Page::Market && marketUploadOpen && !marketAuthOpen && !marketReviewOpen;
+	const bool reviewShow = page == Page::Market && marketReviewOpen && !marketAuthOpen;
+	auto place = [this](HWND edit, const RECT& box, bool show) {
 		if (!edit) return;
 		if (!show || IsRectEmpty(&box)) {
 			if (IsWindowVisible(edit)) ShowWindow(edit, SW_HIDE);
@@ -15009,16 +15448,27 @@ void MainWindow::PositionMarketEdits()
 		}
 		if (!IsWindowVisible(edit)) ShowWindow(edit, SW_SHOW);
 	};
-	place(upNameEdit, upNameRect);
-	place(upVersionEdit, upVersionRect);
-	place(upSummaryEdit, upSummaryRect);
-	place(upDescEdit, upDescRect);
-	place(upExeEdit, upExeRect);
+	place(upNameEdit, upNameRect, uploadShow);
+	place(upVersionEdit, upVersionRect, uploadShow);
+	place(upSummaryEdit, upSummaryRect, uploadShow);
+	place(upDescEdit, upDescRect, uploadShow);
+	place(upExeEdit, upExeRect, uploadShow);
+	place(marketReviewEdit, marketReviewTextRect, reviewShow);
 }
 
 LRESULT CALLBACK MainWindow::MarketEditProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
 	MainWindow* self = currentMainWindow;
+	if (self && self->marketReviewOpen && message == WM_KEYDOWN) {
+		if (wParam == VK_RETURN) {
+			self->SubmitMarketReview();
+			return 0;
+		}
+		if (wParam == VK_ESCAPE) {
+			self->CloseMarketReviewDialog();
+			return 0;
+		}
+	}
 	if (self && self->marketUploadOpen && message == WM_KEYDOWN) {
 		if (wParam == VK_RETURN) {
 			self->SubmitMarketUpload();
@@ -15053,14 +15503,19 @@ LRESULT CALLBACK MainWindow::MarketEditProc(HWND hwnd, UINT message, WPARAM wPar
 void MainWindow::OpenMarketUploadDialog()
 {
 	if (!MarketAccessGranted()) return;
-	if (marketHasMy && (marketMyStatus == L"pending" || marketMyStatus == L"approved")) {
-		ShowFastTip(marketMyStatus == L"pending" ? L"你的应用正在审核中，通过后才能再次上传"
-			: L"每个账号只能上传一个应用");
+	if (marketHasMy && marketMyStatus == L"pending") {
+		ShowFastTip(L"你的应用正在审核中，通过后才能更新或再次上传");
+		return;
+	}
+	const bool isUpdate = marketHasMy && marketMyStatus == L"approved";
+	if (isUpdate && marketMyUpdateStatus == L"pending") {
+		ShowFastTip(L"你提交的更新正在审核中，请耐心等待");
 		return;
 	}
 	EnsureMarketEdits();
 	marketUploadOpen = true;
 	marketUploadInFlight = false;
+	marketUploadIsUpdate = isUpdate;
 	marketUploadStatus.clear();
 	marketUploadStatusError = false;
 	marketUploadZipPath.clear();
@@ -15068,15 +15523,29 @@ void MainWindow::OpenMarketUploadDialog()
 	focusTarget = -1;
 	hoverTarget = -1;
 	pressTarget = -1;
-	const bool rejected = marketHasMy && marketMyStatus == L"rejected";
-	if (upNameEdit) SetWindowTextW(upNameEdit, rejected ? marketMyName.c_str() : L"");
-	if (upVersionEdit) {
-		const std::wstring version = (rejected && !marketMyVersion.empty()) ? marketMyVersion : std::wstring(L"1.0");
-		SetWindowTextW(upVersionEdit, version.c_str());
+	if (isUpdate) {
+		if (upNameEdit) SetWindowTextW(upNameEdit, marketMyName.c_str());
+		const std::wstring version = marketMyVersion.empty() ? std::wstring(L"1.0") : marketMyVersion;
+		if (upVersionEdit) SetWindowTextW(upVersionEdit, version.c_str());
+		if (upSummaryEdit) SetWindowTextW(upSummaryEdit, marketMySummary.c_str());
+		if (upDescEdit) SetWindowTextW(upDescEdit, marketMyDesc.c_str());
+		if (upExeEdit) SetWindowTextW(upExeEdit, marketMyExe.c_str());
 	}
-	if (upSummaryEdit) SetWindowTextW(upSummaryEdit, L"");
-	if (upDescEdit) SetWindowTextW(upDescEdit, L"");
-	if (upExeEdit) SetWindowTextW(upExeEdit, L"");
+	else if (marketHasMy && marketMyStatus == L"rejected") {
+		if (upNameEdit) SetWindowTextW(upNameEdit, marketMyName.c_str());
+		const std::wstring version = marketMyVersion.empty() ? std::wstring(L"1.0") : marketMyVersion;
+		if (upVersionEdit) SetWindowTextW(upVersionEdit, version.c_str());
+		if (upSummaryEdit) SetWindowTextW(upSummaryEdit, marketMySummary.c_str());
+		if (upDescEdit) SetWindowTextW(upDescEdit, marketMyDesc.c_str());
+		if (upExeEdit) SetWindowTextW(upExeEdit, marketMyExe.c_str());
+	}
+	else {
+		if (upNameEdit) SetWindowTextW(upNameEdit, L"");
+		if (upVersionEdit) SetWindowTextW(upVersionEdit, L"1.0");
+		if (upSummaryEdit) SetWindowTextW(upSummaryEdit, L"");
+		if (upDescEdit) SetWindowTextW(upDescEdit, L"");
+		if (upExeEdit) SetWindowTextW(upExeEdit, L"");
+	}
 	ApplyDialogOcclusion();
 	PositionMarketEdits();
 	if (upNameEdit) SetFocus(upNameEdit);
@@ -15089,6 +15558,7 @@ void MainWindow::CloseMarketUploadDialog()
 	if (marketUploadInFlight) return;
 	const bool wasOpen = marketUploadOpen;
 	marketUploadOpen = false;
+	marketUploadIsUpdate = false;
 	marketUpPickRect = {};
 	marketUpSubmitRect = {};
 	marketUpCancelRect = {};
@@ -15170,6 +15640,7 @@ void MainWindow::SubmitMarketUpload()
 		marketUploadStatusError = true;
 		InvalidateRect(_hWnd, nullptr, FALSE);
 	};
+	const bool isUpdate = marketUploadIsUpdate;
 	const std::wstring name = TrimText(ReadControlText(upNameEdit));
 	if (name.empty() || name.size() > 32) { fail(L"应用名称不能为空，且最多 32 字"); return; }
 	std::wstring version = TrimText(ReadControlText(upVersionEdit));
@@ -15191,42 +15662,58 @@ void MainWindow::SubmitMarketUpload()
 		}
 		if (!valid) { fail(L"启动程序请填 zip 内的相对路径，例如 tool.exe"); return; }
 	}
-	if (marketUploadZipPath.empty()) { fail(L"先点「选择 ZIP 文件」选一个安装包"); return; }
-	wchar_t hash[80] = {};
-	if (!JUpdater_FileSha256(marketUploadZipPath.c_str(), hash, _countof(hash))) {
-		fail(L"无法计算安装包的 SHA-256");
+	if (marketUploadZipPath.empty() && !isUpdate) {
+		fail(L"先点「选择 ZIP 文件」选一个安装包");
 		return;
 	}
-	std::string bytes;
-	std::wstring readError;
-	if (!ReadFileBytesLimited(marketUploadZipPath, kMarketUploadMaxZip, bytes, readError)) {
-		marketUploadStatus = readError.empty() ? std::wstring(L"读取安装包失败") : readError;
-		marketUploadStatusError = true;
-		InvalidateRect(_hWnd, nullptr, FALSE);
-		return;
-	}
-	const std::string data = ChatBase64(bytes);
-	const std::string sha = ChatUtf8(std::wstring(hash));
-	std::string request = "{\"op\":\"upload\",\"token\":" + ChatQuote(chatToken) +
+	std::string data;
+	std::string sha;
+	std::string request = std::string("{\"op\":\"") + (isUpdate ? "update" : "upload") +
+		"\",\"token\":" + ChatQuote(chatToken) +
 		",\"name\":" + ChatQuote(name) + ",\"version\":" + ChatQuote(version) +
 		",\"summary\":" + ChatQuote(summary) + ",\"desc\":" + ChatQuote(desc) +
-		",\"exe\":" + ChatQuote(exe) + ",\"sha256\":\"" + sha + "\",\"data\":\"" + data + "\"}";
+		",\"exe\":" + ChatQuote(exe);
+	unsigned long long uploadSize = 0;
+	if (!marketUploadZipPath.empty()) {
+		wchar_t hash[80] = {};
+		if (!JUpdater_FileSha256(marketUploadZipPath.c_str(), hash, _countof(hash))) {
+			fail(L"无法计算安装包的 SHA-256");
+			return;
+		}
+		std::string bytes;
+		std::wstring readError;
+		if (!ReadFileBytesLimited(marketUploadZipPath, kMarketUploadMaxZip, bytes, readError)) {
+			marketUploadStatus = readError.empty() ? std::wstring(L"读取安装包失败") : readError;
+			marketUploadStatusError = true;
+			InvalidateRect(_hWnd, nullptr, FALSE);
+			return;
+		}
+		uploadSize = static_cast<unsigned long long>(bytes.size());
+		data = ChatBase64(bytes);
+		sha = ChatUtf8(std::wstring(hash));
+		request += ",\"sha256\":\"" + sha + "\",\"data\":\"" + data + "\"";
+	}
+	request += "}";
 	marketUploadInFlight = true;
-	marketUploadStatus = L"正在上传并校验，请稍候…";
+	marketUploadStatus = isUpdate ? L"正在提交更新，请稍候…" : L"正在上传并校验，请稍候…";
 	marketUploadStatusError = false;
-	if (!StartMarketApi(1, std::move(request))) {
+	if (!StartMarketApi(isUpdate ? 3 : 1, std::move(request))) {
 		marketUploadInFlight = false;
 		fail(L"无法创建网络线程");
 		return;
 	}
-	if (currentLogger) currentLogger->LogInfo(L"应用市场：开始上传 %s（%llu 字节）",
-		name.c_str(), static_cast<unsigned long long>(bytes.size()));
+	if (currentLogger) {
+		currentLogger->LogInfo(isUpdate ? L"应用市场：开始提交更新 %s（%llu 字节）"
+			: L"应用市场：开始上传 %s（%llu 字节）",
+			name.c_str(), uploadSize);
+	}
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
 void MainWindow::FinishMarketUpload(bool ok, const std::string& body, const std::wstring& error)
 {
 	marketUploadInFlight = false;
+	const bool wasUpdate = marketUploadIsUpdate;
 	JsonValue root;
 	const bool parsed = ok && ParseJsonUtf8(body, root);
 	const bool success = parsed && root.Bool(L"ok", false);
@@ -15235,13 +15722,18 @@ void MainWindow::FinishMarketUpload(bool ok, const std::string& body, const std:
 		const JsonValue* my = root.Find(L"my");
 		if (my && my->type == JsonValue::Type::Object) {
 			SetMarketMy(true, my->Str(L"id"), my->Str(L"name"), my->Str(L"version"),
-				my->Str(L"status"), my->Str(L"note"));
+				my->Str(L"status"), my->Str(L"note"),
+				my->Str(L"summary"), my->Str(L"desc"), my->Str(L"exe"),
+				my->Str(L"updateStatus"), my->Str(L"updateVersion"), my->Str(L"updateNote"));
 		}
 		marketUploadStatus.clear();
 		marketUploadStatusError = false;
 		CloseMarketUploadDialog();
-		ShowFastTip(L"已提交，等待审核");
-		if (currentLogger) currentLogger->LogInfo(L"应用市场：上传已提交，等待审核（%s）", marketMyName.c_str());
+		ShowFastTip(wasUpdate ? L"更新已提交，等待审核（审核期间旧版本继续可用）" : L"已提交，等待审核");
+		if (currentLogger) {
+			currentLogger->LogInfo(wasUpdate ? L"应用市场：更新已提交，等待审核（%s）"
+				: L"应用市场：上传已提交，等待审核（%s）", marketMyName.c_str());
+		}
 		StartMarketFetch(true);
 		InvalidateRect(_hWnd, nullptr, FALSE);
 		return;
@@ -15259,6 +15751,123 @@ void MainWindow::FinishMarketUpload(bool ok, const std::string& body, const std:
 	}
 	marketUploadStatus = message;
 	marketUploadStatusError = true;
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::OpenMarketReviewDialog(int appIndex)
+{
+	if (!MarketAccessGranted()) return;
+	if (appIndex < 0 || appIndex >= static_cast<int>(marketApps.size())) return;
+	if (marketReviewOpen || marketUploadOpen || marketAuthOpen) return;
+	const MarketApp& app = marketApps[static_cast<size_t>(appIndex)];
+	EnsureMarketEdits();
+	marketReviewOpen = true;
+	marketReviewInFlight = false;
+	marketReviewAppId = app.id;
+	marketReviewAppName = app.name;
+	marketReviewRating = app.myRating > 0 ? app.myRating : 5;
+	marketReviewStatus.clear();
+	marketReviewStatusError = false;
+	marketReviewTextRect = {};
+	marketReviewSubmitRect = {};
+	marketReviewCancelRect = {};
+	for (RECT& rect : marketReviewStarRects) rect = {};
+	marketDialogAppear = 0.0f;
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	if (marketReviewEdit) {
+		SetWindowTextW(marketReviewEdit, app.myReview.c_str());
+		SendMessageW(marketReviewEdit, EM_SETSEL, 0, -1);
+	}
+	ApplyDialogOcclusion();
+	PositionMarketEdits();
+	if (marketReviewEdit) SetFocus(marketReviewEdit);
+	EnsureAnimationTimer();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::CloseMarketReviewDialog()
+{
+	if (marketReviewInFlight) return;
+	const bool wasOpen = marketReviewOpen;
+	marketReviewOpen = false;
+	marketReviewTextRect = {};
+	marketReviewSubmitRect = {};
+	marketReviewCancelRect = {};
+	for (RECT& rect : marketReviewStarRects) rect = {};
+	if (marketReviewEdit && GetFocus() == marketReviewEdit) SetFocus(_hWnd);
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	PositionMarketEdits();
+	if (wasOpen) ApplyDialogOcclusion();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::SubmitMarketReview()
+{
+	if (!marketReviewOpen || marketReviewInFlight) return;
+	auto fail = [this](const wchar_t* message) {
+		marketReviewStatus = message;
+		marketReviewStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+	};
+	if (marketReviewRating < 1 || marketReviewRating > 5) {
+		fail(L"请先点选 1-5 星评分");
+		return;
+	}
+	const std::wstring text = TrimText(ReadControlText(marketReviewEdit));
+	if (text.size() > 200) {
+		fail(L"评价最多 200 字");
+		return;
+	}
+	std::string request = "{\"op\":\"review\",\"token\":" + ChatQuote(chatToken) +
+		",\"appId\":" + ChatQuote(marketReviewAppId) +
+		",\"rating\":" + std::to_string(marketReviewRating) +
+		",\"text\":" + ChatQuote(text) + "}";
+	marketReviewInFlight = true;
+	marketReviewStatus = L"正在提交评价…";
+	marketReviewStatusError = false;
+	if (!StartMarketApi(2, std::move(request))) {
+		marketReviewInFlight = false;
+		fail(L"无法创建网络线程");
+		return;
+	}
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::FinishMarketReview(bool ok, const std::string& body, const std::wstring& error)
+{
+	marketReviewInFlight = false;
+	JsonValue root;
+	const bool parsed = ok && ParseJsonUtf8(body, root);
+	const bool success = parsed && root.Bool(L"ok", false);
+	const std::wstring apiError = parsed ? root.Str(L"error") : std::wstring();
+	if (success) {
+		CloseMarketReviewDialog();
+		ShowFastTip(L"评价已提交");
+		if (currentLogger) {
+			currentLogger->LogInfo(L"应用市场：已提交对 %s 的评价（%d 星）",
+				marketReviewAppName.c_str(), marketReviewRating);
+		}
+		StartMarketFetch(true);
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	const std::wstring message = !apiError.empty() ? apiError
+		: (ok ? std::wstring(L"服务器返回了无法解析的内容")
+			: (L"连不上服务器：" + (error.empty() ? std::wstring(L"网络错误") : error)));
+	if (ChatIsExpiredMessage(message)) {
+		CloseMarketReviewDialog();
+		LogoutChat();
+		marketAuthStatus = message;
+		marketAuthStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	marketReviewStatus = message;
+	marketReviewStatusError = true;
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
@@ -15351,10 +15960,12 @@ void MainWindow::FinishMarketFetch(bool ok, const std::string& body, const std::
 	const JsonValue* my = root.Find(L"my");
 	if (my && my->type == JsonValue::Type::Object) {
 		SetMarketMy(true, my->Str(L"id"), my->Str(L"name"), my->Str(L"version"),
-			my->Str(L"status"), my->Str(L"note"));
+			my->Str(L"status"), my->Str(L"note"),
+			my->Str(L"summary"), my->Str(L"desc"), my->Str(L"exe"),
+			my->Str(L"updateStatus"), my->Str(L"updateVersion"), my->Str(L"updateNote"));
 	}
 	else {
-		SetMarketMy(false, L"", L"", L"", L"", L"");
+		SetMarketMy(false, L"", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"");
 	}
 	std::vector<MarketApp> fresh;
 	const JsonValue* apps = root.Find(L"apps");
@@ -15373,6 +15984,33 @@ void MainWindow::FinishMarketFetch(bool ok, const std::string& body, const std::
 			app.exe = item.Str(L"exe");
 			app.updated = item.Str(L"updated");
 			app.size = static_cast<unsigned long long>(item.Int(L"size", 0));
+			const JsonValue* rating = item.Find(L"rating");
+			app.rating = rating && rating->type == JsonValue::Type::Number ? rating->number : 0.0;
+			app.ratingCount = static_cast<int>(item.Int(L"ratingCount", 0));
+			app.myRating = static_cast<int>(item.Int(L"myRating", 0));
+			app.myReview = item.Str(L"myReview");
+			const JsonValue* reviews = item.Find(L"reviews");
+			if (reviews && reviews->type == JsonValue::Type::Array) {
+				for (const JsonValue& rv : reviews->array) {
+					if (rv.type != JsonValue::Type::Object) continue;
+					MarketReview review;
+					review.name = rv.Str(L"name");
+					review.rating = static_cast<int>(rv.Int(L"rating", 0));
+					review.text = rv.Str(L"text");
+					const long long stamp = rv.Int(L"t", 0);
+					if (stamp > 0) {
+						time_t value = static_cast<time_t>(stamp);
+						struct tm local{};
+						if (localtime_s(&local, &value) == 0) {
+							wchar_t buffer[32] = {};
+							swprintf_s(buffer, L"%04d-%02d-%02d",
+								local.tm_year + 1900, local.tm_mon + 1, local.tm_mday);
+							review.when = buffer;
+						}
+					}
+					app.reviews.push_back(std::move(review));
+				}
+			}
 			if (app.name.empty()) app.name = app.id;
 			for (const MarketApp& old : marketApps) {
 				if (old.id == app.id && old.downloading) {
@@ -15418,6 +16056,11 @@ int MainWindow::HitMarketPageAt(POINT point) const
 			return kMarketDeleteFirst + slot;
 		}
 	}
+	for (int slot = 0; slot < kMarketMaxCards; ++slot) {
+		if (marketReviewApp[slot] >= 0 && Hit(marketReviewRects[slot], point)) {
+			return kMarketReviewFirst + slot;
+		}
+	}
 	return -1;
 }
 
@@ -15427,6 +16070,17 @@ int MainWindow::HitMarketDialogAt(POINT point) const
 	if (marketAuthOpen) {
 		if (Hit(marketAuthAllowRect, point)) return kMarketAuthAllow;
 		if (Hit(marketAuthDenyRect, point)) return kMarketAuthDeny;
+		return -1;
+	}
+	if (marketReviewOpen) {
+		if (marketReviewInFlight) return -1;
+		for (int i = 0; i < 5; ++i) {
+			if (!IsRectEmpty(&marketReviewStarRects[i]) && Hit(marketReviewStarRects[i], point)) {
+				return kMarketStarFirst + i;
+			}
+		}
+		if (Hit(marketReviewSubmitRect, point)) return kMarketReviewSubmit;
+		if (Hit(marketReviewCancelRect, point)) return kMarketReviewCancel;
 		return -1;
 	}
 	if (marketUploadOpen) {
@@ -15443,6 +16097,21 @@ void MainWindow::HandleMarketDialogClick(POINT point)
 	if (marketAuthOpen) {
 		if (Hit(marketAuthAllowRect, point)) { AllowMarketAuth(); return; }
 		if (Hit(marketAuthDenyRect, point)) { DenyMarketAuth(); return; }
+		return;
+	}
+	if (marketReviewOpen) {
+		if (marketReviewInFlight) return;
+		for (int i = 0; i < 5; ++i) {
+			if (!IsRectEmpty(&marketReviewStarRects[i]) && Hit(marketReviewStarRects[i], point)) {
+				if (marketReviewRating != i + 1) {
+					marketReviewRating = i + 1;
+					InvalidateRect(_hWnd, nullptr, FALSE);
+				}
+				return;
+			}
+		}
+		if (Hit(marketReviewSubmitRect, point)) { SubmitMarketReview(); return; }
+		if (Hit(marketReviewCancelRect, point)) { CloseMarketReviewDialog(); return; }
 		return;
 	}
 	if (marketUploadOpen) {
@@ -15607,8 +16276,10 @@ void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
 	marketAuthAllowRect = {};
 	for (RECT& rect : marketPrimaryRects) rect = {};
 	for (RECT& rect : marketDeleteRects) rect = {};
+	for (RECT& rect : marketReviewRects) rect = {};
 	for (int& slot : marketPrimaryApp) slot = -1;
 	for (int& slot : marketDeleteApp) slot = -1;
+	for (int& slot : marketReviewApp) slot = -1;
 
 	if (!chatLoggedIn) {
 		// 市场登录卡片：与聊天室共用昵称/密码 EDIT，登录成功后弹授权窗口。
@@ -15700,12 +16371,19 @@ void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
 	bool uploadEnabled = true;
 	if (marketHasMy) {
 		if (marketMyStatus == L"pending") { uploadLabel = L"审核中…"; uploadEnabled = false; }
-		else if (marketMyStatus == L"approved") { uploadLabel = L"已上架"; uploadEnabled = false; }
+		else if (marketMyStatus == L"approved") {
+			if (marketMyUpdateStatus == L"pending") { uploadLabel = L"更新审核中…"; uploadEnabled = false; }
+			else if (marketMyUpdateStatus == L"rejected") { uploadLabel = L"重新提交更新"; uploadEnabled = true; }
+			else { uploadLabel = L"更新应用"; uploadEnabled = true; }
+		}
 		else { uploadLabel = L"重新上传"; uploadEnabled = true; }
 	}
-	if (marketUploadInFlight) { uploadLabel = L"上传中…"; uploadEnabled = false; }
-	marketUploadButtonRect = ToRect(RectF(x + w - 220, y + 20, 96, 36));
-	PaintButton(g, RectF(x + w - 220, y + 20, 96, 36), uploadLabel.c_str(), kMarketUpload,
+	if (marketUploadInFlight) {
+		uploadLabel = marketUploadIsUpdate ? L"更新中…" : L"上传中…";
+		uploadEnabled = false;
+	}
+	marketUploadButtonRect = ToRect(RectF(x + w - 228, y + 20, 104, 36));
+	PaintButton(g, RectF(x + w - 228, y + 20, 104, 36), uploadLabel.c_str(), kMarketUpload,
 		ButtonStyle::Tonal, 18, -1, uploadEnabled);
 
 	float listY = y + headH + 12.0f;
@@ -15721,7 +16399,19 @@ void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
 		}
 		else if (marketMyStatus == L"approved") {
 			line += L" · 已通过审核并上架";
-			bannerIcon = 11;
+			if (marketMyUpdateStatus == L"pending") {
+				line += L" · 更新 v" + marketMyUpdateVersion + L" 等待审核";
+			}
+			else if (marketMyUpdateStatus == L"rejected") {
+				line += L" · 更新 v" + marketMyUpdateVersion + L" 未通过";
+				if (!marketMyUpdateNote.empty()) line += L"：" + marketMyUpdateNote;
+				line += L"，可点右上角「重新提交更新」";
+				bannerIcon = 3;
+				bannerColor = errorColor;
+			}
+			else {
+				bannerIcon = 11;
+			}
 		}
 		else {
 			line += L" · 未通过";
@@ -15736,7 +16426,7 @@ void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
 	}
 
 	const float listBottom = static_cast<float>(height) - 20.0f;
-	const float cardH = 112.0f;
+	const float cardH = 132.0f;
 	const float gap = 10.0f;
 	const float availH = (std::max)(cardH, listBottom - listY);
 	marketListRect = ToRect(RectF(x, listY, w, availH));
@@ -15758,20 +16448,23 @@ void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
 	}
 
 	float cy = listY;
+	const Color starColor = C(d, 176, 122, 0, 255, 196, 61);
 	for (int index = marketTop; index < total && marketVisibleCards < visible; ++index) {
 		const MarketApp& app = marketApps[static_cast<size_t>(index)];
 		const int slot = marketVisibleCards;
 		++marketVisibleCards;
 		SoftShadow(g, RectF(x, cy, w, cardH), 10, d);
 		FillRound(g, RectF(x, cy, w, cardH), 12, surface);
-		FillRound(g, RectF(x + 18, cy + 26, 60, 60), 14, C(d, 226, 241, 234, 43, 76, 69));
-		DrawIcon(g, app.installed ? 11 : 10, x + 34, cy + 42,
+		FillRound(g, RectF(x + 18, cy + 36, 60, 60), 14, C(d, 226, 241, 234, 43, 76, 69));
+		DrawIcon(g, app.installed ? 11 : 10, x + 34, cy + 52,
 			app.installed ? primary : C(d, 0, 107, 95, 130, 213, 199), 28);
 
 		const bool installed = app.installed;
-		const float reserveRight = installed
-			? (18.0f + 68.0f + 10.0f + 104.0f + 14.0f)
-			: (18.0f + 104.0f + 14.0f);
+		const float primaryW = 104.0f;
+		const float deleteW = 68.0f;
+		const float reviewW = 60.0f;
+		const float reserveRight = 18.0f + primaryW + 10.0f + reviewW + 12.0f +
+			(installed ? (10.0f + deleteW) : 0.0f);
 		const float tx = x + 96.0f;
 		const float textW = (std::max)(160.0f, w - 96.0f - reserveRight);
 
@@ -15784,20 +16477,46 @@ void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
 		TextSingleLine(g, meta.c_str(), tx, cy + 38, textW, 16, 10, FontStyleRegular, mutedColor);
 		const std::wstring summary = app.summary.empty() ? app.desc : app.summary;
 		TextSingleLine(g, summary.c_str(), tx, cy + 58, textW, 18, 11, FontStyleRegular, bodyColor);
+
+		std::wstring ratingLine;
+		if (app.ratingCount > 0) {
+			wchar_t buffer[96] = {};
+			swprintf_s(buffer, L"★ %.1f · %d 人评价", app.rating, app.ratingCount);
+			ratingLine = buffer;
+		}
+		else {
+			ratingLine = L"★ 暂无评分";
+		}
+		if (app.myRating > 0) {
+			ratingLine += L" · 我评了 " + std::to_wstring(app.myRating) + L" 星";
+		}
+		TextSingleLine(g, ratingLine.c_str(), tx, cy + 80, textW, 18, 10,
+			app.myRating > 0 ? FontStyleBold : FontStyleRegular,
+			app.ratingCount > 0 ? starColor : mutedColor);
 		if (!app.status.empty()) {
-			TextSingleLine(g, app.status.c_str(), tx, cy + 82, textW, 18, 10,
+			TextSingleLine(g, app.status.c_str(), tx, cy + 102, textW, 18, 10,
 				app.downloading ? FontStyleBold : FontStyleRegular,
 				app.downloading ? primary : errorColor);
 		}
+		else if (!app.reviews.empty()) {
+			const MarketReview& latest = app.reviews.front();
+			std::wstring quote = latest.name + L"：" + latest.text;
+			if (latest.text.empty()) quote = latest.name + L" 打了 " + std::to_wstring(latest.rating) + L" 星";
+			TextSingleLine(g, quote.c_str(), tx, cy + 102, textW, 18, 10, FontStyleRegular, mutedColor);
+		}
 
 		const float btnY = cy + (cardH - 34.0f) * 0.5f;
-		const float primaryW = 104.0f;
-		const float deleteW = 68.0f;
-		const float deleteX = x + w - 18.0f - deleteW;
-		const float primaryX = installed ? (deleteX - 10.0f - primaryW) : (x + w - 18.0f - primaryW);
-		const RectF primaryRect(primaryX, btnY, primaryW, 34.0f);
+		const float primaryX = x + w - 18.0f - primaryW;
+		const float primaryRectX = primaryX;
+		const float deleteX = installed ? (primaryRectX - 10.0f - deleteW) : 0.0f;
+		const float reviewRight = installed ? (deleteX - 10.0f) : (primaryRectX - 10.0f);
+		const float reviewX = reviewRight - reviewW;
+		const RectF primaryRect(primaryRectX, btnY, primaryW, 34.0f);
 		marketPrimaryRects[slot] = ToRect(primaryRect);
 		marketPrimaryApp[slot] = index;
+		const RectF reviewRect(reviewX, btnY, reviewW, 34.0f);
+		marketReviewRects[slot] = ToRect(reviewRect);
+		marketReviewApp[slot] = index;
 		const bool otherBusy = marketBusyDownload && !app.downloading;
 		if (installed) {
 			PaintButton(g, primaryRect, app.exe.empty() ? L"打开目录" : L"运行",
@@ -15816,6 +16535,8 @@ void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
 			PaintButton(g, primaryRect, L"下载", kMarketPrimaryFirst + slot,
 				ButtonStyle::Primary, 17, -1, !otherBusy);
 		}
+		PaintButton(g, reviewRect, app.myRating > 0 ? L"改评" : L"评价", kMarketReviewFirst + slot,
+			ButtonStyle::Tonal, 17, -1, !otherBusy);
 		cy += cardH + gap;
 	}
 
@@ -15893,6 +16614,75 @@ void MainWindow::PaintMarketDialog(Graphics& g, int width, int height)
 		return;
 	}
 
+	if (marketReviewOpen) {
+		const float cardW = 440.0f;
+		const float cardH = 366.0f;
+		const float cx = (width - cardW) * 0.5f;
+		const float cy = (height - cardH) * 0.5f + 6.0f;
+		SoftShadow(g, RectF(cx, cy, cardW, cardH), 28.0f, d, 1.6f * appear);
+		FillRound(g, RectF(cx, cy, cardW, cardH), 24.0f, fade(container));
+		DrawIcon(g, 18, cx + 24, cy + 24, fade(primary), 24);
+		Text(g, L"评价应用", cx + 60, cy + 22, cardW - 84, 28, 19, FontStyleBold, fade(onSurface));
+		const std::wstring lead = L"「" + marketReviewAppName + L"」 · 评分和反馈会公开展示，可随时修改";
+		TextSingleLine(g, lead.c_str(), cx + 24, cy + 60, cardW - 48, 18, 10,
+			FontStyleRegular, fade(onSurfaceVariant));
+		{
+			Pen pen(fade(outline), 1.0f);
+			g.DrawLine(&pen, cx + 24, cy + 86, cx + cardW - 24, cy + 86);
+		}
+		const float starSize = 40.0f;
+		const float starGap = 10.0f;
+		const float totalStarW = starSize * 5.0f + starGap * 4.0f;
+		const float starX = cx + (cardW - totalStarW) * 0.5f;
+		const float starY = cy + 98.0f;
+		const Color starOn = C(d, 196, 136, 0, 255, 198, 66);
+		const Color starOff = C(d, 196, 202, 198, 96, 106, 100);
+		for (int i = 0; i < 5; ++i) {
+			const float sx = starX + static_cast<float>(i) * (starSize + starGap);
+			marketReviewStarRects[static_cast<size_t>(i)] = ToRect(RectF(sx, starY, starSize, starSize));
+			const bool on = i < marketReviewRating;
+			Text(g, on ? L"★" : L"☆", sx, starY + 2.0f, starSize, 34.0f, 20, FontStyleRegular,
+				fade(on ? starOn : starOff), StringAlignmentCenter);
+		}
+		std::wstring ratingHint = marketReviewRating > 0
+			? (L"已选 " + std::to_wstring(marketReviewRating) + L" 星 · 点击星星可修改")
+			: std::wstring(L"请点击星星选择 1-5 星");
+		TextSingleLine(g, ratingHint.c_str(), cx + 24, cy + 146, cardW - 48, 18, 10,
+			FontStyleBold, fade(primary));
+		TextSingleLine(g, L"文字反馈（可选，最多 200 字）", cx + 24, cy + 174, cardW - 48, 16, 10,
+			FontStyleBold, fade(onSurfaceVariant));
+		marketReviewTextRect = ToRect(RectF(cx + 24, cy + 196, cardW - 48, 76));
+		FillRound(g, RectF(cx + 24, cy + 196, cardW - 48, 76), 11,
+			fade(C(d, 243, 247, 245, 38, 45, 42)));
+		StrokeRound(g, RectF(cx + 24, cy + 196, cardW - 48, 76), 11,
+			GetFocus() == marketReviewEdit ? fade(primary) : fade(outline),
+			GetFocus() == marketReviewEdit ? 1.6f : 1.0f);
+		if (!marketReviewStatus.empty()) {
+			TextSingleLine(g, marketReviewStatus.c_str(), cx + 24, cy + 282, cardW - 48, 20, 11,
+				marketReviewStatusError ? FontStyleBold : FontStyleRegular,
+				marketReviewStatusError ? fade(errorColor) : fade(primary));
+		}
+		const float buttonY = cy + cardH - 24.0f - 40.0f;
+		const float submitW = 120.0f;
+		const float cancelW = 88.0f;
+		const float submitX = cx + cardW - 24.0f - submitW;
+		const float cancelX = submitX - 10.0f - cancelW;
+		marketReviewSubmitRect = ToRect(RectF(submitX, buttonY, submitW, 40.0f));
+		marketReviewCancelRect = ToRect(RectF(cancelX, buttonY, cancelW, 40.0f));
+		PaintButton(g, RectF(submitX, buttonY, submitW, 40.0f),
+			marketReviewInFlight ? L"提交中…" : L"提交评价", kMarketReviewSubmit,
+			ButtonStyle::Primary, 20.0f, -1, !marketReviewInFlight);
+		PaintButton(g, RectF(cancelX, buttonY, cancelW, 40.0f), L"取消", kMarketReviewCancel,
+			ButtonStyle::Ghost, 20.0f, -1, !marketReviewInFlight);
+		if (focusTarget == kMarketReviewSubmit) ring(marketReviewSubmitRect);
+		else if (focusTarget == kMarketReviewCancel) ring(marketReviewCancelRect);
+		else if (focusTarget >= kMarketStarFirst && focusTarget < kMarketStarFirst + 5) {
+			ring(marketReviewStarRects[static_cast<size_t>(focusTarget - kMarketStarFirst)]);
+		}
+		PositionMarketEdits();
+		return;
+	}
+
 	if (marketUploadOpen) {
 		const float cardW = 540.0f;
 		const float cardH = 566.0f;
@@ -15901,8 +16691,11 @@ void MainWindow::PaintMarketDialog(Graphics& g, int width, int height)
 		SoftShadow(g, RectF(cx, cy, cardW, cardH), 28.0f, d, 1.6f * appear);
 		FillRound(g, RectF(cx, cy, cardW, cardH), 24.0f, fade(container));
 		DrawIcon(g, 18, cx + 24, cy + 24, fade(primary), 24);
-		Text(g, L"上传应用", cx + 60, cy + 22, cardW - 84, 28, 19, FontStyleBold, fade(onSurface));
-		TextSingleLine(g, L"每个账号只能上传一个应用；提交后需人工审核，通过后才会出现在应用市场。",
+		Text(g, marketUploadIsUpdate ? L"更新应用" : L"上传应用",
+			cx + 60, cy + 22, cardW - 84, 28, 19, FontStyleBold, fade(onSurface));
+		TextSingleLine(g, marketUploadIsUpdate
+			? L"修改资料或替换安装包，提交后需重新人工审核；审核通过前列表继续提供旧版本。"
+			: L"每个账号只能上传一个应用；提交后需人工审核，通过后才会出现在应用市场。",
 			cx + 24, cy + 60, cardW - 48, 18, 10, FontStyleRegular, fade(onSurfaceVariant));
 		{
 			Pen pen(fade(outline), 1.0f);
@@ -15939,9 +16732,11 @@ void MainWindow::PaintMarketDialog(Graphics& g, int width, int height)
 			const RECT pickRect = ToRect(RectF(cx + 24, cy + 390, 120, 38));
 			marketUpPickRect = pickRect;
 			PaintButton(g, RectF(cx + 24, cy + 390, 120, 38),
-				marketUploadZipPath.empty() ? L"选择 ZIP…" : L"更换 ZIP…", kMarketUpPick,
+				marketUploadZipPath.empty()
+					? (marketUploadIsUpdate ? L"选择新 ZIP…" : L"选择 ZIP…")
+					: L"更换 ZIP…", kMarketUpPick,
 				ButtonStyle::Tonal, 18, -1, !marketUploadInFlight);
-			std::wstring fileText = L"还没有选择文件";
+			std::wstring fileText = marketUploadIsUpdate ? L"不选则只更新资料" : L"还没有选择文件";
 			Color fileColor = fade(onSurfaceVariant);
 			if (!marketUploadZipPath.empty()) {
 				const size_t slash = marketUploadZipPath.find_last_of(L"\\/");
@@ -15956,7 +16751,9 @@ void MainWindow::PaintMarketDialog(Graphics& g, int width, int height)
 				marketUploadStatusError ? FontStyleBold : FontStyleRegular,
 				marketUploadStatusError ? fade(errorColor) : fade(primary));
 		}
-		TextSingleLine(g, L"审核通过后才会出现在市场列表；被驳回可在「我的上传」看到原因并重新上传。",
+		TextSingleLine(g, marketUploadIsUpdate
+			? L"提交后等待审核；审核期间列表继续提供旧版本，被驳回可修改后重新提交。"
+			: L"审核通过后才会出现在市场列表；被驳回可在「我的上传」看到原因并重新上传。",
 			cx + 24, cy + 464, cardW - 48, 16, 9, FontStyleRegular, fade(onSurfaceVariant));
 		const float buttonY = cy + cardH - 24.0f - 40.0f;
 		const float submitW = 120.0f;
@@ -15966,7 +16763,8 @@ void MainWindow::PaintMarketDialog(Graphics& g, int width, int height)
 		marketUpSubmitRect = ToRect(RectF(submitX, buttonY, submitW, 40.0f));
 		marketUpCancelRect = ToRect(RectF(cancelX, buttonY, cancelW, 40.0f));
 		PaintButton(g, RectF(submitX, buttonY, submitW, 40.0f),
-			marketUploadInFlight ? L"上传中…" : L"提交上传", kMarketUpSubmit,
+			marketUploadInFlight ? (marketUploadIsUpdate ? L"更新中…" : L"上传中…")
+				: (marketUploadIsUpdate ? L"提交更新" : L"提交上传"), kMarketUpSubmit,
 			ButtonStyle::Primary, 20.0f, -1, !marketUploadInFlight);
 		PaintButton(g, RectF(cancelX, buttonY, cancelW, 40.0f), L"取消", kMarketUpCancel,
 			ButtonStyle::Ghost, 20.0f, -1, !marketUploadInFlight);

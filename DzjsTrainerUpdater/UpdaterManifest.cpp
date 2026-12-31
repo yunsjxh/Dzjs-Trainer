@@ -831,9 +831,14 @@ bool ApiCall(const std::string& purpose, const std::string& requestJson,
 		WideFromUtf8(signature) + L"\r\n";
 
 	// 4. 依次尝试端点，每个都要过票据、MAC 与解密三道校验。
-	// 上传 zip 时请求体有几 MB，发送/接收超时放宽；普通小请求保持 6 秒。
-	const bool isMarketUpload = purpose == "market" && requestJson.find("\"op\":\"upload\"") != std::string::npos;
-	const DWORD postTimeoutMs = isMarketUpload ? 60000 : 6000;
+	// 上传 zip / 聊天文件、下载聊天文件时请求体或响应体有几 MB，收发超时放宽；
+	// 普通小请求保持 6 秒。
+	const bool isMarketUpload = purpose == "market" &&
+		(requestJson.find("\"op\":\"upload\"") != std::string::npos ||
+		 requestJson.find("\"op\":\"update\"") != std::string::npos);
+	const bool isChatBig = purpose == "chat" &&
+		(requestJson.size() > 100000 || requestJson.find("\"op\":\"file\"") != std::string::npos);
+	const DWORD postTimeoutMs = (isMarketUpload || isChatBig) ? 60000 : 6000;
 	int index = 0;
 	for (const std::wstring& endpoint : ApiEndpoints(purpose)) {
 		++index;
