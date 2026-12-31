@@ -1667,6 +1667,7 @@ DWORD WINAPI ExitConfirmDesktopThreadProc(LPVOID parameter)
 	}
 	if (!SetThreadDesktop(context->desktop)) {
 		context->desktopFailure = GetLastError();
+		if (currentLogger) currentLogger->LogWarn(L"Exit confirm: SetThreadDesktop failed err=%lu", context->desktopFailure);
 		SetEvent(context->readyEvent);
 		return context->desktopFailure;
 	}
@@ -1681,6 +1682,7 @@ DWORD WINAPI ExitConfirmDesktopThreadProc(LPVOID parameter)
 		0, 0, screenWidth, screenHeight, nullptr, nullptr, GetModuleHandleW(nullptr), context);
 	if (!context->window) {
 		context->desktopFailure = GetLastError();
+		if (currentLogger) currentLogger->LogWarn(L"Exit confirm: CreateWindowEx failed err=%lu", context->desktopFailure);
 		SetEvent(context->readyEvent);
 		return context->desktopFailure;
 	}
@@ -1718,10 +1720,19 @@ DWORD WINAPI ExitConfirmDesktopThreadProc(LPVOID parameter)
 	return ERROR_SUCCESS;
 }
 
-// 输入只认真货。SendInput 造出来的 RAWINPUT 事件 hDevice 是空句柄，用 PostMessage
-// 直接投的鼠标消息根本不会产生 WM_INPUT —— 两条注入路径都过不了下面这两关。
+// 输入只认真货。PostMessage 直接投的鼠标消息根本不会产生 WM_INPUT，过不了
+// hardwareConfirm 这一关。
+//
+// 鼠标不能看 hDevice：RAWINPUTHEADER 文档写明精密触控板（precision touchpad）
+// 送来的输入 hDevice 恒为空。以前拿「hDevice 非空」当非注入判据，结果笔记本
+// 用触控板点确认面板上的「退出程序」永远没反应 —— 真实点击被当成模拟输入吞了。
+// 确认面板激活时，普通桌面上的线程调 SendInput 会直接失败（实测 ERROR_ACCESS_DENIED），
+// 注入输入进不到这块私有桌面；PostMessage 又造不出 WM_INPUT，所以鼠标只看
+// 「确有 WM_INPUT 鼠标按键事件」就够了。键盘的内置/外接键盘都给得到设备句柄，
+// 保留原判据。
 bool IsHardwareInput(const RAWINPUT& raw)
 {
+	if (raw.header.dwType == RIM_TYPEMOUSE) return true;
 	return raw.header.hDevice != nullptr;
 }
 
@@ -2000,7 +2011,10 @@ bool ConfirmExit(HWND owner, bool darkMode)
 		cls.hInstance = GetModuleHandleW(nullptr);
 		cls.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 		cls.lpszClassName = kExitConfirmClass;
-		if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
+		if (!RegisterClassExW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+			if (currentLogger) currentLogger->LogWarn(L"Exit confirm: RegisterClassEx failed err=%lu", GetLastError());
+			return false;
+		}
 		registered = true;
 	}
 	ExitConfirmContext context;
@@ -2010,7 +2024,10 @@ bool ConfirmExit(HWND owner, bool darkMode)
 	if (SystemParametersInfoW(SPI_GETDESKWALLPAPER, _countof(wallpaperPath), wallpaperPath, 0))
 		context.wallpaperPath = wallpaperPath;
 	context.readyEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	if (!context.readyEvent) return false;
+	if (!context.readyEvent) {
+		if (currentLogger) currentLogger->LogWarn(L"Exit confirm: CreateEvent failed err=%lu", GetLastError());
+		return false;
+	}
 	wchar_t desktopName[96] = {};
 	swprintf_s(desktopName, L"DzjsTrainerPassword_%lu_%lu",
 		static_cast<unsigned long>(GetCurrentProcessId()),
@@ -2019,6 +2036,7 @@ bool ConfirmExit(HWND owner, bool darkMode)
 		DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_SWITCHDESKTOP,
 		nullptr);
 	if (!context.desktop) {
+		if (currentLogger) currentLogger->LogWarn(L"Exit confirm: CreateDesktop failed err=%lu", GetLastError());
 		CloseHandle(context.readyEvent);
 		context.readyEvent = nullptr;
 		return false;
@@ -2026,6 +2044,7 @@ bool ConfirmExit(HWND owner, bool darkMode)
 	HDESK previousDesktop = OpenInputDesktop(0, FALSE,
 		DESKTOP_SWITCHDESKTOP | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
 	if (!previousDesktop) {
+		if (currentLogger) currentLogger->LogWarn(L"Exit confirm: OpenInputDesktop failed err=%lu", GetLastError());
 		CloseDesktop(context.desktop);
 		CloseHandle(context.readyEvent);
 		context.desktop = nullptr;
@@ -2035,6 +2054,7 @@ bool ConfirmExit(HWND owner, bool darkMode)
 	if (owner && IsWindowEnabled(owner)) EnableWindow(owner, FALSE);
 	HANDLE thread = CreateThread(nullptr, 0, ExitConfirmDesktopThreadProc, &context, 0, nullptr);
 	if (!thread) {
+		if (currentLogger) currentLogger->LogWarn(L"Exit confirm: CreateThread failed err=%lu", GetLastError());
 		if (owner && IsWindow(owner)) EnableWindow(owner, TRUE);
 		CloseDesktop(context.desktop);
 		CloseHandle(previousDesktop);
@@ -2045,6 +2065,13 @@ bool ConfirmExit(HWND owner, bool darkMode)
 	bool switched = false;
 	if (context.desktopFailure == ERROR_SUCCESS && context.window)
 		switched = SwitchDesktop(context.desktop) != FALSE;
+	if (currentLogger) {
+		if (switched) currentLogger->LogInfo(L"Exit confirm: desktop switched");
+		else if (context.desktopFailure != ERROR_SUCCESS || !context.window)
+			currentLogger->LogWarn(L"Exit confirm: panel setup failed err=%lu", context.desktopFailure);
+		else
+			currentLogger->LogWarn(L"Exit confirm: SwitchDesktop failed err=%lu", GetLastError());
+	}
 	if (switched) {
 		SetForegroundWindow(context.window);
 		WaitForSingleObject(thread, INFINITE);
@@ -2062,6 +2089,8 @@ bool ConfirmExit(HWND owner, bool darkMode)
 			restored = SwitchDesktop(previousDesktop) != FALSE;
 			if (!restored) Sleep(50);
 		}
+		if (!restored && currentLogger)
+			currentLogger->LogWarn(L"Exit confirm: restore desktop failed err=%lu", GetLastError());
 	}
 	if (owner && IsWindow(owner)) {
 		EnableWindow(owner, TRUE);
@@ -12210,7 +12239,9 @@ void MainWindow::OnWmCommand(WPARAM wParam)
 		break;
 	case IDM_EXIT:
 	case CMD_POWER_EXIT: {
-		if (!ConfirmExit(_hWnd, darkMode)) break;
+		const bool exitConfirmed = ConfirmExit(_hWnd, darkMode);
+		if (currentLogger) currentLogger->LogInfo(L"Exit confirm result=%d", exitConfirmed ? 1 : 0);
+		if (!exitConfirmed) break;
 		if (currentLogger) currentLogger->LogInfo(L"Exit requested from tray or power menu");
 		isUserCancel = true;
 		const BOOL cleanupCompleted = JTAppRequestRepositoryCleanupDirect();
