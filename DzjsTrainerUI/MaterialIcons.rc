@@ -1,3 +1,9 @@
 #include "winres.h"
 
 153 RCDATA "res\\MaterialIcons-Regular.ttf"
+
+// 启动画面素材：卡片 / 橙花 / 手型（按卡片 alpha 预裁过）以及开发者头像。
+154 RCDATA "res\\splash_card.png"
+155 RCDATA "res\\splash_flower.png"
+156 RCDATA "res\\splash_hand.png"
+157 RCDATA "res\\splash_avatar.png"

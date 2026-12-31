@@ -102,6 +102,8 @@ POINT AuxCenterOn(HWND owner, int width, int height)
 
 // 进程图标缓存定义在后面的「进程选择器」一节，析构路径上要先用到。
 void ClearProcessIconCache();
+// 启动动画的位图缓存（卡片 / 橙花 / 手型 / 头像）同样要在 GdiplusShutdown 前释放。
+void ReleaseLaunchSplashAssets();
 
 // The About page shows the version of the binary that is actually running, read
 // from its own file version resource. A compile-time constant drifts from
@@ -207,6 +209,7 @@ const std::wstring& NavVersionLine()
 #include <wintrust.h>
 #include <softpub.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <algorithm>
 #include <array>
 #include <vector>
@@ -245,6 +248,9 @@ int screenHeight = 0;
 
 namespace {
 constexpr wchar_t kUiAccessRestartArgument[] = L"--uiaccess-restarted";
+// 启动动画时间轴：动画本体约 2.68 秒，停一下再淡出到主界面。
+constexpr ULONGLONG kLaunchSplashTotalMs = 3320;
+constexpr ULONGLONG kLaunchSplashFadeMs = 320;
 constexpr UINT WM_NATIVE_REFRESH = WM_APP + 41;
 // 后台 worker 线程的回调排队到 UI 线程执行（见 MainWindow::RunOnUi）。
 constexpr UINT WM_RUN_ON_UI = WM_APP + 70;
@@ -3418,6 +3424,12 @@ MainWindow::MainWindow()
 
 	Initialize();
 	ShowWindow(_hWnd, JTAppGetShowCmdDirect());
+	// 启动动画放在主窗口里播：首次显示即开始计时，被隐藏/最小化启动时不浪费这 3 秒。
+	if (IsWindowVisible(_hWnd) && !IsIconic(_hWnd)) {
+		launchSplashStart = GetTickCount64();
+		launchSplashActive = true;
+		EnsureAnimationTimer();
+	}
 	UpdateWindow(_hWnd);
 }
 
@@ -3528,6 +3540,7 @@ MainWindow::~MainWindow()
 		teacherBackend->remote_bitmap.reset();
 	}
 	// 文本字体是文件级静态缓存，同样要在 GdiplusShutdown 之前清掉。
+	ReleaseLaunchSplashAssets();
 	ReleaseTextFontCache();
 	ClearProcessIconCache();
 	UnloadMaterialIconFont();
@@ -3812,6 +3825,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		return 0;
 	}
 	case WM_MOUSEMOVE: {
+		if (self->launchSplashActive) return 0;
 		POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 		self->PointToLogical(point);
 		self->UpdateHover(point);
@@ -3822,6 +3836,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		return 0;
 	}
 	case WM_MOUSELEAVE:
+		if (self->launchSplashActive) return 0;
 		self->mouseTracking = false;
 		self->hoverTarget = -1;
 		self->pressTarget = -1;
@@ -3830,6 +3845,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		InvalidateRect(hwnd, nullptr, FALSE);
 		return 0;
 	case WM_MOUSEWHEEL: {
+		if (self->launchSplashActive) return 0;
 		POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 		ScreenToClient(hwnd, &point);
 		self->PointToLogical(point);
@@ -3904,6 +3920,11 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			return 0;
 		break;
 	case WM_LBUTTONDOWN: {
+		// 启动动画期间点一下直接跳过；这一下不传给下面的界面。
+		if (self->launchSplashActive) {
+			self->FinishLaunchSplash();
+			return 0;
+		}
 		// 只是记住按下的目标，用来给按钮画"按下去"的样子；真正的动作仍在抬起时执行。
 		POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 		self->PointToLogical(point);
@@ -3956,6 +3977,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		return 0;
 	}
 	case WM_LBUTTONUP: {
+		if (self->launchSplashActive) return 0;
 		POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
 		self->PointToLogical(point);
 		self->HandleClick(point);
@@ -3965,6 +3987,11 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 	}
 	case WM_KEYDOWN:
 	case WM_SYSKEYDOWN:
+		// 启动动画期间按任意键跳过。
+		if (self->launchSplashActive) {
+			self->FinishLaunchSplash();
+			return 0;
+		}
 		// 进程选择器是模态的：上下选行、回车执行、Esc 取消，其余按键全吃掉。
 		if (self->ProcessPickerVisible()) {
 			// Tab 在弹窗自己的按钮之间转 —— 原来被下面那句"全吃掉"一起吞了，
@@ -4057,6 +4084,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		}
 		break;
 	case WM_CHAR:
+		if (self->launchSplashActive) return 0;
 		// 搜索框是自绘的，没有原生 EDIT 帮忙收字符，只能在这里取。
 		if (self->ProcessPickerVisible()) {
 			self->HandleProcessPickerKey(message, wParam);
@@ -4392,6 +4420,467 @@ bool MainWindow::EnsureBackBuffer(int width, int height)
 	return true;
 }
 
+// ---------------------------------------------------------------- 启动动画
+// 主窗口首次显示时在窗口里播放一遍：左侧是图标分层滑入（卡片 → 五条斜带 →
+// 橙花 → 手型 → 高光 → 回弹），右侧是品牌名、标语和开发者头像 / 名称。
+// 时间轴、缓动和叠放顺序与 design/launch-animation/index.html 保持一致。
+
+namespace {
+
+struct SplashMatrix {
+	float a, b, c, d, e, f;
+};
+
+SplashMatrix SplashMul(const SplashMatrix& l, const SplashMatrix& r)
+{
+	// 先应用 r 再应用 l，等价于 GDI+ 的 prepend。
+	return {
+		l.a * r.a + l.c * r.b,
+		l.b * r.a + l.d * r.b,
+		l.a * r.c + l.c * r.d,
+		l.b * r.c + l.d * r.d,
+		l.a * r.e + l.c * r.f + l.e,
+		l.b * r.e + l.d * r.f + l.f,
+	};
+}
+
+SplashMatrix SplashTranslate(float tx, float ty) { return { 1, 0, 0, 1, tx, ty }; }
+SplashMatrix SplashScale(float scale) { return { scale, 0, 0, scale, 0, 0 }; }
+SplashMatrix SplashRotate(float degrees)
+{
+	const float rad = degrees * 3.14159265358979f / 180.0f;
+	const float c = cosf(rad), s = sinf(rad);
+	return { c, s, -s, c, 0, 0 };
+}
+SplashMatrix SplashAround(float cx, float cy, const SplashMatrix& inner)
+{
+	return SplashMul(SplashTranslate(cx, cy), SplashMul(inner, SplashTranslate(-cx, -cy)));
+}
+PointF SplashApply(const SplashMatrix& m, float x, float y)
+{
+	return PointF(m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f);
+}
+void SplashSetMatrix(Graphics& g, const SplashMatrix& m, float uiScale = 1.0f)
+{
+	// Paint() 开头给整个 Graphics 设了 uiScale 的 ScaleTransform，这里用 SetTransform
+	// 会把它顶掉，所以把 DPI 缩放并进矩阵里（坐标仍按逻辑像素）。
+	Matrix matrix(m.a * uiScale, m.b * uiScale, m.c * uiScale, m.d * uiScale,
+		m.e * uiScale, m.f * uiScale);
+	g.SetTransform(&matrix);
+}
+void SplashSetIdentity(Graphics& g, float uiScale)
+{
+	SplashSetMatrix(g, SplashMatrix{ 1, 0, 0, 1, 0, 0 }, uiScale);
+}
+
+// CSS cubic-bezier(x1, y1, x2, y2)：先用二分反解时间参数，再算 y。
+// y 允许超出 [0,1]（卡片那一下就是 y2 = 1.04 的回弹）。
+float SplashBezier(float x1, float y1, float x2, float y2, float x)
+{
+	if (x <= 0.0f) return 0.0f;
+	if (x >= 1.0f) return 1.0f;
+	auto solveX = [x1, x2](float t) {
+		const float u = 1.0f - t;
+		return 3.0f * u * u * t * x1 + 3.0f * u * t * t * x2 + t * t * t;
+	};
+	float lo = 0.0f, hi = 1.0f, t = x;
+	for (int i = 0; i < 26; ++i) {
+		const float xt = solveX(t);
+		if (fabsf(xt - x) < 0.00001f) break;
+		if (xt < x) lo = t;
+		else hi = t;
+		t = (lo + hi) * 0.5f;
+	}
+	const float u = 1.0f - t;
+	return 3.0f * u * u * t * y1 + 3.0f * u * t * t * y2 + t * t * t;
+}
+float SplashEaseOut(float x) { return SplashBezier(0.0f, 0.0f, 0.58f, 1.0f, x); }
+float SplashProgress(double elapsed, double delay, double duration)
+{
+	if (elapsed <= delay) return 0.0f;
+	if (elapsed >= delay + duration) return 1.0f;
+	return static_cast<float>((elapsed - delay) / duration);
+}
+BYTE SplashByte(float value)
+{
+	if (value <= 0.0f) return 0;
+	if (value >= 255.0f) return 255;
+	return static_cast<BYTE>(lroundf(value));
+}
+Color SplashColor(BYTE r, BYTE g, BYTE b, float alpha01)
+{
+	return Color(SplashByte(alpha01 * 255.0f), r, g, b);
+}
+
+struct SplashAssets {
+	std::unique_ptr<Bitmap> card;
+	std::unique_ptr<Bitmap> flower;
+	std::unique_ptr<Bitmap> hand;
+	std::unique_ptr<Bitmap> avatar;
+	bool attempted = false;
+};
+
+SplashAssets& SplashAssetStore()
+{
+	static SplashAssets store;
+	return store;
+}
+
+std::unique_ptr<Bitmap> LoadSplashPng(int resourceId)
+{
+	HINSTANCE instance = JTAppGetInstanceDirect();
+	if (!instance) return nullptr;
+	HRSRC resource = FindResourceW(instance, MAKEINTRESOURCEW(resourceId), RT_RCDATA);
+	if (!resource) return nullptr;
+	const DWORD size = SizeofResource(instance, resource);
+	HGLOBAL loaded = LoadResource(instance, resource);
+	const void* data = loaded ? LockResource(loaded) : nullptr;
+	if (!data || size == 0) return nullptr;
+	IStream* stream = SHCreateMemStream(static_cast<const BYTE*>(data), size);
+	if (!stream) return nullptr;
+	std::unique_ptr<Bitmap> image(Bitmap::FromStream(stream));
+	stream->Release();
+	if (!image || image->GetLastStatus() != Ok) return nullptr;
+	return image;
+}
+
+SplashAssets& EnsureSplashAssets()
+{
+	SplashAssets& assets = SplashAssetStore();
+	if (assets.attempted) return assets;
+	assets.attempted = true;
+	assets.card = LoadSplashPng(154);
+	assets.flower = LoadSplashPng(155);
+	assets.hand = LoadSplashPng(156);
+	assets.avatar = LoadSplashPng(157);
+	return assets;
+}
+
+void SplashDrawSprite(Graphics& g, Bitmap* image, const SplashMatrix& matrix, float opacity,
+	float uiScale)
+{
+	if (!image || opacity <= 0.002f) return;
+	SplashSetMatrix(g, matrix, uiScale);
+	const float alpha = (std::max)(0.0f, (std::min)(1.0f, opacity));
+	const REAL w = static_cast<REAL>(image->GetWidth());
+	const REAL h = static_cast<REAL>(image->GetHeight());
+	if (alpha >= 0.998f) {
+		g.DrawImage(image, RectF(0, 0, 256, 256), 0, 0, w, h, UnitPixel);
+		return;
+	}
+	ColorMatrix colorMatrix;
+	memset(&colorMatrix, 0, sizeof(colorMatrix));
+	colorMatrix.m[0][0] = 1.0f;
+	colorMatrix.m[1][1] = 1.0f;
+	colorMatrix.m[2][2] = 1.0f;
+	colorMatrix.m[3][3] = alpha;
+	colorMatrix.m[4][4] = 1.0f;
+	ImageAttributes attributes;
+	attributes.SetColorMatrix(&colorMatrix);
+	g.DrawImage(image, RectF(0, 0, 256, 256), 0, 0, w, h, UnitPixel, &attributes);
+}
+
+void SplashGlow(Graphics& g, float cx, float cy, float rx, float ry,
+	BYTE r, BYTE gr, BYTE b, float alpha, float master, float uiScale)
+{
+	if (rx <= 0.5f || ry <= 0.5f || alpha <= 0.0f || master <= 0.0f) return;
+	GraphicsPath path;
+	path.AddEllipse(cx - rx, cy - ry, rx * 2.0f, ry * 2.0f);
+	PathGradientBrush brush(&path);
+	brush.SetCenterPoint(PointF(cx, cy));
+	brush.SetCenterColor(Color(SplashByte(alpha * master * 255.0f), r, gr, b));
+	Color surround[1] = { Color(0, r, gr, b) };
+	int count = 1;
+	brush.SetSurroundColors(surround, &count);
+	SplashSetIdentity(g, uiScale);
+	g.FillPath(&brush, &path);
+}
+
+void SplashText(Graphics& g, const wchar_t* value, float x, float y, float width, float height,
+	float size, FontStyle style, BYTE r, BYTE gr, BYTE b, float opacity,
+	float uiScale, StringAlignment align = StringAlignmentNear)
+{
+	if (opacity <= 0.002f) return;
+	Font* font = ResolveTextFont(size, style);
+	if (!font) return;
+	SolidBrush brush(Color(SplashByte(opacity * 255.0f), r, gr, b));
+	SplashSetIdentity(g, uiScale);
+	g.DrawString(value ? value : L"", -1, font, RectF(x, y, width, height),
+		ResolveTextFormat(align), &brush);
+}
+
+} // namespace
+
+void ReleaseLaunchSplashAssets()
+{
+	SplashAssets& assets = SplashAssetStore();
+	assets.card.reset();
+	assets.flower.reset();
+	assets.hand.reset();
+	assets.avatar.reset();
+	assets.attempted = false;
+}
+
+void MainWindow::PaintLaunchSplash(Graphics& g, int width, int height, float masterOpacity)
+{
+	if (width <= 0 || height <= 0) return;
+	masterOpacity = (std::max)(0.0f, (std::min)(1.0f, masterOpacity));
+	const double elapsed = static_cast<double>(GetTickCount64() - launchSplashStart);
+	SplashAssets& assets = EnsureSplashAssets();
+	SplashSetIdentity(g, uiScale);
+	g.SetSmoothingMode(SmoothingModeAntiAlias);
+	g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+	g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+
+	// 深青底 + 三点柔光，和设计稿的舞台一致。淡出时整块按 masterOpacity 叠加。
+	SolidBrush background(Color(SplashByte(masterOpacity * 255.0f), 11, 26, 24));
+	g.FillRectangle(&background, 0.0f, 0.0f, static_cast<REAL>(width), static_cast<REAL>(height));
+	const float vmax = static_cast<float>((std::max)(width, height));
+	SplashGlow(g, width * 0.50f, height * 0.35f, vmax * 0.58f * 0.62f, vmax * 0.44f * 0.62f,
+		49, 215, 125, 0.17f, masterOpacity, uiScale);
+	SplashGlow(g, width * 0.80f, height * 0.84f, vmax * 0.44f * 0.62f, vmax * 0.36f * 0.62f,
+		255, 153, 0, 0.12f, masterOpacity, uiScale);
+	SplashGlow(g, width * 0.14f, height * 0.82f, vmax * 0.38f * 0.62f, vmax * 0.32f * 0.62f,
+		49, 215, 125, 0.09f, masterOpacity, uiScale);
+
+	// 版式：左边图标、右边品牌列，整体居中；窗口缩放时按逻辑尺寸重新排版。
+	const float iconSize = (std::max)(120.0f, (std::min)(320.0f,
+		(std::min)(width * 0.30f, height * 0.52f)));
+	const float titleSize = (std::min)(46.0f, iconSize * 0.145f);
+	const float taglineSize = (std::min)(18.0f, iconSize * 0.05625f);
+	const float avatarSize = 56.0f;
+	// 品牌列按最宽的一行（标题 “Dzjs Trainer”）留宽，整组才真正水平居中。
+	const float brandWidth = 270.0f;
+	const float gap = 54.0f;
+	float groupX = (width - (iconSize + gap + brandWidth)) * 0.5f;
+	if (groupX < 24.0f) groupX = 24.0f;
+	const float iconX = groupX;
+	const float iconY = (height - iconSize) * 0.5f;
+	const float colX = iconX + iconSize + gap;
+	const float titleBoxHeight = titleSize * 1.22f;
+	const float taglineBoxHeight = taglineSize * 1.45f;
+	const float blockHeight = titleBoxHeight + 6.0f + taglineBoxHeight + 34.0f + avatarSize;
+	const float blockTop = (height - blockHeight) * 0.5f;
+	const float titleY = blockTop;
+	const float taglineY = titleY + titleBoxHeight + 6.0f;
+	const float devY = taglineY + taglineBoxHeight + 34.0f;
+
+	// 图标：局部坐标沿用 PSD 的 256×256，整体通过 base 矩阵缩放并应用收尾回弹。
+	float iconPulse = 1.0f;
+	{
+		const float p = SplashProgress(elapsed, 2010, 560);
+		if (p > 0.0f && p < 1.0f) {
+			if (p <= 0.3f) {
+				const float e = SplashBezier(0.42f, 0.0f, 1.0f, 1.0f, p / 0.3f);
+				iconPulse = 1.0f + (0.955f - 1.0f) * e;
+			} else if (p <= 0.68f) {
+				const float e = SplashBezier(0.3f, 0.1f, 0.3f, 1.0f, (p - 0.3f) / 0.38f);
+				iconPulse = 0.955f + (1.04f - 0.955f) * e;
+			} else {
+				const float e = SplashEaseOut((p - 0.68f) / 0.32f);
+				iconPulse = 1.04f + (1.0f - 1.04f) * e;
+			}
+		}
+	}
+	const float iconScale = iconSize / 256.0f;
+	SplashMatrix base = SplashMul(SplashTranslate(iconX, iconY), SplashScale(iconScale));
+	base = SplashMul(base, SplashAround(128.0f, 128.0f, SplashScale(iconPulse)));
+
+	// 1. 白色卡片从上方落下（带一点旋转和回弹）
+	{
+		const float p = SplashProgress(elapsed, 0, 620);
+		const float e = SplashBezier(0.18f, 0.86f, 0.24f, 1.04f, p);
+		const float opacity = p <= 0.5f
+			? SplashBezier(0.18f, 0.86f, 0.24f, 1.04f, p / 0.5f) : 1.0f;
+		const float ty = -58.0f * (1.0f - e);
+		const float scale = 0.8f + 0.2f * e;
+		const float rotation = -7.0f * (1.0f - e);
+		const SplashMatrix local = SplashAround(128.0f, 128.0f,
+			SplashMul(SplashTranslate(0.0f, ty), SplashMul(SplashScale(scale), SplashRotate(rotation))));
+		SplashDrawSprite(g, assets.card.get(), SplashMul(base, local), opacity * masterOpacity, uiScale);
+	}
+
+	// 2/5. 斜带容器：内区圆角矩形（12,12 起 232×232，圆角 72）。
+	// 五条斜带从各自最近的一侧滑入，高光再扫一遍；都被这个圆角窗口裁切。
+	{
+		const PointF corner0 = SplashApply(base, 12.0f, 12.0f);
+		const PointF corner1 = SplashApply(base, 244.0f, 244.0f);
+		const RectF innerRect(corner0.X, corner0.Y, corner1.X - corner0.X, corner1.Y - corner0.Y);
+		const float innerRadius = 72.0f * iconScale * iconPulse;
+		GraphicsPath innerPath;
+		BuildRoundPath(innerPath, innerRect, innerRadius);
+		const GraphicsState clipState = g.Save();
+		SplashSetIdentity(g, uiScale);
+		g.SetClip(&innerPath, CombineModeIntersect);
+
+		static const struct { float cx, cy, length, width, angle; BYTE r, g, b; } bands[5] = {
+			{ 53.0f, 43.0f, 211.2f, 71.9f, 140.34f, 50, 177, 108 },
+			{ 86.5f, 121.5f, 338.7f, 115.3f, 140.24f, 49, 215, 125 },
+			{ 141.5f, 158.5f, 338.7f, 115.3f, 140.24f, 84, 215, 49 },
+			{ 176.5f, 215.5f, 338.7f, 115.3f, 140.24f, 204, 195, 51 },
+			{ 224.0f, 269.5f, 412.5f, 140.3f, 140.33f, 255, 153, 0 },
+		};
+		const float PX = 0.6397f, PY = 0.7686f, DIST = 240.0f;
+		for (int i = 0; i < 5; ++i) {
+			const double delay = 230.0 + static_cast<double>(i) * 88.0;
+			if (elapsed <= delay) continue;
+			const float p = SplashProgress(elapsed, delay, 640.0);
+			const float e = SplashBezier(0.2f, 0.82f, 0.22f, 1.0f, p);
+			const float offset = (bands[i].cx - 128.0f) * PX + (bands[i].cy - 128.0f) * PY;
+			const float dir = offset < 0.0f ? -1.0f : 1.0f;
+			const float dx = dir * PX * DIST * (1.0f - e);
+			const float dy = dir * PY * DIST * (1.0f - e);
+			const SplashMatrix local = SplashAround(bands[i].cx, bands[i].cy,
+				SplashMul(SplashTranslate(dx, dy), SplashRotate(bands[i].angle)));
+			SplashSetMatrix(g, SplashMul(base, local), uiScale);
+			SolidBrush brush(SplashColor(bands[i].r, bands[i].g, bands[i].b, masterOpacity));
+			g.FillRectangle(&brush,
+				bands[i].cx - bands[i].length * 0.5f, bands[i].cy - bands[i].width * 0.5f,
+				bands[i].length, bands[i].width);
+		}
+		// 高光斜扫：一条 114° 的白色亮带从左扫到右。
+		{
+			const float p = SplashProgress(elapsed, 1640, 760);
+			if (p > 0.0f && p < 1.0f) {
+				const float e = SplashBezier(0.3f, 0.1f, 0.3f, 1.0f, p);
+				const float sheenSize = 232.0f * 1.6f;
+				const float tx = -1.25f * sheenSize + 2.5f * sheenSize * e;
+				const float x0 = 12.0f - 232.0f * 0.3f + tx;
+				const float y0 = 12.0f - 232.0f * 0.3f;
+				SplashSetMatrix(g, base, uiScale);
+				LinearGradientBrush sheen(RectF(x0, y0, sheenSize, sheenSize),
+					Color(0, 255, 255, 255), Color(0, 255, 255, 255), 24.0f, FALSE);
+				Color stops[5] = {
+					SplashColor(255, 255, 255, 0.0f),
+					SplashColor(255, 255, 255, 0.0f),
+					SplashColor(255, 255, 255, 0.62f * masterOpacity),
+					SplashColor(255, 255, 255, 0.0f),
+					SplashColor(255, 255, 255, 0.0f),
+				};
+				REAL positions[5] = { 0.0f, 0.41f, 0.5f, 0.59f, 1.0f };
+				sheen.SetInterpolationColors(stops, positions, 5);
+				g.FillRectangle(&sheen, x0, y0, sheenSize, sheenSize);
+			}
+		}
+		g.Restore(clipState);
+	}
+
+	// 3. 橙花从上方弹出，带一点回弹
+	{
+		const float p = SplashProgress(elapsed, 1120, 700);
+		float ty = -72.0f, rotation = -30.0f, scale = 0.36f, opacity = 0.0f;
+		if (p > 0.0f) {
+			if (p <= 0.62f) {
+				const float e = SplashBezier(0.2f, 0.9f, 0.3f, 1.0f, p / 0.62f);
+				ty = -72.0f + (3.0f + 72.0f) * e;
+				rotation = -30.0f + 34.0f * e;
+				scale = 0.36f + (1.04f - 0.36f) * e;
+				opacity = e;
+			} else {
+				const float e = SplashEaseOut((p - 0.62f) / 0.38f);
+				ty = 3.0f * (1.0f - e);
+				rotation = 4.0f * (1.0f - e);
+				scale = 1.04f + (1.0f - 1.04f) * e;
+				opacity = 1.0f;
+			}
+		}
+		const SplashMatrix local = SplashAround(128.0f, 128.0f,
+			SplashMul(SplashTranslate(0.0f, ty), SplashMul(SplashRotate(rotation), SplashScale(scale))));
+		SplashDrawSprite(g, assets.flower.get(), SplashMul(base, local), opacity * masterOpacity, uiScale);
+	}
+
+	// 4. 手型从下方滑入，落到指花的位置
+	{
+		const float p = SplashProgress(elapsed, 1320, 720);
+		float ty = 92.0f, scale = 0.86f, opacity = 0.0f;
+		if (p > 0.0f) {
+			if (p <= 0.66f) {
+				const float e = SplashBezier(0.16f, 0.86f, 0.24f, 1.0f, p / 0.66f);
+				ty = 92.0f + (-5.0f - 92.0f) * e;
+				scale = 0.86f + (1.025f - 0.86f) * e;
+				opacity = e;
+			} else {
+				const float e = SplashEaseOut((p - 0.66f) / 0.34f);
+				ty = -5.0f + 5.0f * e;
+				scale = 1.025f + (1.0f - 1.025f) * e;
+				opacity = 1.0f;
+			}
+		}
+		const SplashMatrix local = SplashAround(128.0f, 128.0f,
+			SplashMul(SplashTranslate(0.0f, ty), SplashScale(scale)));
+		SplashDrawSprite(g, assets.hand.get(), SplashMul(base, local), opacity * masterOpacity, uiScale);
+	}
+
+	// 收尾轮廓环：从图标边缘向外扩散淡出
+	{
+		const float p = SplashProgress(elapsed, 2040, 640);
+		if (p > 0.0f && p < 1.0f) {
+			const float e = SplashBezier(0.2f, 0.7f, 0.3f, 1.0f, p);
+			const float scale = 0.94f + 0.4f * e;
+			const float opacity = 0.75f * (1.0f - e) * masterOpacity;
+			const SplashMatrix local = SplashAround(128.0f, 128.0f, SplashScale(scale));
+			SplashSetMatrix(g, SplashMul(base, local), uiScale);
+			Pen pen(SplashColor(255, 255, 255, opacity), 3.0f);
+			GraphicsPath ripple;
+			BuildRoundPath(ripple, RectF(1.5f, 1.5f, 253.0f, 253.0f), 76.5f);
+			g.DrawPath(&pen, &ripple);
+		}
+	}
+
+	// 右侧品牌列：标题 → 标语 → 开发者（头像 + 名称）
+	{
+		const float titleP = SplashProgress(elapsed, 1860, 520);
+		const float titleE = SplashBezier(0.2f, 0.8f, 0.2f, 1.0f, titleP);
+		SplashText(g, L"Dzjs Trainer", colX, titleY + (1.0f - titleE) * 14.0f, brandWidth + 60.0f,
+			titleBoxHeight + 10.0f, titleSize, FontStyleBold, 238, 248, 245,
+			titleE * masterOpacity, uiScale);
+
+		const float tagP = SplashProgress(elapsed, 1940, 520);
+		const float tagE = SplashBezier(0.2f, 0.8f, 0.2f, 1.0f, tagP);
+		SplashText(g, L"开源最强的反电子教室软件", colX, taglineY + (1.0f - tagE) * 14.0f,
+			brandWidth + 60.0f, taglineBoxHeight + 8.0f, taglineSize, FontStyleRegular, 158, 198, 190,
+			tagE * masterOpacity, uiScale);
+
+		const float devP = SplashProgress(elapsed, 2040, 520);
+		const float devE = SplashBezier(0.2f, 0.8f, 0.2f, 1.0f, devP);
+		const float devRise = (1.0f - devE) * 14.0f;
+		const float devOpacity = devE * masterOpacity;
+		if (assets.avatar && devOpacity > 0.002f) {
+			SplashSetMatrix(g, SplashTranslate(colX, devY + devRise), uiScale);
+			ColorMatrix colorMatrix;
+			memset(&colorMatrix, 0, sizeof(colorMatrix));
+			colorMatrix.m[0][0] = 1.0f;
+			colorMatrix.m[1][1] = 1.0f;
+			colorMatrix.m[2][2] = 1.0f;
+			colorMatrix.m[3][3] = devOpacity;
+			colorMatrix.m[4][4] = 1.0f;
+			ImageAttributes attributes;
+			attributes.SetColorMatrix(&colorMatrix);
+			const REAL avatarSource = static_cast<REAL>(assets.avatar->GetWidth());
+			g.DrawImage(assets.avatar.get(), RectF(0, 0, avatarSize, avatarSize),
+				0, 0, avatarSource, avatarSource, UnitPixel, &attributes);
+			SplashSetIdentity(g, uiScale);
+			Pen ring(SplashColor(255, 255, 255, 0.26f * devOpacity), 1.5f);
+			g.DrawEllipse(&ring, colX + 0.75f, devY + devRise + 0.75f,
+				avatarSize - 1.5f, avatarSize - 1.5f);
+		}
+		const float devTextX = colX + avatarSize + 14.0f;
+		SplashText(g, L"云散皆星河", devTextX, devY + 7.0f + devRise, 240.0f, 26.0f,
+			17.0f, FontStyleBold, 238, 248, 245, devOpacity, uiScale);
+		SplashText(g, L"GitHub · yunsjxh", devTextX, devY + 31.0f + devRise, 240.0f, 20.0f,
+			12.5f, FontStyleRegular, 130, 164, 157, devOpacity, uiScale);
+	}
+
+	// 跳过提示
+	{
+		const float hintP = SplashProgress(elapsed, 650, 420);
+		SplashText(g, L"点击或按任意键跳过", width - 236.0f, height - 34.0f, 210.0f, 20.0f,
+			11.0f, FontStyleRegular, 130, 164, 157, hintP * 0.55f * masterOpacity, uiScale,
+			StringAlignmentFar);
+	}
+	g.ResetTransform();
+}
+
 void MainWindow::Paint()
 {
 	static LARGE_INTEGER frequency{};
@@ -4429,46 +4918,71 @@ void MainWindow::Paint()
 	const int width = ToLogical(pixelWidth);
 	const int height = ToLogical(pixelHeight);
 
-	PaintNavigation(g, height);
-	PaintHeader(g, width);
-	const double easedMotion = 1.0 - pow(1.0 - pageMotion, 4.0);
-	const int offset = static_cast<int>((1.0 - easedMotion) * 22.0);
-	switch (page) {
-	case Page::Overview: PaintOverview(g, width, height, offset); break;
-	case Page::Protection: PaintProtection(g, width, height, offset); break;
-	case Page::Replacement: PaintProtection(g, width, height, offset); break;
-	case Page::Advanced: PaintAdvanced(g, width, height, offset); break;
-	case Page::Network: PaintNetwork(g, width, height, offset); break;
-	case Page::Repair: PaintRepair(g, width, height, offset); break;
-	case Page::DriverMgr: PaintDrivers(g, width, height, offset); break;
-	case Page::Logs: PaintLogs(g, width, height, offset); break;
-	case Page::About: PaintAbout(g, width, height, offset); break;
-	case Page::Community: PaintCommunity(g, width, height, offset); break;
-	case Page::Sponsors: PaintSponsors(g, width, height, offset); break;
-	case Page::Chat: PaintChat(g, width, height, offset); break;
-	case Page::Market: PaintMarket(g, width, height, offset); break;
-	case Page::Notice: PaintNotice(g, width, height, offset); break;
-	case Page::Injection: PaintInjection(g, width, height, offset); break;
-	}
-	// 键盘焦点环。只在 Tab 导航时出现，鼠标点击会清掉。
-	// 更新弹窗有自己的一套焦点环（画在卡片里），这里跳过，免得环被卡片盖住。
-	if (focusTarget >= 0 && !ModalDialogVisible()) {
-		RECT focusRect{};
-		if (TargetRect(focusTarget, &focusRect)) {
-			const RectF ring(static_cast<REAL>(focusRect.left) - 3.0f, static_cast<REAL>(focusRect.top) - 3.0f,
-				static_cast<REAL>(focusRect.right - focusRect.left) + 6.0f,
-				static_cast<REAL>(focusRect.bottom - focusRect.top) + 6.0f);
-			const float ringRadius = (std::min)(ring.Height / 2.0f, 20.0f);
-			StrokeRound(g, ring, ringRadius, C(darkMode, 0, 107, 95, 130, 213, 199), 2.0f);
+	bool splashThisFrame = false;
+	double splashElapsed = 0.0;
+	if (launchSplashActive) {
+		splashElapsed = static_cast<double>(GetTickCount64() - launchSplashStart);
+		if (splashElapsed >= static_cast<double>(kLaunchSplashTotalMs)) {
+			launchSplashActive = false;
+		} else {
+			splashThisFrame = true;
 		}
 	}
-	PaintToast(g, width, height);
-	// 弹窗画在最后：提示条、页面内容、焦点环都得在它下面。
-	PaintUpdateDialog(g, width, height);
-	PaintProtectDialog(g, width, height);
-	PaintFeedbackDialog(g, width, height);
-	PaintProcessPicker(g, width, height);
-	PaintMarketDialog(g, width, height);
+	// 启动动画占满整窗时不先画主界面；只有最后淡出那几百毫秒才把主界面垫在
+	// 下面，动画淡完直接露出正常页面。
+	const bool splashOnly = splashThisFrame &&
+		splashElapsed < static_cast<double>(kLaunchSplashTotalMs - kLaunchSplashFadeMs);
+	if (!splashOnly) {
+		PaintNavigation(g, height);
+		PaintHeader(g, width);
+		const double easedMotion = 1.0 - pow(1.0 - pageMotion, 4.0);
+		const int offset = static_cast<int>((1.0 - easedMotion) * 22.0);
+		switch (page) {
+		case Page::Overview: PaintOverview(g, width, height, offset); break;
+		case Page::Protection: PaintProtection(g, width, height, offset); break;
+		case Page::Replacement: PaintProtection(g, width, height, offset); break;
+		case Page::Advanced: PaintAdvanced(g, width, height, offset); break;
+		case Page::Network: PaintNetwork(g, width, height, offset); break;
+		case Page::Repair: PaintRepair(g, width, height, offset); break;
+		case Page::DriverMgr: PaintDrivers(g, width, height, offset); break;
+		case Page::Logs: PaintLogs(g, width, height, offset); break;
+		case Page::About: PaintAbout(g, width, height, offset); break;
+		case Page::Community: PaintCommunity(g, width, height, offset); break;
+		case Page::Sponsors: PaintSponsors(g, width, height, offset); break;
+		case Page::Chat: PaintChat(g, width, height, offset); break;
+		case Page::Market: PaintMarket(g, width, height, offset); break;
+		case Page::Notice: PaintNotice(g, width, height, offset); break;
+		case Page::Injection: PaintInjection(g, width, height, offset); break;
+		}
+		// 键盘焦点环。只在 Tab 导航时出现，鼠标点击会清掉。
+		// 更新弹窗有自己的一套焦点环（画在卡片里），这里跳过，免得环被卡片盖住。
+		if (focusTarget >= 0 && !ModalDialogVisible()) {
+			RECT focusRect{};
+			if (TargetRect(focusTarget, &focusRect)) {
+				const RectF ring(static_cast<REAL>(focusRect.left) - 3.0f, static_cast<REAL>(focusRect.top) - 3.0f,
+					static_cast<REAL>(focusRect.right - focusRect.left) + 6.0f,
+					static_cast<REAL>(focusRect.bottom - focusRect.top) + 6.0f);
+				const float ringRadius = (std::min)(ring.Height / 2.0f, 20.0f);
+				StrokeRound(g, ring, ringRadius, C(darkMode, 0, 107, 95, 130, 213, 199), 2.0f);
+			}
+		}
+		PaintToast(g, width, height);
+		// 弹窗画在最后：提示条、页面内容、焦点环都得在它下面。
+		PaintUpdateDialog(g, width, height);
+		PaintProtectDialog(g, width, height);
+		PaintFeedbackDialog(g, width, height);
+		PaintProcessPicker(g, width, height);
+		PaintMarketDialog(g, width, height);
+	}
+	if (splashThisFrame) {
+		float master = 1.0f;
+		if (!splashOnly) {
+			const double fadeLeft = static_cast<double>(kLaunchSplashTotalMs) - splashElapsed;
+			master = static_cast<float>(fadeLeft / static_cast<double>(kLaunchSplashFadeMs));
+			master = (std::max)(0.0f, (std::min)(1.0f, master));
+		}
+		PaintLaunchSplash(g, width, height, master);
+	}
 	// 直接 BitBlt 到窗口 DC：比 Graphics::DrawImage 快约 45 倍。
 	// BeginPaint 拿到的 DC 已经按更新区裁剪，被子控件挡住的部分不会覆盖。
 	BitBlt(dc, 0, 0, pixelWidth, pixelHeight, backBufferDc, 0, 0, SRCCOPY);
@@ -12788,6 +13302,23 @@ void MainWindow::EnsureAnimationTimer()
 	animationTimerRunning = SetTimer(_hWnd, TIMER_ANIMATION, 16, nullptr) != 0;
 }
 
+void MainWindow::StartLaunchSplash()
+{
+	if (!_hWnd || launchSplashActive) return;
+	if (!IsWindowVisible(_hWnd) || IsIconic(_hWnd)) return;
+	launchSplashStart = GetTickCount64();
+	launchSplashActive = true;
+	EnsureAnimationTimer();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::FinishLaunchSplash()
+{
+	if (!launchSplashActive) return;
+	launchSplashActive = false;
+	if (_hWnd) InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
 void MainWindow::OnWmTimer(WPARAM timer)
 {
 	if (timer == TIMER_TOPMOST_KEEP) {
@@ -12830,6 +13361,12 @@ void MainWindow::OnWmTimer(WPARAM timer)
 		lastAnimationTick = now;
 		const double dt = (std::max)(0.001, (std::min)(0.05, delta));
 		bool needsPaint = false;
+
+		// 启动动画在跑：每帧都要重画，时间到后交还给主界面。
+		if (launchSplashActive) {
+			if (now - launchSplashStart >= kLaunchSplashTotalMs) launchSplashActive = false;
+			needsPaint = true;
+		}
 
 		auto approach = [dt](float& value, float target, double timeConstant) {
 			const float k = static_cast<float>(1.0 - std::exp(-dt / timeConstant));

@@ -440,6 +440,12 @@ private:
 	bool RegisterWindowClass();
 	bool Initialize();
 	void Paint();
+	void PaintLaunchSplash(Gdiplus::Graphics& g, int width, int height, float masterOpacity);
+	void StartLaunchSplash();
+	void FinishLaunchSplash();
+	// 启动动画：主窗口首次显示时在窗口里播放一遍（约 3.3 秒，可点击或按键跳过）。
+	bool launchSplashActive = false;
+	ULONGLONG launchSplashStart = 0;
 	void PaintOverview(Gdiplus::Graphics& g, int width, int height, int offsetY);
 	void PaintProtection(Gdiplus::Graphics& g, int width, int height, int offsetY);
 	void PaintLogs(Gdiplus::Graphics& g, int width, int height, int offsetY);
