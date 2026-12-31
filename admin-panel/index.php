@@ -76,6 +76,9 @@ function ic(string $name, int $size = 16, string $class = ''): string
         'shield' => '<path d="M12 3 5 6v5.5c0 4.2 2.8 7.6 7 9.5 4.2-1.9 7-5.3 7-9.5V6z"/><path d="m9 12 2.1 2.1L15 10.3"/>',
         'folder' => '<path d="M3 7.5a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
         'image' => '<rect x="3" y="4" width="18" height="16" rx="2.2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m21 15-5-5-9 9"/>',
+        'megaphone' => '<path d="m3 11 18-5v12L3 13z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>',
+        'pin' => '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
+        'pencil' => '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>',
     ];
     $paths = $icons[$name] ?? '';
     $cls = 'ic' . ($class !== '' ? ' ' . $class : '');
@@ -316,6 +319,24 @@ if ($action !== '') {
             $result = admin_market_delete((string)($_POST['id'] ?? ''));
             $back = 'market';
             break;
+        case 'notice_save':
+            $noticeId = (string)($_POST['id'] ?? '');
+            $result = $noticeId !== ''
+                ? admin_notice_update($noticeId, (string)($_POST['title'] ?? ''), (string)($_POST['body'] ?? ''),
+                    !empty($_POST['pinned']), !empty($_POST['visible']))
+                : admin_notice_create((string)($_POST['title'] ?? ''), (string)($_POST['body'] ?? ''),
+                    !empty($_POST['pinned']), !empty($_POST['visible']));
+            $back = 'notice';
+            break;
+        case 'notice_flag':
+            $result = admin_notice_set_flag((string)($_POST['id'] ?? ''), (string)($_POST['field'] ?? ''),
+                (string)($_POST['value'] ?? '') === '1');
+            $back = 'notice';
+            break;
+        case 'notice_delete':
+            $result = admin_notice_delete((string)($_POST['id'] ?? ''));
+            $back = 'notice';
+            break;
         case 'user_delete':
             $result = admin_chat_delete_user((string)($_POST['name'] ?? ''));
             $back = 'users';
@@ -357,7 +378,7 @@ if ($action !== '') {
 $logged = logged_in();
 $tab = (string)($_GET['tab'] ?? 'overview');
 if (!$logged) $tab = 'login';
-if (!in_array($tab, ['overview', 'market', 'users', 'messages', 'files', 'reviews', 'system'], true)) $tab = 'overview';
+if (!in_array($tab, ['overview', 'notice', 'market', 'users', 'messages', 'files', 'reviews', 'system'], true)) $tab = 'overview';
 
 $flashMessage = $_SESSION['admin_flash'] ?? null;
 unset($_SESSION['admin_flash']);
@@ -378,6 +399,8 @@ $chatFiles = [];
 $chatFileRefs = [];
 $reviews = [];
 $appNames = [];
+$notices = [];
+$editingNotice = null;
 $manifest = ['version' => '', 'notes' => '', 'url' => '', 'sha256' => ''];
 
 if ($logged) {
@@ -410,6 +433,11 @@ if ($logged) {
     usort($reviews, static function (array $a, array $b): int {
         return (int)($b['t'] ?? 0) - (int)($a['t'] ?? 0);
     });
+    $notices = admin_notices();
+    if ($tab === 'notice') {
+        $editId = trim((string)($_GET['edit'] ?? ''));
+        if ($editId !== '') $editingNotice = admin_notice_find($editId);
+    }
     $manifestRaw = @file_get_contents($updatesDir . '/manifest.json');
     $decoded = is_string($manifestRaw) ? json_decode($manifestRaw, true) : null;
     if (is_array($decoded)) {
@@ -425,8 +453,10 @@ foreach ($chatFiles as $row) {
     $fileStats['bytes'] += (int)($row['_diskSize'] ?? 0);
 }
 
+// 导航顺序：概览 → 公告 → 应用审核 → 用户 → 聊天消息 → 聊天文件 → 评分反馈 → 系统
 $navItems = [
     'overview' => '概览',
+    'notice' => '公告',
     'market' => '应用审核',
     'users' => '用户',
     'messages' => '聊天消息',
@@ -436,6 +466,7 @@ $navItems = [
 ];
 $navIcons = [
     'overview' => 'overview',
+    'notice' => 'megaphone',
     'market' => 'package',
     'users' => 'users',
     'messages' => 'message',
@@ -592,6 +623,17 @@ input[type=search]::-webkit-search-cancel-button,input[type=search]::-webkit-sea
 .pw-toggle.on .ic-on{display:none}
 .pw-toggle.on .ic-off{display:block}
 .note-input{min-width:240px;flex:1 1 240px}
+textarea.input{height:auto;min-height:132px;padding:10px 12px;line-height:1.7;resize:vertical;width:100%}
+.form-stack{display:flex;flex-direction:column;gap:14px}
+.switch-row{display:flex;gap:22px;flex-wrap:wrap;align-items:center}
+.switch{position:relative;display:inline-flex;align-items:center;gap:9px;cursor:pointer;user-select:none;font-size:13px;font-weight:700;color:var(--ink)}
+.switch input{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
+.switch-track{position:relative;width:40px;height:24px;border-radius:999px;background:var(--line-strong);border:1px solid var(--line);transition:background .18s,border-color .18s;flex:none}
+.switch-thumb{position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);transition:transform .18s}
+.switch input:checked + .switch-track{background:var(--accent);border-color:var(--accent)}
+.switch input:checked + .switch-track .switch-thumb{transform:translateX(16px)}
+.switch input:focus-visible + .switch-track{box-shadow:var(--ring)}
+html.dark .switch-thumb{background:#eaf4f1}
 .field-row{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
 .field-label{display:block;font-size:12px;font-weight:700;color:var(--muted);margin:0 0 6px}
 
@@ -672,6 +714,7 @@ td.num,th.num{text-align:right;white-space:nowrap;font-variant-numeric:tabular-n
 td.num{font-family:var(--mono);font-size:12px}
 td.nowrap,th.nowrap{white-space:nowrap}
 .msg-text{white-space:pre-wrap;word-break:break-word;max-width:560px}
+.notice-body{white-space:pre-wrap;word-break:break-word;font-size:13px;line-height:1.75;color:var(--ink);margin-top:2px}
 .attach{display:inline-flex;align-items:center;gap:6px;margin-top:4px;padding:3px 9px;border-radius:8px;background:var(--mint-soft);color:var(--accent-ink);font-size:12px;font-weight:600}
 .stars{display:inline-flex;align-items:center;gap:2px;color:var(--muted);vertical-align:middle}
 .stars .star{color:var(--line-strong);opacity:.9}
@@ -733,7 +776,7 @@ td.nowrap,th.nowrap{white-space:nowrap}
             <div><strong>极宇训练器</strong><small>Server Console</small></div>
         </div>
         <h1>登录后台</h1>
-        <p class="login-sub">聊天室 · 应用市场 · 评分反馈 · 用户管理</p>
+        <p class="login-sub">公告 · 聊天室 · 应用市场 · 评分反馈 · 用户管理</p>
         <?php if ($flashMessage): ?>
             <div class="notice <?= $flashMessage['ok'] ? 'ok' : 'error' ?>"><?= ic($flashMessage['ok'] ? 'check' : 'alert', 16) ?><span><?= h($flashMessage['text']) ?></span></div>
         <?php endif; ?>
@@ -802,6 +845,76 @@ td.nowrap,th.nowrap{white-space:nowrap}
             <dt>数据目录</dt><dd><code>update-server/chat</code> · <code>update-server/market</code></dd>
         </dl>
     </div>
+<?php endif; ?>
+
+<?php if ($tab === 'notice'): ?>
+    <?php $isEdit = $editingNotice !== null; ?>
+    <div class="section-head"><h2><?= $isEdit ? '修改公告' : '发布公告' ?></h2><?php if ($isEdit): ?><span class="hint">正在编辑：<?= h((string)$editingNotice['title']) ?></span><?php endif; ?></div>
+    <div class="panel">
+        <form method="post" class="form-stack">
+            <input type="hidden" name="action" value="notice_save"><?= csrf_field() ?>
+            <?php if ($isEdit): ?><input type="hidden" name="id" value="<?= h((string)$editingNotice['id']) ?>"><?php endif; ?>
+            <div>
+                <label class="field-label" for="notice-title">标题</label>
+                <input id="notice-title" class="input" name="title" maxlength="<?= NOTICE_TITLE_MAX ?>" required placeholder="公告标题（最多 <?= NOTICE_TITLE_MAX ?> 字）" value="<?= h($isEdit ? (string)$editingNotice['title'] : '') ?>" style="width:100%">
+            </div>
+            <div>
+                <label class="field-label" for="notice-body">正文</label>
+                <textarea id="notice-body" class="input" name="body" maxlength="<?= NOTICE_BODY_MAX ?>" rows="5" required placeholder="公告内容（保留换行，最多 <?= NOTICE_BODY_MAX ?> 字）"><?= h($isEdit ? (string)$editingNotice['body'] : '') ?></textarea>
+            </div>
+            <div class="switch-row">
+                <label class="switch"><input type="checkbox" name="pinned" value="1"<?= ($isEdit && !empty($editingNotice['pinned'])) ? ' checked' : '' ?>><span class="switch-track"><span class="switch-thumb"></span></span><?= ic('pin', 13) ?>置顶显示</label>
+                <label class="switch"><input type="checkbox" name="visible" value="1"<?= (!$isEdit || !empty($editingNotice['visible'])) ? ' checked' : '' ?>><span class="switch-track"><span class="switch-thumb"></span></span><?= ic('eye', 13) ?>客户端可见</label>
+            </div>
+            <div class="actions" style="margin-top:0">
+                <button class="btn primary" type="submit"><?= ic($isEdit ? 'check' : 'upload', 15) ?><?= $isEdit ? '保存修改' : '发布公告' ?></button>
+                <?php if ($isEdit): ?><a class="btn" href="?tab=notice">取消编辑</a><?php endif; ?>
+            </div>
+        </form>
+    </div>
+
+    <div class="section-head"><h2>已发布公告</h2><span class="count"><?= count($notices) ?></span><span class="hint">置顶优先，其余按发布时间倒序</span></div>
+    <?php if (!$notices): ?>
+        <div class="empty"><?= ic('megaphone', 26) ?><span>还没有公告，发布第一条吧。</span></div>
+    <?php else: ?>
+        <?php foreach ($notices as $row): ?>
+            <?php $nid = (string)$row['id']; ?>
+            <article class="card">
+                <div class="card-head">
+                    <span class="card-ico"><?= ic('megaphone', 19) ?></span>
+                    <h3 class="card-title"><?= h((string)$row['title']) ?></h3>
+                    <?php if (!empty($row['pinned'])): ?><span class="pill info"><?= ic('pin', 12) ?>置顶</span><?php endif; ?>
+                    <?php if (empty($row['visible'])): ?><span class="pill off"><?= ic('eye-off', 12) ?>已隐藏</span><?php endif; ?>
+                    <span class="spacer"></span>
+                    <span class="muted small"><?= h($nid) ?> · 发布于 <?= h(admin_fmt_time((int)$row['t'])) ?><?= ((int)$row['u'] > (int)$row['t']) ? ' · 修改于 ' . h(admin_fmt_time((int)$row['u'])) : '' ?></span>
+                </div>
+                <div class="notice-body"><?= h((string)$row['body']) ?></div>
+                <div class="actions">
+                    <a class="btn small" href="?tab=notice&amp;edit=<?= h($nid) ?>"><?= ic('pencil', 13) ?>编辑</a>
+                    <form method="post" class="inline">
+                        <input type="hidden" name="action" value="notice_flag"><?= csrf_field() ?>
+                        <input type="hidden" name="id" value="<?= h($nid) ?>">
+                        <input type="hidden" name="field" value="pinned">
+                        <input type="hidden" name="value" value="<?= empty($row['pinned']) ? '1' : '0' ?>">
+                        <button class="btn small" type="submit"><?= ic('pin', 13) ?><?= !empty($row['pinned']) ? '取消置顶' : '置顶' ?></button>
+                    </form>
+                    <form method="post" class="inline">
+                        <input type="hidden" name="action" value="notice_flag"><?= csrf_field() ?>
+                        <input type="hidden" name="id" value="<?= h($nid) ?>">
+                        <input type="hidden" name="field" value="visible">
+                        <input type="hidden" name="value" value="<?= !empty($row['visible']) ? '0' : '1' ?>">
+                        <button class="btn small" type="submit"><?= ic(!empty($row['visible']) ? 'eye-off' : 'eye', 13) ?><?= !empty($row['visible']) ? '隐藏' : '显示' ?></button>
+                    </form>
+                    <form method="post" class="inline" data-confirm="确定删除公告「<?= h((string)$row['title']) ?>」吗？不可恢复。">
+                        <input type="hidden" name="action" value="notice_delete"><?= csrf_field() ?>
+                        <input type="hidden" name="id" value="<?= h($nid) ?>">
+                        <button class="btn danger small" type="submit"><?= ic('trash', 13) ?>删除</button>
+                    </form>
+                </div>
+            </article>
+        <?php endforeach; ?>
+    <?php endif; ?>
+    <p class="muted small">公告由训练器「公告栏」页经加密接口 <code>/update-server/notice.php</code> 拉取；隐藏后客户端不再展示，可同时发布多条（最多 <?= NOTICE_MAX_COUNT ?> 条）。</p>
 <?php endif; ?>
 
 <?php if ($tab === 'market'): ?>
@@ -1236,6 +1349,7 @@ td.nowrap,th.nowrap{white-space:nowrap}
             <dt>聊天文件</dt><dd><code>update-server/chat/files.php</code> + <code>chat/files/</code>（<?= $fileStats['count'] ?> 个，14 天自动清理）</dd>
             <dt>应用上传</dt><dd><code>update-server/market/submissions.php</code>（待审 <?= $pendingUploadCount ?> · 更新 <?= $pendingUpdateCount ?> · 已上架 <?= count($approvedApps) ?> · 驳回 <?= count($rejectedApps) ?>）</dd>
             <dt>评分</dt><dd><code>update-server/market/reviews.php</code>（<?= count($reviews) ?> 条）</dd>
+            <dt>应用内公告</dt><dd><code>update-server/notice/notices.php</code>（<?= count($notices) ?> 条）</dd>
             <dt>管理员口令</dt><dd><code>update-server/admin-password.php</code></dd>
         </dl>
     </div>

@@ -275,6 +275,8 @@ constexpr UINT WM_CHAT_DONE = WM_APP + 55;
 constexpr UINT WM_MARKET_DONE = WM_APP + 56;
 constexpr UINT WM_MARKET_DOWNLOAD_DONE = WM_APP + 57;
 constexpr UINT WM_MARKET_DOWNLOAD_PROGRESS = WM_APP + 58;
+// 公告栏（purpose=notice）的加密 API 请求完成后交回 UI 线程。
+constexpr UINT WM_NOTICE_DONE = WM_APP + 59;
 
 // 聊天室 / 应用市场的后台请求上下文。线程只写自己的结构，PostMessage 把指针
 // 交回 UI 线程释放；PostMessage 失败（窗口已销毁）时由线程自己 delete。
@@ -291,6 +293,12 @@ struct MarketApiContext {
 	HWND window = nullptr;
 	int op = 0; // 0 = list，1 = upload
 	std::string request;
+	bool ok = false;
+	std::string response;
+	std::wstring error;
+};
+struct NoticeApiContext {
+	HWND window = nullptr;
 	bool ok = false;
 	std::string response;
 	std::wstring error;
@@ -428,6 +436,8 @@ constexpr int kMarketReviewFirst = 294;
 constexpr int kMarketReviewSubmit = 302;
 constexpr int kMarketReviewCancel = 303;
 constexpr int kMarketStarFirst = 304;
+// 公告栏的刷新按钮。hoverProgress 320 格，309 还没人用。
+constexpr int kNoticeRefresh = 309;
 // 赞助页地址。键盘回车和按钮点击都往这里跳，只留一份。
 constexpr wchar_t kSponsorSupportUrl[] = L"https://ifdian.net/a/yunsjxh";
 constexpr int kFeedbackDescEdit = 47001;
@@ -1025,7 +1035,7 @@ std::unique_ptr<PrivateFontCollection> materialIconCollection;
 std::unique_ptr<FontFamily> materialIconFamily;
 std::map<int, std::unique_ptr<Font>> materialIconFonts;
 std::unique_ptr<StringFormat> materialIconFormat;
-std::array<bool, 18> materialIconGlyphs{};
+std::array<bool, 19> materialIconGlyphs{};
 bool materialIconFontUsable = false;
 
 const wchar_t* MaterialIconGlyph(int icon);
@@ -1228,12 +1238,15 @@ void DrawNativeButton(const DRAWITEMSTRUCT* item, HFONT font, bool dark, COLORRE
 }
 
 // 顺序必须与 MainWindow.h 的 Page 枚举逐项对齐（导航用 static_cast<int>(page) 反查）。
-// 「使用帮助」页已删除，第 6 项由「进程注入」接替。
+// 前 9 项是功能页（工作区），后 6 项是社区与帮助：公告栏在最前，接着聊天室、应用市场，
+// 交流群/赞助者/关于软件收尾。
 const wchar_t* kNavLabels[] = {
-	L"状态总览", L"防护策略", L"替换画面", L"高级配置", L"进程注入", L"网络工具", L"系统修复", L"驱动管理", L"运行日志", L"关于软件", L"交流群", L"赞助者", L"聊天室", L"应用市场"
+	L"状态总览", L"防护策略", L"替换画面", L"高级配置", L"进程注入", L"网络工具", L"系统修复", L"驱动管理", L"运行日志",
+	L"公告栏", L"聊天室", L"应用市场", L"交流群", L"赞助者", L"关于软件"
 };
 const wchar_t* kPageTitles[] = {
-	L"状态总览", L"防护策略", L"替换画面", L"高级配置", L"进程注入", L"网络工具", L"系统修复", L"驱动管理", L"运行日志", L"关于 Dzjs Trainer", L"QQ 交流群", L"赞助者", L"聊天室", L"应用市场"
+	L"状态总览", L"防护策略", L"替换画面", L"高级配置", L"进程注入", L"网络工具", L"系统修复", L"驱动管理", L"运行日志",
+	L"公告栏", L"聊天室", L"应用市场", L"QQ 交流群", L"赞助者", L"关于 Dzjs Trainer"
 };
 // 侧栏项数。三处循环（布局、悬停命中、点击命中）原本各写一个 11，
 // 删页时漏改任何一处都会让最后一项点不动 —— 收成一个常量，由数组长度推出，
@@ -1334,6 +1347,7 @@ const wchar_t* MaterialIconGlyph(int icon)
 	case 16: return L"\uE322"; // memory（驱动管理）
 	case 17: return L"\uE0B7"; // chat_bubble（聊天室）
 	case 18: return L"\uE8D1"; // storefront（应用市场）
+	case 19: return L"\uE85A"; // announcement（公告栏）
 	default: return nullptr;
 	}
 }
@@ -1470,6 +1484,15 @@ void DrawIcon(Graphics& g, int icon, float x, float y, const Color& color, float
 		g.DrawLine(&pen, X(16), Y(7), X(16), Y(17));
 		g.DrawLine(&pen, X(4), Y(17), X(16), Y(17));
 		g.DrawRectangle(&pen, X(8), Y(10), 4 * s, 7 * s);
+		break;
+	case 19: // announcement（公告栏）：喇叭 + 声波
+		g.DrawLine(&pen, X(3), Y(8), X(6), Y(8));
+		{
+			PointF horn[] = { {X(6), Y(8)}, {X(16), Y(4)}, {X(16), Y(16)}, {X(6), Y(12)} };
+			g.DrawPolygon(&pen, horn, 4);
+		}
+		g.DrawLine(&pen, X(8), Y(12), X(10), Y(17));
+		g.DrawArc(&pen, X(11), Y(6), 5 * s, 8 * s, -50, 100);
 		break;
 	default: g.DrawEllipse(&pen, X(3), Y(3), 14 * s, 14 * s); break;
 	}
@@ -3831,6 +3854,10 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			self->ScrollMarket(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
 			return 0;
 		}
+		if (self->page == Page::Notice && PtInRect(&self->noticeViewportRect, point)) {
+			self->ScrollNotice(GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA);
+			return 0;
+		}
 		if (self->page == Page::Chat && PtInRect(&self->chatOnlineRect, point)) {
 			const int delta = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
 			const int total = static_cast<int>(self->chatUsers.size());
@@ -4279,6 +4306,14 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		}
 		return 0;
 	}
+	case WM_NOTICE_DONE: {
+		NoticeApiContext* context = reinterpret_cast<NoticeApiContext*>(lParam);
+		if (context) {
+			self->FinishNoticeFetch(context->ok, context->response, context->error);
+			delete context;
+		}
+		return 0;
+	}
 	case WM_MY_SHUTDOWN_BLOCKED: {
 		const bool logoff = wParam != 0;
 		if (self->currentLogger) {
@@ -4412,6 +4447,7 @@ void MainWindow::Paint()
 	case Page::Sponsors: PaintSponsors(g, width, height, offset); break;
 	case Page::Chat: PaintChat(g, width, height, offset); break;
 	case Page::Market: PaintMarket(g, width, height, offset); break;
+	case Page::Notice: PaintNotice(g, width, height, offset); break;
 	case Page::Injection: PaintInjection(g, width, height, offset); break;
 	}
 	// 键盘焦点环。只在 Tab 导航时出现，鼠标点击会清掉。
@@ -4512,18 +4548,28 @@ void MainWindow::PaintNavigation(Graphics& g, int height)
 	}
 	Text(g, L"Dzjs Trainer", 76, 21, 128, 24, 15, FontStyleBold, C(d, 26, 29, 28, 226, 232, 229));
 	Text(g, L"\u8bbe\u5907\u9632\u62a4\u4e2d\u5fc3", 76, 44, 128, 18, 11, FontStyleRegular, C(d, 67, 72, 70, 191, 200, 196));
-	Text(g, L"\u5de5\u4f5c\u533a", 24, 94, 150, 18, 11, FontStyleBold, C(d, 91, 97, 94, 164, 174, 169));
 
-	// 11 项按 45px 步进会一直排到左下角那张状态卡上，所以步进和条目高度
-	// 都跟着窗口高度收：760 高的默认窗口里是 41.5 / 38.5，刚好留出 30px。
-	const float step = (std::min)(45.0f,
-		(static_cast<float>(height) - 220.0f) / static_cast<float>(kNavCount));
-	const float itemH = (std::min)(40.0f, step - 3.0f);
-	const int navIcons[] = { 0, 1, 5, 6, 6, 0, 3, 16, 15, 6, 14, 13, 17, 18 };
+	// 15 项分两组：前 9 项功能页，后 6 项社区与帮助，中间留分组标题的位置。
+	// 步进跟着窗口高度收，760 高时约 33 / 31，最后一项仍停在左下角状态卡上面。
+	constexpr int kNavGroup2Start = 9;
+	constexpr float kNavGroupGap = 32.0f;
+	const float step = (std::min)(42.0f,
+		(static_cast<float>(height) - 240.0f - kNavGroupGap) / static_cast<float>(kNavCount));
+	const float itemH = (std::min)(38.0f, step - 2.0f);
+	auto navY = [step](float index) -> float {
+		if (index < static_cast<float>(kNavGroup2Start)) return 110.0f + index * step;
+		return 110.0f + static_cast<float>(kNavGroup2Start) * step + kNavGroupGap +
+			(index - static_cast<float>(kNavGroup2Start)) * step;
+	};
+	const Color groupColor = C(d, 91, 97, 94, 164, 174, 169);
+	Text(g, L"\u5de5\u4f5c\u533a", 24, 94, 150, 18, 11, FontStyleBold, groupColor);
+	Text(g, L"\u793e\u533a", 24, navY(static_cast<float>(kNavGroup2Start)) - 22.0f, 150, 18, 11,
+		FontStyleBold, groupColor);
+	const int navIcons[] = { 0, 1, 5, 6, 6, 0, 3, 16, 15, 19, 17, 18, 14, 13, 6 };
 	static_assert(sizeof(navIcons) / sizeof(navIcons[0]) == sizeof(kNavLabels) / sizeof(kNavLabels[0]),
 		"navIcons and kNavLabels must have the same length");
 	for (int i = 0; i < kNavCount; ++i) {
-		const float y = 110.0f + i * step;
+		const float y = navY(static_cast<float>(i));
 		navRects[i] = { 12, static_cast<LONG>(y), 208, static_cast<LONG>(y + itemH) };
 		const bool active = static_cast<int>(page) == i;
 		if (!active && hoverProgress[i] > 0.002f) {
@@ -4536,11 +4582,11 @@ void MainWindow::PaintNavigation(Graphics& g, int height)
 	}
 	{
 		// 选中胶囊按浮点位置绘制，翻页时从上一项滑到下一项，不是瞬间跳。
-		const float pillY = 110.0f + navIndicator * step;
+		const float pillY = navY(navIndicator);
 		FillRound(g, RectF(12, pillY, 196, itemH), itemH * 0.5f, C(d, 183, 232, 222, 42, 79, 72));
 	}
 	for (int i = 0; i < kNavCount; ++i) {
-		const float y = 110.0f + i * step;
+		const float y = navY(static_cast<float>(i));
 		const bool active = static_cast<int>(page) == i;
 		const Color navColor = active ? C(d, 0, 81, 72, 156, 240, 225) : C(d, 58, 64, 61, 197, 207, 202);
 		DrawIcon(g, navIcons[i], 30, y + (itemH - 18.0f) * 0.5f, navColor, 18);
@@ -9360,6 +9406,10 @@ int MainWindow::HitTargetAt(POINT point)
 		const int marketTarget = HitMarketPageAt(point);
 		if (marketTarget >= 0) target = marketTarget;
 	}
+	if (page == Page::Notice) {
+		const int noticeTarget = HitNoticePageAt(point);
+		if (noticeTarget >= 0) target = noticeTarget;
+	}
 	if ((page == Page::Protection || page == Page::Replacement) && Hit(temporaryVideoPreviewRect, point)) target = 85;
 	return target;
 }
@@ -9383,7 +9433,7 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case kFeedbackSubmit: found = feedbackSubmitRect; break;
 	case 0: case 1: case 2: case 3: case 4:
 	case 5: case 6: case 7: case 8: case 9: case 10:
-	case 11: case 12: case 13:
+	case 11: case 12: case 13: case 14:
 		found = navRects[target];
 		break;
 	case kOverviewActionFirst: case 141: case 142: case 143: case 144:
@@ -9474,6 +9524,7 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case kMarketDeleteFirst + 6: case kMarketDeleteFirst + 7:
 		found = marketDeleteRects[target - kMarketDeleteFirst];
 		break;
+	case kNoticeRefresh: found = noticeRefreshRect; break;
 	case kCommunityJoin: found = communityJoinRect; break;
 	case kCommunitySite: found = communitySiteRect; break;
 	case kCommunityRetry: found = communityRetryRect; break;
@@ -9634,6 +9685,9 @@ std::vector<int> MainWindow::FocusableTargets() const
 		for (int slot = 0; slot < dmForceRowCount && slot < kDriverMaxRows; ++slot) {
 			push(kDriverForceFirst + slot);
 		}
+		break;
+	case Page::Notice:
+		push(kNoticeRefresh);
 		break;
 	case Page::Sponsors:
 		push(kSponsorSupport); push(kSponsorRefresh);
@@ -9830,6 +9884,9 @@ void MainWindow::HandleClick(POINT point)
 			else OpenProcessPicker(i == 1);
 			return;
 		}
+	}
+	if (page == Page::Notice) {
+		if (HitNoticePageAt(point) == kNoticeRefresh) StartNoticeFetch(true);
 	}
 	if (page == Page::Sponsors) {
 		const int target = HitSponsorsPageAt(point);
@@ -10600,6 +10657,7 @@ void MainWindow::SelectPage(Page target)
 	page = target;
 	// 赞助者页每次进来都取一次名单：不做本地缓存，看到的就是服务器当前值。
 	if (target == Page::Sponsors) OpenSponsorsPage();
+	if (target == Page::Notice) EnterNoticePage();
 	if (target == Page::Chat) EnterChatPage();
 	if (target == Page::Market) EnterMarketPage();
 	// 交流群页：日志只在进页面时取一次，已有结果就不重复请求。
@@ -14099,6 +14157,23 @@ DWORD WINAPI MarketApiThread(LPVOID parameter)
 	return 0;
 }
 
+DWORD WINAPI NoticeApiThread(LPVOID parameter)
+{
+	NoticeApiContext* context = static_cast<NoticeApiContext*>(parameter);
+	if (!context) return 0;
+	RevertToSelf();
+	std::vector<char> buffer(262144, 0);
+	wchar_t error[256] = {};
+	context->ok = JUpdater_ApiCallUtf8(L"notice", "{\"op\":\"list\"}",
+		buffer.data(), buffer.size(), error, _countof(error)) != FALSE;
+	if (context->ok) context->response.assign(buffer.data());
+	else context->error = error;
+	if (!PostMessageW(context->window, WM_NOTICE_DONE, 0, reinterpret_cast<LPARAM>(context))) {
+		delete context;
+	}
+	return 0;
+}
+
 // ---------------------------------------------------------------- 市场下载/解压
 
 bool EnsureDirectoryTree(const std::wstring& path)
@@ -14286,6 +14361,237 @@ DWORD WINAPI MarketDownloadThread(LPVOID parameter)
 }
 
 } // namespace
+
+// ---------------------------------------------------------------- 公告栏实现
+
+void MainWindow::EnterNoticePage()
+{
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	// 进来先取一次：没缓存就拉；已有缓存时 StartNoticeFetch 会直接返回，不反复打扰服务器。
+	StartNoticeFetch(false);
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::StartNoticeFetch(bool userInitiated)
+{
+	if (noticeLoading) return;
+	if (!userInitiated && !notices.empty()) return;
+	noticeLoading = true;
+	noticeLoadFailed = false;
+	noticeStatus.clear();
+	auto* context = new (std::nothrow) NoticeApiContext();
+	if (!context) {
+		noticeLoading = false;
+		noticeLoadFailed = true;
+		noticeStatus = L"内存不足，没能发起获取";
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	context->window = _hWnd;
+	HANDLE thread = CreateThread(nullptr, 0, NoticeApiThread, context, 0, nullptr);
+	if (thread) {
+		CloseHandle(thread);
+	}
+	else {
+		delete context;
+		noticeLoading = false;
+		noticeLoadFailed = true;
+		noticeStatus = L"无法创建网络线程";
+	}
+	if (currentLogger) currentLogger->LogInfo(L"公告栏：开始获取公告（%s）", userInitiated ? L"手动" : L"进入页面");
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::FinishNoticeFetch(bool ok, const std::string& body, const std::wstring& error)
+{
+	noticeLoading = false;
+	JsonValue root;
+	const bool parsed = ok && ParseJsonUtf8(body, root);
+	if (!parsed || !root.Bool(L"ok", false)) {
+		const std::wstring apiError = parsed ? root.Str(L"error") : std::wstring();
+		noticeLoadFailed = true;
+		if (!apiError.empty()) noticeStatus = apiError;
+		else if (!ok) noticeStatus = L"连不上服务器：" + (error.empty() ? std::wstring(L"网络错误") : error);
+		else noticeStatus = L"服务器返回了无法解析的内容";
+		if (currentLogger) currentLogger->LogWarn(L"公告栏：获取公告失败 —— %s", noticeStatus.c_str());
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	noticeLoadFailed = false;
+	noticeStatus.clear();
+	std::vector<NoticeItem> fresh;
+	const JsonValue* list = root.Find(L"notices");
+	if (list && list->type == JsonValue::Type::Array) {
+		for (const JsonValue& item : list->array) {
+			if (item.type != JsonValue::Type::Object) continue;
+			NoticeItem notice;
+			notice.id = item.Str(L"id");
+			notice.title = item.Str(L"title");
+			notice.body = item.Str(L"body");
+			if (notice.title.empty() && notice.body.empty()) continue;
+			notice.pinned = item.Bool(L"pinned", false);
+			const long long stamp = item.Int(L"t", 0);
+			if (stamp > 0) {
+				time_t value = static_cast<time_t>(stamp);
+				struct tm local{};
+				if (localtime_s(&local, &value) == 0) {
+					wchar_t buffer[40] = {};
+					swprintf_s(buffer, L"%04d-%02d-%02d %02d:%02d",
+						local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+						local.tm_hour, local.tm_min);
+					notice.when = buffer;
+				}
+			}
+			fresh.push_back(std::move(notice));
+		}
+	}
+	notices = std::move(fresh);
+	noticeScroll = 0;
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+int MainWindow::HitNoticePageAt(POINT point) const
+{
+	if (page != Page::Notice) return -1;
+	if (Hit(noticeRefreshRect, point)) return kNoticeRefresh;
+	return -1;
+}
+
+void MainWindow::ScrollNotice(int notches)
+{
+	if (notices.empty()) return;
+	const int viewH = static_cast<int>(noticeViewportRect.bottom - noticeViewportRect.top);
+	const int maxScroll = (std::max)(0, static_cast<int>(noticeContentHeight) - (std::max)(0, viewH));
+	noticeScroll -= notches * 66;
+	if (noticeScroll < 0) noticeScroll = 0;
+	if (noticeScroll > maxScroll) noticeScroll = maxScroll;
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::PaintNotice(Graphics& g, int width, int height, int offsetY)
+{
+	const float x = 248.0f;
+	const float y = 94.0f + offsetY;
+	const float w = static_cast<float>(width - 276);
+	const bool d = darkMode;
+	const Color titleColor = C(d, 30, 36, 33, 225, 233, 229);
+	const Color bodyColor = C(d, 81, 91, 86, 171, 183, 177);
+	const Color mutedColor = C(d, 116, 125, 120, 146, 158, 152);
+	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
+	const Color errorColor = C(d, 155, 45, 36, 244, 178, 165);
+	const Color surface = C(d, 255, 255, 255, 33, 40, 37);
+
+	noticeRefreshRect = {};
+	noticeViewportRect = {};
+
+	const float headH = 76.0f;
+	SoftShadow(g, RectF(x, y, w, headH), 12, d);
+	FillRound(g, RectF(x, y, w, headH), 12, surface);
+	DrawIcon(g, 19, x + 24, y + 22, primary, 28);
+	Text(g, L"公告栏", x + 66, y + 12, 200, 26, 16, FontStyleBold, titleColor);
+	std::wstring headLine;
+	if (!noticeStatus.empty()) headLine = noticeStatus;
+	else if (!notices.empty()) headLine = L"共 " + std::to_wstring(notices.size()) + L" 条公告 · 置顶优先";
+	else headLine = L"来自服务器的应用内公告";
+	TextSingleLine(g, headLine.c_str(), x + 66, y + 42, w - 66.0f - 132.0f, 18, 10,
+		(!noticeStatus.empty() && noticeLoadFailed) ? FontStyleBold : FontStyleRegular,
+		(!noticeStatus.empty() && noticeLoadFailed) ? errorColor : mutedColor);
+	noticeRefreshRect = ToRect(RectF(x + w - 116, y + 20, 96, 36));
+	PaintButton(g, RectF(x + w - 116, y + 20, 96, 36),
+		noticeLoading ? L"刷新中…" : L"刷新", kNoticeRefresh, ButtonStyle::Tonal, 18, -1, !noticeLoading);
+
+	const float top = y + headH + 12.0f;
+	const float bottom = static_cast<float>(height) - 20.0f;
+	const float viewH = bottom - top;
+	if (viewH < 60.0f) return;
+	noticeViewportRect = ToRect(RectF(x, top, w, viewH));
+
+	if (notices.empty()) {
+		noticeContentHeight = 0.0f;
+		noticeScroll = 0;
+		const std::wstring line = noticeLoading ? std::wstring(L"正在获取公告…")
+			: (noticeLoadFailed ? (noticeStatus.empty() ? std::wstring(L"暂时取不到公告") : noticeStatus)
+				: std::wstring(L"暂时还没有公告"));
+		Text(g, line.c_str(), x + 20, top + 80, w - 40, 30, 12, FontStyleRegular,
+			noticeLoadFailed ? errorColor : mutedColor, StringAlignmentCenter);
+		return;
+	}
+
+	const float scrollBarW = 10.0f;
+	const float cardW = w - scrollBarW;
+	const float padX = 20.0f;
+	const float textW = cardW - padX * 2.0f;
+	const float timeW = 118.0f;
+	const float pinW = 44.0f;
+
+	// 正文按卡片宽度量高度，卡片高度跟着内容走，长公告也不用截断。
+	auto measureBody = [&g, textW](const std::wstring& body) -> float {
+		if (body.empty()) return 0.0f;
+		Font* font = ResolveTextFont(12, FontStyleRegular);
+		if (!font) return 0.0f;
+		RectF layout(0.0f, 0.0f, textW, 100000.0f);
+		RectF bounds;
+		if (g.MeasureString(body.c_str(), -1, font, layout,
+			ResolveTextFormat(StringAlignmentNear), &bounds) != Ok) {
+			return 20.0f;
+		}
+		return (std::max)(18.0f, bounds.Height);
+	};
+
+	const float gap = 10.0f;
+	std::vector<float> cardHeights;
+	cardHeights.reserve(notices.size());
+	float total = 0.0f;
+	for (const NoticeItem& item : notices) {
+		const float cardH = 40.0f + measureBody(item.body) + 14.0f;
+		cardHeights.push_back(cardH);
+		total += cardH + gap;
+	}
+	if (total > 0.0f) total -= gap;
+	noticeContentHeight = total;
+	const float maxScroll = (std::max)(0.0f, total - viewH);
+	if (static_cast<float>(noticeScroll) > maxScroll) noticeScroll = static_cast<int>(maxScroll);
+	if (noticeScroll < 0) noticeScroll = 0;
+
+	g.SetClip(RectF(x, top, w, viewH));
+	float cy = top - static_cast<float>(noticeScroll);
+	for (size_t i = 0; i < notices.size(); ++i) {
+		const NoticeItem& item = notices[static_cast<size_t>(i)];
+		const float cardH = cardHeights[i];
+		if (cy + cardH >= top - 1.0f && cy <= bottom + 1.0f) {
+			SoftShadow(g, RectF(x, cy, cardW, cardH), 12, d);
+			FillRound(g, RectF(x, cy, cardW, cardH), 12, surface);
+			const float titleW = textW - timeW - (item.pinned ? pinW + 8.0f : 0.0f);
+			TextSingleLine(g, item.title.c_str(), x + padX, cy + 12, titleW, 24, 14, FontStyleBold, titleColor);
+			const float timeX = x + padX + textW - timeW;
+			Text(g, item.when.c_str(), timeX, cy + 15, timeW, 18, 10, FontStyleRegular, mutedColor, StringAlignmentFar);
+			if (item.pinned) {
+				const float pinX = timeX - pinW - 8.0f;
+				FillRound(g, RectF(pinX, cy + 13, pinW, 20), 10, C(d, 226, 241, 234, 43, 76, 69));
+				Text(g, L"置顶", pinX, cy + 16, pinW, 14, 10, FontStyleBold, primary, StringAlignmentCenter);
+			}
+			if (!item.body.empty()) {
+				Text(g, item.body.c_str(), x + padX, cy + 40, textW, cardH - 40.0f - 8.0f, 12,
+					FontStyleRegular, bodyColor);
+			}
+		}
+		cy += cardH + gap;
+	}
+	g.ResetClip();
+
+	if (maxScroll > 0.5f) {
+		const float trackX = x + w - 6.0f;
+		const float trackY = top + 2.0f;
+		const float trackH = viewH - 4.0f;
+		const float thumbH = (std::max)(28.0f, trackH * viewH / total);
+		const float fraction = (std::max)(0.0f, (std::min)(1.0f, static_cast<float>(noticeScroll) / maxScroll));
+		const float thumbY = trackY + (trackH - thumbH) * fraction;
+		FillRound(g, RectF(trackX, trackY, 4.0f, trackH), 2, C(d, 212, 220, 216, 69, 78, 74));
+		FillRound(g, RectF(trackX, thumbY, 4.0f, thumbH), 2, primary);
+	}
+}
 
 // ---------------------------------------------------------------- 聊天室实现
 

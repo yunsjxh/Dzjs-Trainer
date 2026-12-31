@@ -16,6 +16,7 @@ function admin_update_dir(): string
 
 require_once admin_update_dir() . '/market-lib.php';
 require_once admin_update_dir() . '/accounts.php';
+require_once admin_update_dir() . '/notice-lib.php';
 
 const ADMIN_CHAT_ONLINE_TTL = 75;        // 与 chat.php 的 CHAT_ONLINE_TTL 保持一致
 const ADMIN_CHAT_FILE_TTL = 1209600;     // 与 chat.php 的 CHAT_FILE_TTL 保持一致（14 天）
@@ -326,6 +327,41 @@ function admin_market_delete(string $id): array
     }
     if (count($kept) !== count($reviews)) admin_write_jsonl(market_reviews_path(), $kept);
     return [true, '已删除应用记录 ' . $id . ' 及其评分。'];
+}
+
+// ---------------------------------------------------------------- 应用内公告
+
+/** 全部公告（含隐藏），置顶优先、发布时间倒序。 */
+function admin_notices(): array
+{
+    return notice_sort(notice_read_all());
+}
+
+function admin_notice_find(string $id): ?array
+{
+    $rows = notice_read_all();
+    $index = notice_find_index($rows, $id);
+    return $index === null ? null : $rows[$index];
+}
+
+function admin_notice_create(string $title, string $body, bool $pinned, bool $visible): array
+{
+    return notice_create($title, $body, $pinned, $visible);
+}
+
+function admin_notice_update(string $id, string $title, string $body, bool $pinned, bool $visible): array
+{
+    return notice_update($id, $title, $body, $pinned, $visible);
+}
+
+function admin_notice_set_flag(string $id, string $field, bool $value): array
+{
+    return notice_set_flag($id, $field, $value);
+}
+
+function admin_notice_delete(string $id): array
+{
+    return notice_delete($id);
 }
 
 // ---------------------------------------------------------------- 聊天室

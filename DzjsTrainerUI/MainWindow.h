@@ -103,7 +103,9 @@ private:
 	std::deque<std::function<void()>> uiTasks;
 	struct TeacherBackend;
 	// 顺序即侧栏顺序，也即 Page 的整数值（导航用 static_cast<int>(page) 反查）。
-	enum class Page { Overview, Protection, Replacement, Advanced, Injection, Network, Repair, DriverMgr, Logs, About, Community, Sponsors, Chat, Market };
+	// 前 9 项是功能页（工作区），后 6 项是社区与帮助；侧栏在两组之间加分组标题。
+	enum class Page { Overview, Protection, Replacement, Advanced, Injection, Network, Repair, DriverMgr, Logs,
+		Notice, Chat, Market, Community, Sponsors, About };
 
 	struct LogEntry {
 		std::wstring text;
@@ -388,7 +390,7 @@ private:
 	bool setDoNotShowTrayIcon = false;
 	int autoShutSec = 0;
 
-	std::array<RECT, 14> navRects{};
+	std::array<RECT, 15> navRects{};
 	std::array<RECT, 5> actionRects{};
 	std::array<RECT, 10> toggleRects{};
 	// 「强制窗口化」卡片里那颗百分比胶囊的命中区。点一下换下一档。
@@ -544,6 +546,29 @@ private:
 	RECT sponsorRefreshRect{};
 	RECT sponsorSupportRect{};
 	void PaintSponsors(Gdiplus::Graphics& g, int width, int height, int offsetY);
+	// 「公告栏」页：服务器下发的应用内公告，可同时存在多条，置顶优先。
+	// 走加密接口 purpose=notice，不需要登录；纯只读列表，拉取失败可点刷新重试。
+	struct NoticeItem {
+		std::wstring id;
+		std::wstring title;
+		std::wstring body;
+		std::wstring when;
+		bool pinned = false;
+	};
+	bool noticeLoading = false;
+	bool noticeLoadFailed = false;
+	std::wstring noticeStatus;
+	std::vector<NoticeItem> notices;
+	int noticeScroll = 0;             // 列表滚动位置（逻辑像素）
+	float noticeContentHeight = 0.0f; // 上次绘制算出的总内容高，滚轮据此夹紧
+	RECT noticeViewportRect{};
+	RECT noticeRefreshRect{};
+	void EnterNoticePage();
+	void StartNoticeFetch(bool userInitiated);
+	void FinishNoticeFetch(bool ok, const std::string& body, const std::wstring& error);
+	void PaintNotice(Gdiplus::Graphics& g, int width, int height, int offsetY);
+	void ScrollNotice(int notches);
+	int HitNoticePageAt(POINT point) const;
 	// 「交流群」页：上半是 QQ 群入口，下半是官网拉来的更新日志。
 	// 日志不落盘，只在内存里留一份；进页面时取一次，失败可点重试。
 	struct ChangelogEntry {
