@@ -1,5 +1,6 @@
 ﻿#include "stdafx.h"
 #include "MainWindow.h"
+#include <commdlg.h>
 #include <cwctype>
 #include <unordered_map>
 #include "../DzjsTrainerUpdater/BuiltinUpdate.h"
@@ -288,6 +289,7 @@ struct ChatApiContext {
 };
 struct MarketApiContext {
 	HWND window = nullptr;
+	int op = 0; // 0 = list，1 = upload
 	std::string request;
 	bool ok = false;
 	std::string response;
@@ -396,24 +398,41 @@ const AboutCreditRow kAboutCredits[kAboutCreditCount] = {
 constexpr int kSponsorRefresh = 133;
 constexpr int kSponsorSupport = 134;
 // 聊天室按钮：215..218；应用市场刷新 219，卡片主按钮 220..227，删除按钮 228..235
-// （hoverProgress 已扩到 252 格）。
+// 聊天室新增：返回大厅 236，在线名单行 240..255（最多 16 行）。
+// 应用市场新增：上传按钮 260，授权弹窗允许/拒绝 261/262，上传弹窗选择/提交/取消 263..265。
+// hoverProgress 已扩到 280 格。
 constexpr int kChatLogin = 215;
 constexpr int kChatRegister = 216;
 constexpr int kChatSend = 217;
 constexpr int kChatLogout = 218;
+constexpr int kChatBackPublic = 236;
+constexpr int kChatOnlineRowFirst = 240;
+constexpr int kChatOnlineMaxRows = 16;
 constexpr int kMarketRefresh = 219;
 constexpr int kMarketMaxCards = 8;
 constexpr int kMarketPrimaryFirst = 220;
 constexpr int kMarketDeleteFirst = 228;
+constexpr int kMarketUpload = 260;
+constexpr int kMarketAuthAllow = 261;
+constexpr int kMarketAuthDeny = 262;
+constexpr int kMarketUpPick = 263;
+constexpr int kMarketUpSubmit = 264;
+constexpr int kMarketUpCancel = 265;
 // 赞助页地址。键盘回车和按钮点击都往这里跳，只留一份。
 constexpr wchar_t kSponsorSupportUrl[] = L"https://ifdian.net/a/yunsjxh";
 constexpr int kFeedbackDescEdit = 47001;
 constexpr int kFeedbackReproEdit = 47002;
 constexpr int kFeedbackContactEdit = 47003;
-// 聊天室的三个原生 EDIT（昵称 / 密码 / 输入框）。
+// 聊天室的三个原生 EDIT（昵称 / 密码 / 输入框）；市场登录卡片复用昵称/密码框。
 constexpr int kChatNameEdit = 47010;
 constexpr int kChatPassEdit = 47011;
 constexpr int kChatInputEdit = 47012;
+// 上传应用弹窗的五个原生 EDIT（名称 / 版本 / 简介 / 说明 / 启动程序）。
+constexpr int kUpNameEdit = 47013;
+constexpr int kUpVersionEdit = 47014;
+constexpr int kUpSummaryEdit = 47015;
+constexpr int kUpDescEdit = 47016;
+constexpr int kUpExeEdit = 47017;
 constexpr int kProcessPickerMaxRows = 14;
 
 std::wstring FormatByteSize(unsigned long long bytes)
@@ -3542,6 +3561,7 @@ bool MainWindow::Initialize()
 	CreateNetworkControls();
 	CreateAdvancedControls();
 	EnsureChatEdits();
+	EnsureMarketEdits();
 	InstallInputOriginHooks();
 
 	SetTimer(_hWnd, TIMER_SERVICE_POLL, 200, nullptr);
@@ -3801,7 +3821,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		}
 		if (self->page == Page::Chat && PtInRect(&self->chatListRect, point)) {
 			const int delta = GET_WHEEL_DELTA_WPARAM(wParam) / WHEEL_DELTA;
-			const int total = static_cast<int>(self->chatMessages.size());
+			const int total = self->chatVisibleCount;
 			const int visible = (std::max)(1, self->chatVisibleRows);
 			const int maxScroll = (std::max)(0, total - visible);
 			const int next = (std::max)(0, (std::min)(maxScroll, self->chatScrollRows + delta));
@@ -3862,6 +3882,14 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		}
 		if (self->UpdateDialogVisible()) {
 			self->pressTarget = self->HitUpdateDialogAt(point);
+			if (self->pressTarget >= 0) {
+				self->EnsureAnimationTimer();
+				InvalidateRect(hwnd, nullptr, FALSE);
+			}
+			return 0;
+		}
+		if (self->page == Page::Market && self->MarketDialogVisible()) {
+			self->pressTarget = self->HitMarketDialogAt(point);
 			if (self->pressTarget >= 0) {
 				self->EnsureAnimationTimer();
 				InvalidateRect(hwnd, nullptr, FALSE);
@@ -3945,6 +3973,23 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 			}
 			return 0;
 		}
+		// 应用市场弹窗（授权 / 上传）：Esc 关、Tab 换按钮、回车触发。
+		if (self->page == Page::Market && self->MarketDialogVisible()) {
+			if (wParam == VK_ESCAPE) {
+				if (self->marketAuthOpen) self->DenyMarketAuth();
+				else self->CloseMarketUploadDialog();
+				return 0;
+			}
+			if (wParam == VK_TAB) {
+				self->MoveFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
+				return 0;
+			}
+			if (wParam == VK_RETURN || wParam == VK_SPACE) {
+				self->ActivateFocus();
+				return 0;
+			}
+			return 0;
+		}
 		// 键盘操作：Tab 走焦点，Enter/Space 触发，Esc 取消。
 		if (wParam == VK_TAB) {
 			self->MoveFocus((GetKeyState(VK_SHIFT) & 0x8000) != 0);
@@ -3997,7 +4042,10 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 		const int controlId = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
 		if (controlId == kFeedbackDescEdit || controlId == kFeedbackReproEdit ||
 			controlId == kFeedbackContactEdit || controlId == kChatNameEdit ||
-			controlId == kChatPassEdit || controlId == kChatInputEdit) {
+			controlId == kChatPassEdit || controlId == kChatInputEdit ||
+			controlId == kUpNameEdit || controlId == kUpVersionEdit ||
+			controlId == kUpSummaryEdit || controlId == kUpDescEdit ||
+			controlId == kUpExeEdit) {
 			SetTextColor(controlDc, self->darkMode ? RGB(232, 238, 235) : RGB(26, 30, 28));
 			SetBkColor(controlDc, self->darkMode ? RGB(38, 45, 42) : RGB(243, 247, 245));
 			if (!self->feedbackFieldBrush) break;
@@ -4169,7 +4217,12 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hwnd, UINT message, WPARAM wParam, LPA
 	case WM_MARKET_DONE: {
 		MarketApiContext* context = reinterpret_cast<MarketApiContext*>(lParam);
 		if (context) {
-			self->FinishMarketFetch(context->ok, context->response, context->error);
+			if (context->op == 1) {
+				self->FinishMarketUpload(context->ok, context->response, context->error);
+			}
+			else {
+				self->FinishMarketFetch(context->ok, context->response, context->error);
+			}
 			delete context;
 		}
 		return 0;
@@ -4351,6 +4404,7 @@ void MainWindow::Paint()
 	PaintProtectDialog(g, width, height);
 	PaintFeedbackDialog(g, width, height);
 	PaintProcessPicker(g, width, height);
+	PaintMarketDialog(g, width, height);
 	// 直接 BitBlt 到窗口 DC：比 Graphics::DrawImage 快约 45 倍。
 	// BeginPaint 拿到的 DC 已经按更新区裁剪，被子控件挡住的部分不会覆盖。
 	BitBlt(dc, 0, 0, pixelWidth, pixelHeight, backBufferDc, 0, 0, SRCCOPY);
@@ -9339,7 +9393,22 @@ bool MainWindow::TargetRect(int target, RECT* rect) const
 	case kChatRegister: found = chatRegisterRect; break;
 	case kChatSend: found = chatSendRect; break;
 	case kChatLogout: found = chatLogoutRect; break;
+	case kChatBackPublic: found = chatBackPublicRect; break;
+	case kChatOnlineRowFirst: case kChatOnlineRowFirst + 1: case kChatOnlineRowFirst + 2:
+	case kChatOnlineRowFirst + 3: case kChatOnlineRowFirst + 4: case kChatOnlineRowFirst + 5:
+	case kChatOnlineRowFirst + 6: case kChatOnlineRowFirst + 7: case kChatOnlineRowFirst + 8:
+	case kChatOnlineRowFirst + 9: case kChatOnlineRowFirst + 10: case kChatOnlineRowFirst + 11:
+	case kChatOnlineRowFirst + 12: case kChatOnlineRowFirst + 13: case kChatOnlineRowFirst + 14:
+	case kChatOnlineRowFirst + 15:
+		found = chatOnlineRowRects[target - kChatOnlineRowFirst];
+		break;
 	case kMarketRefresh: found = marketRefreshRect; break;
+	case kMarketUpload: found = marketUploadButtonRect; break;
+	case kMarketAuthAllow: found = marketAuthAllowRect; break;
+	case kMarketAuthDeny: found = marketAuthDenyRect; break;
+	case kMarketUpPick: found = marketUpPickRect; break;
+	case kMarketUpSubmit: found = marketUpSubmitRect; break;
+	case kMarketUpCancel: found = marketUpCancelRect; break;
 	case kMarketPrimaryFirst: case kMarketPrimaryFirst + 1: case kMarketPrimaryFirst + 2:
 	case kMarketPrimaryFirst + 3: case kMarketPrimaryFirst + 4: case kMarketPrimaryFirst + 5:
 	case kMarketPrimaryFirst + 6: case kMarketPrimaryFirst + 7:
@@ -9418,6 +9487,19 @@ std::vector<int> MainWindow::FocusableTargets() const
 		if (TargetRect(kUpdateDialogSecondary, nullptr)) list.push_back(kUpdateDialogSecondary);
 		return list;
 	}
+	if (page == Page::Market && marketAuthOpen) {
+		if (!IsRectEmpty(&marketAuthAllowRect)) list.push_back(kMarketAuthAllow);
+		if (!IsRectEmpty(&marketAuthDenyRect)) list.push_back(kMarketAuthDeny);
+		return list;
+	}
+	if (page == Page::Market && marketUploadOpen) {
+		if (!marketUploadInFlight) {
+			if (!IsRectEmpty(&marketUpPickRect)) list.push_back(kMarketUpPick);
+			if (!IsRectEmpty(&marketUpSubmitRect)) list.push_back(kMarketUpSubmit);
+			if (!IsRectEmpty(&marketUpCancelRect)) list.push_back(kMarketUpCancel);
+		}
+		return list;
+	}
 	for (int i = 0; i < kNavCount; ++i) list.push_back(i);
 	list.push_back(80);   // 超级置顶
 	list.push_back(41);   // 明暗主题
@@ -9492,14 +9574,25 @@ std::vector<int> MainWindow::FocusableTargets() const
 		push(kSponsorSupport); push(kSponsorRefresh);
 		break;
 	case Page::Chat:
-		if (chatLoggedIn) { push(kChatSend); push(kChatLogout); }
+		if (chatLoggedIn) {
+			push(kChatSend); push(kChatLogout);
+			if (!IsRectEmpty(&chatBackPublicRect)) push(kChatBackPublic);
+			for (int i = 0; i < kChatOnlineMaxRows && i < static_cast<int>(chatOnlineRowNames.size()); ++i) {
+				if (!IsRectEmpty(&chatOnlineRowRects[i])) push(kChatOnlineRowFirst + i);
+			}
+		}
 		else { push(kChatLogin); push(kChatRegister); }
 		break;
 	case Page::Market:
-		push(kMarketRefresh);
-		for (int slot = 0; slot < kMarketMaxCards; ++slot) {
-			if (marketPrimaryApp[slot] >= 0) push(kMarketPrimaryFirst + slot);
-			if (marketDeleteApp[slot] >= 0) push(kMarketDeleteFirst + slot);
+		if (!chatLoggedIn) { push(kChatLogin); push(kChatRegister); }
+		else if (!MarketAccessGranted()) { push(kMarketAuthAllow); }
+		else {
+			push(kMarketRefresh);
+			if (!IsRectEmpty(&marketUploadButtonRect)) push(kMarketUpload);
+			for (int slot = 0; slot < kMarketMaxCards; ++slot) {
+				if (marketPrimaryApp[slot] >= 0) push(kMarketPrimaryFirst + slot);
+				if (marketDeleteApp[slot] >= 0) push(kMarketDeleteFirst + slot);
+			}
 		}
 		break;
 	case Page::Injection:
@@ -9584,6 +9677,16 @@ void MainWindow::UpdateHover(POINT point)
 	}
 	if (UpdateDialogVisible()) {
 		const int dialogTarget = HitUpdateDialogAt(point);
+		SetCursor(LoadCursorW(nullptr, dialogTarget >= 0 ? IDC_HAND : IDC_ARROW));
+		if (dialogTarget != hoverTarget) {
+			hoverTarget = dialogTarget;
+			EnsureAnimationTimer();
+			InvalidateRect(_hWnd, nullptr, FALSE);
+		}
+		return;
+	}
+	if (page == Page::Market && MarketDialogVisible()) {
+		const int dialogTarget = HitMarketDialogAt(point);
 		SetCursor(LoadCursorW(nullptr, dialogTarget >= 0 ? IDC_HAND : IDC_ARROW));
 		if (dialogTarget != hoverTarget) {
 			hoverTarget = dialogTarget;
@@ -9677,10 +9780,36 @@ void MainWindow::HandleClick(POINT point)
 		if (target == kChatRegister) { SubmitChatAuth(true); return; }
 		if (target == kChatSend) { SendChatMessage(); return; }
 		if (target == kChatLogout) { LogoutChat(); return; }
+		if (target == kChatBackPublic) {
+			chatTarget.clear();
+			chatScrollRows = 0;
+			InvalidateRect(_hWnd, nullptr, FALSE);
+			return;
+		}
+		if (target >= kChatOnlineRowFirst && target < kChatOnlineRowFirst + kChatOnlineMaxRows) {
+			const int row = target - kChatOnlineRowFirst;
+			if (row >= 0 && row < static_cast<int>(chatOnlineRowNames.size())) {
+				const std::wstring& name = chatOnlineRowNames[static_cast<size_t>(row)];
+				if (!name.empty() && lstrcmpiW(name.c_str(), chatName.c_str()) != 0) {
+					chatTarget = name;
+					chatScrollRows = 0;
+					InvalidateRect(_hWnd, nullptr, FALSE);
+				}
+			}
+			return;
+		}
 	}
 	if (page == Page::Market) {
+		if (MarketDialogVisible()) {
+			HandleMarketDialogClick(point);
+			return;
+		}
 		const int target = HitMarketPageAt(point);
+		if (target == kChatLogin) { SubmitChatAuth(false); return; }
+		if (target == kChatRegister) { SubmitChatAuth(true); return; }
+		if (target == kMarketAuthAllow) { AllowMarketAuth(); return; }
 		if (target == kMarketRefresh) { StartMarketFetch(true); return; }
+		if (target == kMarketUpload) { OpenMarketUploadDialog(); return; }
 		if (target >= kMarketPrimaryFirst && target < kMarketPrimaryFirst + kMarketMaxCards) {
 			const int slot = target - kMarketPrimaryFirst;
 			const int appIndex = slot >= 0 && slot < kMarketMaxCards ? marketPrimaryApp[slot] : -1;
@@ -10390,12 +10519,7 @@ void MainWindow::SelectPage(Page target)
 	// 赞助者页每次进来都取一次名单：不做本地缓存，看到的就是服务器当前值。
 	if (target == Page::Sponsors) OpenSponsorsPage();
 	if (target == Page::Chat) EnterChatPage();
-	if (target == Page::Market) {
-		focusTarget = -1;
-		hoverTarget = -1;
-		pressTarget = -1;
-		StartMarketFetch(false);
-	}
+	if (target == Page::Market) EnterMarketPage();
 	// 交流群页：日志只在进页面时取一次，已有结果就不重复请求。
 	if (target == Page::Community) {
 		focusTarget = -1;
@@ -10426,6 +10550,7 @@ void MainWindow::LayoutEmbeddedWindows()
 	LayoutNetworkControls();
 	LayoutAdvancedControls();
 	PositionChatEdits();
+	PositionMarketEdits();
 }
 
 void MainWindow::CreateAdvancedControls()
@@ -12618,6 +12743,10 @@ void MainWindow::OnWmTimer(WPARAM timer)
 			// （动画期间窗口可能被拖动或被系统改尺寸）。
 			PositionFeedbackEdits();
 		}
+		if (page == Page::Market && MarketDialogVisible()) {
+			if (approach(marketDialogAppear, 1.0f, 0.06)) needsPaint = true;
+			PositionMarketEdits();
+		}
 
 		const bool toastAlive = !toastText.empty() && now <= toastUntil;
 		if (!toastText.empty() && !toastAlive) {
@@ -13497,6 +13626,91 @@ std::wstring FormatSizeText(unsigned long long bytes)
 	return text;
 }
 
+bool ChatIsExpiredMessage(const std::wstring& message)
+{
+	return message.find(L"过期") != std::wstring::npos ||
+		message.find(L"重新登录") != std::wstring::npos ||
+		message.find(L"令牌") != std::wstring::npos;
+}
+
+template <typename MessageT>
+bool ChatMessageVisibleIn(const MessageT& message, const std::wstring& target)
+{
+	if (target.empty()) return message.to.empty();
+	if (message.to.empty()) return false;
+	return lstrcmpiW(message.to.c_str(), target.c_str()) == 0 ||
+		lstrcmpiW(message.name.c_str(), target.c_str()) == 0;
+}
+
+// 标准 base64（带 = 填充）。上传 zip 时把二进制塞进 JSON 字符串。
+std::string ChatBase64(const std::string& bytes)
+{
+	static const char kTable[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	std::string out;
+	out.reserve(((bytes.size() + 2) / 3) * 4);
+	size_t i = 0;
+	while (i + 2 < bytes.size()) {
+		const unsigned value = (static_cast<unsigned char>(bytes[i]) << 16) |
+			(static_cast<unsigned char>(bytes[i + 1]) << 8) |
+			static_cast<unsigned char>(bytes[i + 2]);
+		out.push_back(kTable[(value >> 18) & 63]);
+		out.push_back(kTable[(value >> 12) & 63]);
+		out.push_back(kTable[(value >> 6) & 63]);
+		out.push_back(kTable[value & 63]);
+		i += 3;
+	}
+	if (i < bytes.size()) {
+		unsigned value = static_cast<unsigned char>(bytes[i]) << 16;
+		if (i + 1 < bytes.size()) value |= static_cast<unsigned char>(bytes[i + 1]) << 8;
+		out.push_back(kTable[(value >> 18) & 63]);
+		out.push_back(kTable[(value >> 12) & 63]);
+		out.push_back(i + 1 < bytes.size() ? kTable[(value >> 6) & 63] : '=');
+		out.push_back('=');
+	}
+	return out;
+}
+
+bool ReadFileBytesLimited(const std::wstring& path, unsigned long long maxBytes,
+	std::string& bytes, std::wstring& error)
+{
+	bytes.clear();
+	error.clear();
+	HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+		FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE) {
+		error = L"无法打开文件";
+		return false;
+	}
+	LARGE_INTEGER size{};
+	if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) {
+		CloseHandle(file);
+		error = L"文件是空的";
+		return false;
+	}
+	if (static_cast<unsigned long long>(size.QuadPart) > maxBytes) {
+		CloseHandle(file);
+		error = L"文件太大了";
+		return false;
+	}
+	bytes.resize(static_cast<size_t>(size.QuadPart));
+	size_t done = 0;
+	while (done < bytes.size()) {
+		const DWORD want = static_cast<DWORD>((std::min)(bytes.size() - done, static_cast<size_t>(1u << 20)));
+		DWORD read = 0;
+		if (!ReadFile(file, &bytes[done], want, &read, nullptr) || read == 0) {
+			CloseHandle(file);
+			bytes.clear();
+			error = L"读取文件失败";
+			return false;
+		}
+		done += read;
+	}
+	CloseHandle(file);
+	return true;
+}
+
+constexpr unsigned long long kMarketUploadMaxZip = 5ull * 1024ull * 1024ull;
+
 // ---------------------------------------------------------------- 极简 JSON
 // 只覆盖对象/数组/字符串/数字/布尔/null。响应来自自家服务器，但仍按不可信
 // 数据解析：深度上限、越界检查、非法转义一律返回失败。
@@ -13956,10 +14170,12 @@ void MainWindow::EnsureChatEdits()
 
 void MainWindow::PositionChatEdits()
 {
-	const bool onPage = page == Page::Chat && !ModalDialogVisible();
-	auto place = [this, onPage](HWND edit, const RECT& box, bool show) {
+	const bool anyDialog = ModalDialogVisible();
+	const bool chatActive = page == Page::Chat && !anyDialog;
+	const bool marketLogin = page == Page::Market && !chatLoggedIn && !anyDialog;
+	auto place = [this](HWND edit, const RECT& box, bool show) {
 		if (!edit) return;
-		if (!onPage || !show || IsRectEmpty(&box)) {
+		if (!show || IsRectEmpty(&box)) {
 			if (IsWindowVisible(edit)) ShowWindow(edit, SW_HIDE);
 			return;
 		}
@@ -13977,9 +14193,9 @@ void MainWindow::PositionChatEdits()
 		}
 		if (!IsWindowVisible(edit)) ShowWindow(edit, SW_SHOW);
 	};
-	place(chatNameEdit, chatNameRect, !chatLoggedIn);
-	place(chatPassEdit, chatPassRect, !chatLoggedIn);
-	place(chatInputEdit, chatInputRect, chatLoggedIn);
+	place(chatNameEdit, chatNameRect, (chatActive && !chatLoggedIn) || marketLogin);
+	place(chatPassEdit, chatPassRect, (chatActive && !chatLoggedIn) || marketLogin);
+	place(chatInputEdit, chatInputRect, chatActive && chatLoggedIn);
 }
 
 LRESULT CALLBACK MainWindow::ChatEditProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
@@ -14021,6 +14237,7 @@ void MainWindow::EnterChatPage()
 	focusTarget = -1;
 	hoverTarget = -1;
 	pressTarget = -1;
+	chatAuthSurface = 0;
 	EnsureChatEdits();
 	if (!chatLoggedIn && !chatToken.empty() && !chatAuthPending && !chatSending) {
 		if (chatNameEdit && ReadControlText(chatNameEdit).empty() && !chatName.empty()) {
@@ -14045,24 +14262,26 @@ void MainWindow::EnterChatPage()
 void MainWindow::SubmitChatAuth(bool registerAccount)
 {
 	if (chatLoggedIn || chatAuthPending || chatSending) return;
+	chatAuthSurface = (page == Page::Market) ? 1 : 0;
+	auto setStatus = [this](const std::wstring& text, bool isError) {
+		if (chatAuthSurface == 1) { marketAuthStatus = text; marketAuthStatusError = isError; }
+		else { chatStatus = text; chatStatusError = isError; }
+	};
 	const std::wstring name = TrimText(ReadControlText(chatNameEdit));
 	const std::wstring password = ReadControlText(chatPassEdit);
 	if (name.size() < 2 || name.size() > 16) {
-		chatStatus = L"昵称需为 2-16 位中文、字母、数字、下划线或减号";
-		chatStatusError = true;
+		setStatus(L"昵称需为 2-16 位中文、字母、数字、下划线或减号", true);
 		InvalidateRect(_hWnd, nullptr, FALSE);
 		return;
 	}
 	if (password.size() < 6 || password.size() > 64) {
-		chatStatus = L"密码长度需为 6-64 位";
-		chatStatusError = true;
+		setStatus(L"密码长度需为 6-64 位", true);
 		InvalidateRect(_hWnd, nullptr, FALSE);
 		return;
 	}
 	const std::string json = std::string("{\"op\":\"") + (registerAccount ? "register" : "login") +
 		"\",\"name\":" + ChatQuote(name) + ",\"password\":" + ChatQuote(password) + "}";
-	chatStatus = registerAccount ? L"正在注册…" : L"正在登录…";
-	chatStatusError = false;
+	setStatus(registerAccount ? L"正在注册…" : L"正在登录…", false);
 	StartChatRequest(registerAccount ? kChatOpRegister : kChatOpLogin, json);
 	PositionChatEdits();
 	InvalidateRect(_hWnd, nullptr, FALSE);
@@ -14087,8 +14306,10 @@ void MainWindow::SendChatMessage()
 		return;
 	}
 	if (clean.size() > 500) clean.resize(500);
-	const std::string json = "{\"op\":\"send\",\"token\":" + ChatQuote(chatToken) +
-		",\"text\":" + ChatQuote(clean) + "}";
+	std::string json = "{\"op\":\"send\",\"token\":" + ChatQuote(chatToken) +
+		",\"text\":" + ChatQuote(clean);
+	if (!chatTarget.empty()) json += ",\"to\":" + ChatQuote(chatTarget);
+	json += "}";
 	StartChatRequest(kChatOpSend, json);
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
@@ -14104,6 +14325,9 @@ void MainWindow::LogoutChat()
 	chatAuthKind = 0;
 	chatName.clear();
 	chatToken.clear();
+	chatTarget.clear();
+	chatOnline.clear();
+	chatOnlineCount = 0;
 	chatMessages.clear();
 	chatLastId = 0;
 	chatScrollRows = 0;
@@ -14111,13 +14335,41 @@ void MainWindow::LogoutChat()
 	chatStatus.clear();
 	chatStatusError = false;
 	JTAppGetSettingsDirect()->SetSettingStr(L"ChatToken", L"");
+	// 应用市场的授权与页面状态都跟着账号走：退出就全部作废。
+	marketAuthorized = false;
+	marketAuthName.clear();
+	marketAuthOpen = false;
+	marketAuthStatus.clear();
+	marketAuthStatusError = false;
+	marketUploadOpen = false;
+	marketUploadInFlight = false;
+	marketUploadStatus.clear();
+	marketUploadStatusError = false;
+	marketUploadZipPath.clear();
+	marketAuthAllowRect = {};
+	marketAuthDenyRect = {};
+	marketUpPickRect = {};
+	marketUpSubmitRect = {};
+	marketUpCancelRect = {};
+	marketApps.clear();
+	marketStatus.clear();
+	marketStatusError = false;
+	marketLoadFailed = false;
+	marketNotice.clear();
+	marketTop = 0;
+	marketVisibleCards = 0;
+	SetMarketMy(false, L"", L"", L"", L"", L"");
 	if (chatNameEdit) SetWindowTextW(chatNameEdit, previous.c_str());
 	if (chatPassEdit) SetWindowTextW(chatPassEdit, L"");
 	if (chatInputEdit) SetWindowTextW(chatInputEdit, L"");
 	if (GetFocus() == chatInputEdit || GetFocus() == chatNameEdit || GetFocus() == chatPassEdit) {
 		SetFocus(_hWnd);
 	}
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
 	PositionChatEdits();
+	PositionMarketEdits();
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
 
@@ -14146,6 +14398,7 @@ void MainWindow::StartChatRequest(int kind, const std::string& request)
 	else {
 		chatAuthPending = true;
 		chatAuthKind = kind;
+		chatAuthRequestSurface = chatAuthSurface;
 	}
 }
 
@@ -14187,6 +14440,11 @@ void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const 
 		PositionChatEdits();
 		InvalidateRect(_hWnd, nullptr, FALSE);
 	};
+	const int surface = chatAuthRequestSurface;
+	auto setAuthStatus = [this, surface](const std::wstring& text, bool isError) {
+		if (surface == 1) { marketAuthStatus = text; marketAuthStatusError = isError; }
+		else { chatStatus = text; chatStatusError = isError; }
+	};
 
 	if (kind == kChatOpPoll) {
 		if (!success) {
@@ -14217,6 +14475,7 @@ void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const 
 				message.id = id;
 				message.name = item.Str(L"name");
 				message.text = item.Str(L"text");
+				message.to = item.Str(L"to");
 				message.when = FormatChatTime(item.Int(L"t", 0));
 				message.mine = !chatName.empty() &&
 					lstrcmpiW(message.name.c_str(), chatName.c_str()) == 0;
@@ -14228,6 +14487,16 @@ void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const 
 				chatMessages.erase(chatMessages.begin(),
 					chatMessages.begin() + static_cast<ptrdiff_t>(chatMessages.size() - 300));
 			}
+		}
+		const JsonValue* online = root.Find(L"online");
+		if (online && online->type == JsonValue::Type::Array) {
+			chatOnline.clear();
+			for (const JsonValue& item : online->array) {
+				if (item.type == JsonValue::Type::String && !item.string.empty()) {
+					chatOnline.push_back(item.string);
+				}
+			}
+			chatOnlineCount = static_cast<int>(chatOnline.size());
 		}
 		finishPaint();
 		return;
@@ -14264,14 +14533,16 @@ void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const 
 		if (kind == kChatOpMe) token = chatToken;
 		const std::wstring name = root.Str(L"name");
 		if (token.empty() || name.empty()) {
-			chatStatus = L"服务器返回的登录信息不完整";
-			chatStatusError = true;
+			setAuthStatus(L"服务器返回的登录信息不完整", true);
 			finishPaint();
 			return;
 		}
 		chatToken = token;
 		chatName = name;
 		chatLoggedIn = true;
+		chatTarget.clear();
+		chatOnline.clear();
+		chatOnlineCount = 0;
 		chatMessages.clear();
 		chatLastId = 0;
 		chatScrollRows = 0;
@@ -14283,6 +14554,18 @@ void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const 
 		settings->SetSettingStr(L"ChatToken", chatToken);
 		if (chatPassEdit) SetWindowTextW(chatPassEdit, L"");
 		if (chatInputEdit) SetWindowTextW(chatInputEdit, L"");
+		if (surface == 1) {
+			marketAuthStatus.clear();
+			marketAuthStatusError = false;
+			if (currentLogger) {
+				currentLogger->LogInfo(L"应用市场：%s成功（%s）",
+					kind == kChatOpRegister ? L"注册" : (kind == kChatOpMe ? L"恢复登录" : L"登录"),
+					chatName.c_str());
+			}
+			if (page == Page::Market) OpenMarketAuthDialog();
+			finishPaint();
+			return;
+		}
 		if (currentLogger) {
 			currentLogger->LogInfo(L"聊天室：%s成功（%s）",
 				kind == kChatOpRegister ? L"注册" : (kind == kChatOpMe ? L"恢复登录" : L"登录"),
@@ -14296,19 +14579,16 @@ void MainWindow::FinishChatRequest(int kind, unsigned int epoch, bool ok, const 
 		if (ok && !apiError.empty()) {
 			chatToken.clear();
 			JTAppGetSettingsDirect()->SetSettingStr(L"ChatToken", L"");
-			chatStatus = apiError;
-			chatStatusError = true;
+			setAuthStatus(apiError, true);
 		}
 		else {
-			chatStatus = L"连不上服务器：" + transport;
-			chatStatusError = true;
+			setAuthStatus(L"连不上服务器：" + transport, true);
 		}
 		finishPaint();
 		return;
 	}
-	chatStatus = !apiError.empty() ? apiError
-		: (ok ? std::wstring(L"服务器返回了无法解析的内容") : (L"连不上服务器：" + transport));
-	chatStatusError = true;
+	setAuthStatus(!apiError.empty() ? apiError
+		: (ok ? std::wstring(L"服务器返回了无法解析的内容") : (L"连不上服务器：" + transport)), true);
 	finishPaint();
 }
 
@@ -14322,6 +14602,12 @@ int MainWindow::HitChatPageAt(POINT point) const
 	}
 	if (Hit(chatSendRect, point)) return kChatSend;
 	if (Hit(chatLogoutRect, point)) return kChatLogout;
+	if (!IsRectEmpty(&chatBackPublicRect) && Hit(chatBackPublicRect, point)) return kChatBackPublic;
+	for (int i = 0; i < kChatOnlineMaxRows && i < static_cast<int>(chatOnlineRowNames.size()); ++i) {
+		if (!IsRectEmpty(&chatOnlineRowRects[i]) && Hit(chatOnlineRowRects[i], point)) {
+			return kChatOnlineRowFirst + i;
+		}
+	}
 	return -1;
 }
 
@@ -14348,7 +14634,12 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 	chatRegisterRect = {};
 	chatSendRect = {};
 	chatLogoutRect = {};
+	chatBackPublicRect = {};
+	chatOnlineRect = {};
 	chatVisibleRows = 0;
+	chatVisibleCount = 0;
+	chatOnlineRowNames.clear();
+	for (RECT& rect : chatOnlineRowRects) rect = {};
 
 	if (!chatLoggedIn) {
 		const float cardW = 460.0f;
@@ -14378,8 +14669,8 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 		TextSingleLine(g, L"昵称 2-16 位；密码至少 6 位。同一网络每天最多注册 2 个账号。",
 			cx + 30, cy + 240, cardW - 60, 18, 10, FontStyleRegular, mutedColor);
 
-		const bool loginPending = chatAuthPending && chatAuthKind == kChatOpLogin;
-		const bool registerPending = chatAuthPending && chatAuthKind == kChatOpRegister;
+		const bool loginPending = chatAuthPending && chatAuthSurface == 0 && chatAuthKind == kChatOpLogin;
+		const bool registerPending = chatAuthPending && chatAuthSurface == 0 && chatAuthKind == kChatOpRegister;
 		chatLoginRect = ToRect(RectF(cx + 30, cy + 272, 150, 40));
 		chatRegisterRect = ToRect(RectF(cx + 192, cy + 272, 112, 40));
 		PaintButton(g, RectF(cx + 30, cy + 272, 150, 40),
@@ -14399,6 +14690,9 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 	const float topH = 54.0f;
 	const float gap = 12.0f;
 	const float bottomH = 84.0f;
+	const float onlineW = 184.0f;
+	const float colGap = 12.0f;
+	const float msgW = w - onlineW - colGap;
 	const float listY = y + topH + gap;
 	const float listH = (std::max)(120.0f, static_cast<float>(height) - listY - bottomH - 20.0f);
 
@@ -14411,49 +14705,117 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 			C(d, 255, 255, 255, 0, 55, 49), StringAlignmentCenter);
 	}
 	TextSingleLine(g, chatName.c_str(), x + 58, y + 10, 260, 22, 14, FontStyleBold, titleColor);
-	TextSingleLine(g, L"已登录 · 公共聊天室，所有登录用户可见 · 服务器保留最近 500 条",
-		x + 58, y + 32, w - 180, 16, 9, FontStyleRegular, mutedColor);
+	const std::wstring subtitle = chatTarget.empty()
+		? std::wstring(L"已登录 · 公共聊天室，所有登录用户可见 · 服务器保留最近 500 条")
+		: (L"私聊 · 与 " + chatTarget + L" 的对话，仅你们两人可见");
+	TextSingleLine(g, subtitle.c_str(), x + 58, y + 32, w - (chatTarget.empty() ? 180.0f : 300.0f), 16, 9,
+		FontStyleRegular, mutedColor);
 	chatLogoutRect = ToRect(RectF(x + w - 112, y + 11, 96, 32));
 	PaintButton(g, RectF(x + w - 112, y + 11, 96, 32), L"退出登录", kChatLogout,
 		ButtonStyle::Ghost, 16, -1);
+	if (!chatTarget.empty()) {
+		const float backW = 84.0f;
+		const float backX = x + w - 112 - 8 - backW;
+		chatBackPublicRect = ToRect(RectF(backX, y + 11, backW, 32));
+		PaintButton(g, RectF(backX, y + 11, backW, 32), L"返回大厅", kChatBackPublic,
+			ButtonStyle::Ghost, 16, -1);
+	}
 
-	SoftShadow(g, RectF(x, listY, w, listH), 12, d);
-	FillRound(g, RectF(x, listY, w, listH), 12, surface);
-	chatListRect = ToRect(RectF(x + 8, listY + 8, w - 16, listH - 16));
+	SoftShadow(g, RectF(x, listY, msgW, listH), 12, d);
+	FillRound(g, RectF(x, listY, msgW, listH), 12, surface);
+	chatListRect = ToRect(RectF(x + 8, listY + 8, msgW - 16, listH - 16));
 
+	std::vector<size_t> visible;
+	visible.reserve(chatMessages.size());
+	for (size_t i = 0; i < chatMessages.size(); ++i) {
+		if (ChatMessageVisibleIn(chatMessages[i], chatTarget)) visible.push_back(i);
+	}
 	const float rowH = 62.0f;
 	const float areaTop = listY + 12.0f;
 	const float areaH = listH - 24.0f;
 	chatVisibleRows = (std::max)(1, static_cast<int>(std::floor(areaH / rowH)));
-	const int total = static_cast<int>(chatMessages.size());
+	const int total = static_cast<int>(visible.size());
+	chatVisibleCount = total;
 	const int maxScroll = (std::max)(0, total - chatVisibleRows);
 	chatScrollRows = (std::max)(0, (std::min)(chatScrollRows, maxScroll));
 	if (total == 0) {
-		const wchar_t* line = L"还没有人说话，来说第一句吧。";
-		Text(g, line, x + 20, listY + listH * 0.5f - 12, w - 40, 24, 12, FontStyleRegular,
-			mutedColor, StringAlignmentCenter);
+		const std::wstring line = chatTarget.empty()
+			? std::wstring(L"还没有人说话，来说第一句吧。")
+			: (L"还没有和 " + chatTarget + L" 的私聊消息，打个招呼吧。");
+		Text(g, line.c_str(), x + 20, listY + listH * 0.5f - 12, msgW - 40, 24, 12,
+			FontStyleRegular, mutedColor, StringAlignmentCenter);
 	}
 	else {
 		const int end = total - chatScrollRows;
 		const int start = (std::max)(0, end - chatVisibleRows);
 		float ry = areaTop;
-		for (int i = start; i < end; ++i) {
-			const ChatMessage& message = chatMessages[static_cast<size_t>(i)];
+		for (int k = start; k < end; ++k) {
+			const ChatMessage& message = chatMessages[visible[static_cast<size_t>(k)]];
 			if (message.mine) {
-				FillRound(g, RectF(x + 14, ry - 2, w - 28, rowH - 6), 8,
+				FillRound(g, RectF(x + 14, ry - 2, msgW - 28, rowH - 6), 8,
 					C(d, 226, 241, 234, 43, 76, 69));
 			}
-			TextSingleLine(g, message.name.c_str(), x + 26, ry + 4, w - 160, 18, 11,
+			std::wstring sender = message.name;
+			if (message.mine && !message.to.empty()) sender += L"（私聊）";
+			TextSingleLine(g, sender.c_str(), x + 26, ry + 4, msgW - 140, 18, 11,
 				FontStyleBold, message.mine ? primary : titleColor);
-			TextSingleLine(g, message.when.c_str(), x + w - 96, ry + 6, 72, 16, 9,
+			TextSingleLine(g, message.when.c_str(), x + msgW - 92, ry + 6, 72, 16, 9,
 				FontStyleRegular, mutedColor);
-			Text(g, message.text.c_str(), x + 26, ry + 23, w - 52, 36, 11,
+			Text(g, message.text.c_str(), x + 26, ry + 23, msgW - 52, 36, 11,
 				FontStyleRegular, bodyColor);
 			ry += rowH;
 		}
 		if (chatScrollRows > 0) {
 			TextSingleLine(g, L"上面还有更早的消息 · 滚轮向下回到最新", x + 20, listY + listH - 20,
-				w - 40, 14, 9, FontStyleRegular, mutedColor);
+				msgW - 40, 14, 9, FontStyleRegular, mutedColor);
+		}
+	}
+
+	// 在线名单：点击其他用户昵称切到与该用户的私聊。
+	const float ox = x + msgW + colGap;
+	SoftShadow(g, RectF(ox, listY, onlineW, listH), 12, d);
+	FillRound(g, RectF(ox, listY, onlineW, listH), 12, surface);
+	chatOnlineRect = ToRect(RectF(ox, listY, onlineW, listH));
+	const std::wstring onlineTitle = L"在线 " + std::to_wstring(chatOnlineCount);
+	Text(g, onlineTitle.c_str(), ox + 14, listY + 12, onlineW - 28, 22, 12, FontStyleBold, titleColor);
+	TextSingleLine(g, L"点击昵称私聊", ox + 14, listY + 36, onlineW - 28, 16, 9, FontStyleRegular, mutedColor);
+	{
+		const float onlineRowH = 30.0f;
+		const float rowsTop = listY + 58.0f;
+		int maxRows = static_cast<int>((listH - 58.0f - 14.0f) / onlineRowH);
+		if (maxRows < 1) maxRows = 1;
+		if (maxRows > kChatOnlineMaxRows) maxRows = kChatOnlineMaxRows;
+		float ry = rowsTop;
+		int slot = 0;
+		int hidden = 0;
+		for (size_t i = 0; i < chatOnline.size(); ++i) {
+			if (static_cast<int>(i) >= maxRows) { hidden = static_cast<int>(chatOnline.size() - i); break; }
+			const std::wstring& name = chatOnline[i];
+			const bool self = lstrcmpiW(name.c_str(), chatName.c_str()) == 0;
+			const bool selected = !chatTarget.empty() && lstrcmpiW(name.c_str(), chatTarget.c_str()) == 0;
+			if (selected) {
+				FillRound(g, RectF(ox + 8, ry, onlineW - 16, onlineRowH - 4), 8,
+					C(d, 226, 241, 234, 43, 76, 69));
+			}
+			if (!self && slot < kChatOnlineMaxRows) {
+				chatOnlineRowRects[slot] = ToRect(RectF(ox + 8, ry, onlineW - 16, onlineRowH - 4));
+				chatOnlineRowNames.push_back(name);
+				++slot;
+			}
+			std::wstring label = name;
+			if (self) label += L"（我）";
+			TextSingleLine(g, label.c_str(), ox + 16, ry + 5, onlineW - 32, 18, 10,
+				self ? FontStyleRegular : FontStyleBold,
+				selected ? primary : (self ? mutedColor : titleColor));
+			ry += onlineRowH;
+		}
+		if (chatOnline.empty()) {
+			TextSingleLine(g, L"暂时没有在线用户", ox + 14, rowsTop + 4, onlineW - 28, 18, 10,
+				FontStyleRegular, mutedColor);
+		}
+		else if (hidden > 0) {
+			const std::wstring more = L"还有 " + std::to_wstring(hidden) + L" 人在线";
+			TextSingleLine(g, more.c_str(), ox + 14, ry, onlineW - 28, 16, 9, FontStyleRegular, mutedColor);
 		}
 	}
 
@@ -14469,9 +14831,10 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 		GetFocus() == chatInputEdit ? primary : fieldLine, GetFocus() == chatInputEdit ? 1.6f : 1.0f);
 	PaintButton(g, RectF(x + w - sendW - 14, inputY + 10, sendW, 40),
 		chatSending ? L"发送中…" : L"发送", kChatSend, ButtonStyle::Primary, 20, -1, !chatSending);
-	const std::wstring hint = chatStatus.empty()
+	const std::wstring defaultHint = chatTarget.empty()
 		? std::wstring(L"Enter 发送 · 同一账号 3 秒内只能发一条 · 单条最多 500 字")
-		: chatStatus;
+		: (L"正在私聊 " + chatTarget + L" · 只有你们两人能看到 · Enter 发送");
+	const std::wstring hint = chatStatus.empty() ? defaultHint : chatStatus;
 	TextSingleLine(g, hint.c_str(), x + 20, inputY + 56, w - 40, 18, 10,
 		chatStatusError ? FontStyleBold : FontStyleRegular,
 		chatStatusError ? errorColor : mutedColor);
@@ -14483,6 +14846,436 @@ void MainWindow::PaintChat(Graphics& g, int width, int height, int offsetY)
 std::wstring MainWindow::MarketAppDir(const std::wstring& id) const
 {
 	return MarketAppsRoot() + L"\\" + id;
+}
+
+void MainWindow::SetMarketMy(bool has, const std::wstring& id, const std::wstring& name,
+	const std::wstring& version, const std::wstring& status, const std::wstring& note)
+{
+	marketHasMy = has;
+	marketMyId = has ? id : std::wstring();
+	marketMyName = has ? name : std::wstring();
+	marketMyVersion = has ? version : std::wstring();
+	marketMyStatus = has ? status : std::wstring();
+	marketMyNote = has ? note : std::wstring();
+}
+
+void MainWindow::EnterMarketPage()
+{
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	chatAuthSurface = 1;
+	EnsureChatEdits();
+	marketAuthOpen = false;
+	marketUploadOpen = false;
+	marketUploadInFlight = false;
+	marketUploadStatus.clear();
+	marketUploadStatusError = false;
+	marketUploadZipPath.clear();
+	marketAuthAllowRect = {};
+	marketAuthDenyRect = {};
+	marketUpPickRect = {};
+	marketUpSubmitRect = {};
+	marketUpCancelRect = {};
+	ApplyDialogOcclusion();
+	if (!chatLoggedIn) {
+		if (!chatToken.empty() && !chatAuthPending && !chatSending && !chatPolling) {
+			if (chatNameEdit && ReadControlText(chatNameEdit).empty() && !chatName.empty()) {
+				SetWindowTextW(chatNameEdit, chatName.c_str());
+			}
+			const std::string json = "{\"op\":\"me\",\"token\":" + ChatQuote(chatToken) + "}";
+			marketAuthStatus = L"正在恢复上次登录…";
+			marketAuthStatusError = false;
+			StartChatRequest(kChatOpMe, json);
+		}
+		else if (chatNameEdit && ReadControlText(chatNameEdit).empty() && !chatName.empty()) {
+			SetWindowTextW(chatNameEdit, chatName.c_str());
+		}
+		PositionChatEdits();
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	if (!MarketAccessGranted()) {
+		OpenMarketAuthDialog();
+		return;
+	}
+	if (marketApps.empty()) StartMarketFetch(false);
+	PositionMarketEdits();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::OpenMarketAuthDialog()
+{
+	if (marketAuthOpen) return;
+	marketAuthOpen = true;
+	marketDialogAppear = 0.0f;
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	marketAuthAllowRect = {};
+	marketAuthDenyRect = {};
+	ApplyDialogOcclusion();
+	EnsureAnimationTimer();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::AllowMarketAuth()
+{
+	if (!chatLoggedIn) return;
+	marketAuthOpen = false;
+	marketAuthorized = true;
+	marketAuthName = chatName;
+	marketAuthStatus.clear();
+	marketAuthStatusError = false;
+	marketAuthAllowRect = {};
+	marketAuthDenyRect = {};
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	if (currentLogger) currentLogger->LogInfo(L"应用市场：账号 %s 已授权", chatName.c_str());
+	ApplyDialogOcclusion();
+	StartMarketFetch(true);
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::DenyMarketAuth()
+{
+	marketAuthOpen = false;
+	marketAuthorized = false;
+	marketAuthName.clear();
+	marketAuthAllowRect = {};
+	marketAuthDenyRect = {};
+	marketApps.clear();
+	marketStatus.clear();
+	marketStatusError = false;
+	marketLoadFailed = false;
+	marketNotice.clear();
+	SetMarketMy(false, L"", L"", L"", L"", L"");
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	ApplyDialogOcclusion();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::EnsureMarketEdits()
+{
+	auto ensure = [this](HWND& edit, int id, DWORD style) {
+		if (edit) return;
+		edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | style,
+			0, 0, 10, 10, _hWnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+			JTAppGetInstanceDirect(), nullptr);
+		if (!edit) return;
+		if (controlFont) SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(controlFont), TRUE);
+	};
+	ensure(upNameEdit, kUpNameEdit, ES_AUTOHSCROLL);
+	ensure(upVersionEdit, kUpVersionEdit, ES_AUTOHSCROLL);
+	ensure(upSummaryEdit, kUpSummaryEdit, ES_AUTOHSCROLL);
+	ensure(upDescEdit, kUpDescEdit, ES_AUTOHSCROLL);
+	ensure(upExeEdit, kUpExeEdit, ES_AUTOHSCROLL);
+	if (upNameEdit) SendMessageW(upNameEdit, EM_SETLIMITTEXT, 32, 0);
+	if (upVersionEdit) SendMessageW(upVersionEdit, EM_SETLIMITTEXT, 16, 0);
+	if (upSummaryEdit) SendMessageW(upSummaryEdit, EM_SETLIMITTEXT, 80, 0);
+	if (upDescEdit) SendMessageW(upDescEdit, EM_SETLIMITTEXT, 500, 0);
+	if (upExeEdit) SendMessageW(upExeEdit, EM_SETLIMITTEXT, 80, 0);
+	if (marketEditProc) return;
+	for (HWND edit : { upNameEdit, upVersionEdit, upSummaryEdit, upDescEdit, upExeEdit }) {
+		if (!edit) continue;
+		marketEditProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(edit, GWLP_WNDPROC,
+			reinterpret_cast<LONG_PTR>(MarketEditProc)));
+	}
+}
+
+void MainWindow::PositionMarketEdits()
+{
+	const bool show = page == Page::Market && marketUploadOpen && !marketAuthOpen;
+	auto place = [this, show](HWND edit, const RECT& box) {
+		if (!edit) return;
+		if (!show || IsRectEmpty(&box)) {
+			if (IsWindowVisible(edit)) ShowWindow(edit, SW_HIDE);
+			return;
+		}
+		RECT target{};
+		target.left = ToPhysical(static_cast<int>(box.left) + 10);
+		target.top = ToPhysical(static_cast<int>(box.top) + 5);
+		target.right = ToPhysical(static_cast<int>(box.right) - 10);
+		target.bottom = ToPhysical(static_cast<int>(box.bottom) - 5);
+		RECT current{};
+		GetWindowRect(edit, &current);
+		MapWindowPoints(HWND_DESKTOP, _hWnd, reinterpret_cast<POINT*>(&current), 2);
+		if (!EqualRect(&current, &target)) {
+			SetWindowPos(edit, HWND_TOP, target.left, target.top,
+				target.right - target.left, target.bottom - target.top, SWP_NOACTIVATE);
+		}
+		if (!IsWindowVisible(edit)) ShowWindow(edit, SW_SHOW);
+	};
+	place(upNameEdit, upNameRect);
+	place(upVersionEdit, upVersionRect);
+	place(upSummaryEdit, upSummaryRect);
+	place(upDescEdit, upDescRect);
+	place(upExeEdit, upExeRect);
+}
+
+LRESULT CALLBACK MainWindow::MarketEditProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+	MainWindow* self = currentMainWindow;
+	if (self && self->marketUploadOpen && message == WM_KEYDOWN) {
+		if (wParam == VK_RETURN) {
+			self->SubmitMarketUpload();
+			return 0;
+		}
+		if (wParam == VK_ESCAPE) {
+			self->CloseMarketUploadDialog();
+			return 0;
+		}
+		if (wParam == VK_TAB) {
+			HWND order[5] = { self->upNameEdit, self->upVersionEdit, self->upSummaryEdit,
+				self->upDescEdit, self->upExeEdit };
+			int current = 0;
+			for (int i = 0; i < 5; ++i) if (order[i] == hwnd) current = i;
+			const int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 4 : 1;
+			for (int n = 1; n <= 5; ++n) {
+				HWND candidate = order[(current + step * n) % 5];
+				if (candidate && IsWindowVisible(candidate)) {
+					SetFocus(candidate);
+					break;
+				}
+			}
+			return 0;
+		}
+	}
+	if (self && self->marketEditProc) {
+		return CallWindowProcW(self->marketEditProc, hwnd, message, wParam, lParam);
+	}
+	return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+void MainWindow::OpenMarketUploadDialog()
+{
+	if (!MarketAccessGranted()) return;
+	if (marketHasMy && (marketMyStatus == L"pending" || marketMyStatus == L"approved")) {
+		ShowFastTip(marketMyStatus == L"pending" ? L"你的应用正在审核中，通过后才能再次上传"
+			: L"每个账号只能上传一个应用");
+		return;
+	}
+	EnsureMarketEdits();
+	marketUploadOpen = true;
+	marketUploadInFlight = false;
+	marketUploadStatus.clear();
+	marketUploadStatusError = false;
+	marketUploadZipPath.clear();
+	marketDialogAppear = 0.0f;
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	const bool rejected = marketHasMy && marketMyStatus == L"rejected";
+	if (upNameEdit) SetWindowTextW(upNameEdit, rejected ? marketMyName.c_str() : L"");
+	if (upVersionEdit) {
+		const std::wstring version = (rejected && !marketMyVersion.empty()) ? marketMyVersion : std::wstring(L"1.0");
+		SetWindowTextW(upVersionEdit, version.c_str());
+	}
+	if (upSummaryEdit) SetWindowTextW(upSummaryEdit, L"");
+	if (upDescEdit) SetWindowTextW(upDescEdit, L"");
+	if (upExeEdit) SetWindowTextW(upExeEdit, L"");
+	ApplyDialogOcclusion();
+	PositionMarketEdits();
+	if (upNameEdit) SetFocus(upNameEdit);
+	EnsureAnimationTimer();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::CloseMarketUploadDialog()
+{
+	if (marketUploadInFlight) return;
+	const bool wasOpen = marketUploadOpen;
+	marketUploadOpen = false;
+	marketUpPickRect = {};
+	marketUpSubmitRect = {};
+	marketUpCancelRect = {};
+	upNameRect = {};
+	upVersionRect = {};
+	upSummaryRect = {};
+	upDescRect = {};
+	upExeRect = {};
+	HWND focus = GetFocus();
+	if (focus == upNameEdit || focus == upVersionEdit || focus == upSummaryEdit ||
+		focus == upDescEdit || focus == upExeEdit) {
+		SetFocus(_hWnd);
+	}
+	focusTarget = -1;
+	hoverTarget = -1;
+	pressTarget = -1;
+	PositionMarketEdits();
+	if (wasOpen) ApplyDialogOcclusion();
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::PickMarketUploadFile()
+{
+	if (marketUploadInFlight) return;
+	wchar_t file[MAX_PATH * 2] = {};
+	OPENFILENAMEW ofn{};
+	ofn.lStructSize = sizeof(ofn);
+	ofn.hwndOwner = _hWnd;
+	ofn.lpstrFilter = L"ZIP 压缩包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\0";
+	ofn.nFilterIndex = 1;
+	ofn.lpstrFile = file;
+	ofn.nMaxFile = _countof(file);
+	ofn.lpstrTitle = L"选择要上传的 ZIP 安装包";
+	ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY;
+	if (!GetOpenFileNameW(&ofn)) return;
+	const std::wstring path = file;
+	std::wstring lower = path;
+	for (wchar_t& ch : lower) ch = static_cast<wchar_t>(towlower(ch));
+	if (lower.size() < 4 || lower.compare(lower.size() - 4, 4, L".zip") != 0) {
+		marketUploadZipPath.clear();
+		marketUploadStatus = L"只能上传 .zip 压缩包";
+		marketUploadStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	WIN32_FILE_ATTRIBUTE_DATA attr{};
+	if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr)) {
+		marketUploadZipPath.clear();
+		marketUploadStatus = L"读取文件信息失败";
+		marketUploadStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	const unsigned long long size = (static_cast<unsigned long long>(attr.nFileSizeHigh) << 32) |
+		static_cast<unsigned long long>(attr.nFileSizeLow);
+	if (size == 0) {
+		marketUploadZipPath.clear();
+		marketUploadStatus = L"压缩包是空的";
+		marketUploadStatusError = true;
+	}
+	else if (size > kMarketUploadMaxZip) {
+		marketUploadZipPath.clear();
+		marketUploadStatus = L"压缩包太大了（最大 5 MB）";
+		marketUploadStatusError = true;
+	}
+	else {
+		marketUploadZipPath = path;
+		marketUploadStatus.clear();
+		marketUploadStatusError = false;
+	}
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::SubmitMarketUpload()
+{
+	if (!marketUploadOpen || marketUploadInFlight) return;
+	auto fail = [this](const wchar_t* message) {
+		marketUploadStatus = message;
+		marketUploadStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+	};
+	const std::wstring name = TrimText(ReadControlText(upNameEdit));
+	if (name.empty() || name.size() > 32) { fail(L"应用名称不能为空，且最多 32 字"); return; }
+	std::wstring version = TrimText(ReadControlText(upVersionEdit));
+	if (version.empty()) version = L"1.0";
+	if (version.size() > 16) { fail(L"版本号最多 16 个字符"); return; }
+	const std::wstring summary = TrimText(ReadControlText(upSummaryEdit));
+	if (summary.empty() || summary.size() > 80) { fail(L"一句话简介不能为空，且最多 80 字"); return; }
+	const std::wstring desc = TrimText(ReadControlText(upDescEdit));
+	if (desc.size() > 500) { fail(L"详细说明最多 500 字"); return; }
+	const std::wstring exe = TrimText(ReadControlText(upExeEdit));
+	if (!exe.empty()) {
+		bool valid = exe.size() <= 80 && exe[0] != L'/';
+		if (exe.find(L"..") != std::wstring::npos || exe.find(L':') != std::wstring::npos ||
+			exe.find(L'\\') != std::wstring::npos) valid = false;
+		for (wchar_t ch : exe) {
+			const bool ok = (ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') ||
+				(ch >= L'0' && ch <= L'9') || ch == L'_' || ch == L'-' || ch == L'.' || ch == L'/';
+			if (!ok) { valid = false; break; }
+		}
+		if (!valid) { fail(L"启动程序请填 zip 内的相对路径，例如 tool.exe"); return; }
+	}
+	if (marketUploadZipPath.empty()) { fail(L"先点「选择 ZIP 文件」选一个安装包"); return; }
+	wchar_t hash[80] = {};
+	if (!JUpdater_FileSha256(marketUploadZipPath.c_str(), hash, _countof(hash))) {
+		fail(L"无法计算安装包的 SHA-256");
+		return;
+	}
+	std::string bytes;
+	std::wstring readError;
+	if (!ReadFileBytesLimited(marketUploadZipPath, kMarketUploadMaxZip, bytes, readError)) {
+		marketUploadStatus = readError.empty() ? std::wstring(L"读取安装包失败") : readError;
+		marketUploadStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	const std::string data = ChatBase64(bytes);
+	const std::string sha = ChatUtf8(std::wstring(hash));
+	std::string request = "{\"op\":\"upload\",\"token\":" + ChatQuote(chatToken) +
+		",\"name\":" + ChatQuote(name) + ",\"version\":" + ChatQuote(version) +
+		",\"summary\":" + ChatQuote(summary) + ",\"desc\":" + ChatQuote(desc) +
+		",\"exe\":" + ChatQuote(exe) + ",\"sha256\":\"" + sha + "\",\"data\":\"" + data + "\"}";
+	marketUploadInFlight = true;
+	marketUploadStatus = L"正在上传并校验，请稍候…";
+	marketUploadStatusError = false;
+	if (!StartMarketApi(1, std::move(request))) {
+		marketUploadInFlight = false;
+		fail(L"无法创建网络线程");
+		return;
+	}
+	if (currentLogger) currentLogger->LogInfo(L"应用市场：开始上传 %s（%llu 字节）",
+		name.c_str(), static_cast<unsigned long long>(bytes.size()));
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+void MainWindow::FinishMarketUpload(bool ok, const std::string& body, const std::wstring& error)
+{
+	marketUploadInFlight = false;
+	JsonValue root;
+	const bool parsed = ok && ParseJsonUtf8(body, root);
+	const bool success = parsed && root.Bool(L"ok", false);
+	const std::wstring apiError = parsed ? root.Str(L"error") : std::wstring();
+	if (success) {
+		const JsonValue* my = root.Find(L"my");
+		if (my && my->type == JsonValue::Type::Object) {
+			SetMarketMy(true, my->Str(L"id"), my->Str(L"name"), my->Str(L"version"),
+				my->Str(L"status"), my->Str(L"note"));
+		}
+		marketUploadStatus.clear();
+		marketUploadStatusError = false;
+		CloseMarketUploadDialog();
+		ShowFastTip(L"已提交，等待审核");
+		if (currentLogger) currentLogger->LogInfo(L"应用市场：上传已提交，等待审核（%s）", marketMyName.c_str());
+		StartMarketFetch(true);
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	const std::wstring message = !apiError.empty() ? apiError
+		: (ok ? std::wstring(L"服务器返回了无法解析的内容")
+			: (L"连不上服务器：" + (error.empty() ? std::wstring(L"网络错误") : error)));
+	if (ChatIsExpiredMessage(message)) {
+		CloseMarketUploadDialog();
+		LogoutChat();
+		marketAuthStatus = message;
+		marketAuthStatusError = true;
+		InvalidateRect(_hWnd, nullptr, FALSE);
+		return;
+	}
+	marketUploadStatus = message;
+	marketUploadStatusError = true;
+	InvalidateRect(_hWnd, nullptr, FALSE);
+}
+
+bool MainWindow::StartMarketApi(int op, std::string&& request)
+{
+	auto* context = new (std::nothrow) MarketApiContext;
+	if (!context) return false;
+	context->window = _hWnd;
+	context->op = op;
+	context->request = std::move(request);
+	HANDLE thread = CreateThread(nullptr, 0, MarketApiThread, context, 0, nullptr);
+	if (!thread) {
+		delete context;
+		return false;
+	}
+	CloseHandle(thread);
+	return true;
 }
 
 void MainWindow::RefreshMarketInstalledState()
@@ -14507,33 +15300,21 @@ void MainWindow::RefreshMarketInstalledState()
 void MainWindow::StartMarketFetch(bool userInitiated)
 {
 	if (marketLoading) return;
+	if (!MarketAccessGranted()) return;
 	if (!userInitiated && !marketApps.empty()) return;
 	marketLoading = true;
 	marketLoadFailed = false;
 	marketStatus.clear();
 	marketStatusError = false;
-	auto* context = new (std::nothrow) MarketApiContext;
-	if (!context) {
-		marketLoading = false;
-		marketLoadFailed = true;
-		marketStatus = L"内存不足，无法获取应用清单";
-		InvalidateRect(_hWnd, nullptr, FALSE);
-		return;
-	}
-	context->window = _hWnd;
-	context->request = "{\"op\":\"list\"}";
-	HANDLE thread = CreateThread(nullptr, 0, MarketApiThread, context, 0, nullptr);
-	if (!thread) {
-		delete context;
+	std::string request = "{\"op\":\"list\",\"token\":" + ChatQuote(chatToken) + "}";
+	if (!StartMarketApi(0, std::move(request))) {
 		marketLoading = false;
 		marketLoadFailed = true;
 		marketStatus = L"无法创建网络线程";
+		marketStatusError = true;
 	}
-	else {
-		CloseHandle(thread);
-		if (currentLogger) {
-			currentLogger->LogInfo(L"应用市场：开始获取清单（%s）", userInitiated ? L"手动" : L"进入页面");
-		}
+	else if (currentLogger) {
+		currentLogger->LogInfo(L"应用市场：开始获取清单（%s）", userInitiated ? L"手动" : L"进入页面");
 	}
 	InvalidateRect(_hWnd, nullptr, FALSE);
 }
@@ -14541,11 +15322,20 @@ void MainWindow::StartMarketFetch(bool userInitiated)
 void MainWindow::FinishMarketFetch(bool ok, const std::string& body, const std::wstring& error)
 {
 	marketLoading = false;
+	if (!chatLoggedIn) return;
 	JsonValue root;
 	const bool parsed = ok && ParseJsonUtf8(body, root);
 	if (!parsed || !root.Bool(L"ok", false)) {
-		marketLoadFailed = true;
 		const std::wstring apiError = parsed ? root.Str(L"error") : std::wstring();
+		if (parsed && ChatIsExpiredMessage(apiError)) {
+			LogoutChat();
+			marketAuthStatus = apiError;
+			marketAuthStatusError = true;
+			if (currentLogger) currentLogger->LogWarn(L"应用市场：登录已失效 —— %s", apiError.c_str());
+			InvalidateRect(_hWnd, nullptr, FALSE);
+			return;
+		}
+		marketLoadFailed = true;
 		if (!apiError.empty()) marketStatus = apiError;
 		else if (!ok) marketStatus = L"连不上服务器：" + (error.empty() ? std::wstring(L"网络错误") : error);
 		else marketStatus = L"服务器返回了无法解析的内容";
@@ -14558,6 +15348,14 @@ void MainWindow::FinishMarketFetch(bool ok, const std::string& body, const std::
 	marketStatus.clear();
 	marketStatusError = false;
 	marketNotice = root.Str(L"notice");
+	const JsonValue* my = root.Find(L"my");
+	if (my && my->type == JsonValue::Type::Object) {
+		SetMarketMy(true, my->Str(L"id"), my->Str(L"name"), my->Str(L"version"),
+			my->Str(L"status"), my->Str(L"note"));
+	}
+	else {
+		SetMarketMy(false, L"", L"", L"", L"", L"");
+	}
 	std::vector<MarketApp> fresh;
 	const JsonValue* apps = root.Find(L"apps");
 	if (apps && apps->type == JsonValue::Type::Array) {
@@ -14598,7 +15396,18 @@ void MainWindow::FinishMarketFetch(bool ok, const std::string& body, const std::
 int MainWindow::HitMarketPageAt(POINT point) const
 {
 	if (page != Page::Market) return -1;
+	if (MarketDialogVisible()) return -1;
+	if (!chatLoggedIn) {
+		if (Hit(chatLoginRect, point)) return kChatLogin;
+		if (Hit(chatRegisterRect, point)) return kChatRegister;
+		return -1;
+	}
+	if (!MarketAccessGranted()) {
+		if (Hit(marketAuthAllowRect, point)) return kMarketAuthAllow;
+		return -1;
+	}
 	if (Hit(marketRefreshRect, point)) return kMarketRefresh;
+	if (Hit(marketUploadButtonRect, point)) return kMarketUpload;
 	for (int slot = 0; slot < kMarketMaxCards; ++slot) {
 		if (marketPrimaryApp[slot] >= 0 && Hit(marketPrimaryRects[slot], point)) {
 			return kMarketPrimaryFirst + slot;
@@ -14610,6 +15419,38 @@ int MainWindow::HitMarketPageAt(POINT point) const
 		}
 	}
 	return -1;
+}
+
+int MainWindow::HitMarketDialogAt(POINT point) const
+{
+	if (page != Page::Market) return -1;
+	if (marketAuthOpen) {
+		if (Hit(marketAuthAllowRect, point)) return kMarketAuthAllow;
+		if (Hit(marketAuthDenyRect, point)) return kMarketAuthDeny;
+		return -1;
+	}
+	if (marketUploadOpen) {
+		if (Hit(marketUpPickRect, point)) return kMarketUpPick;
+		if (Hit(marketUpSubmitRect, point)) return kMarketUpSubmit;
+		if (Hit(marketUpCancelRect, point)) return kMarketUpCancel;
+		return -1;
+	}
+	return -1;
+}
+
+void MainWindow::HandleMarketDialogClick(POINT point)
+{
+	if (marketAuthOpen) {
+		if (Hit(marketAuthAllowRect, point)) { AllowMarketAuth(); return; }
+		if (Hit(marketAuthDenyRect, point)) { DenyMarketAuth(); return; }
+		return;
+	}
+	if (marketUploadOpen) {
+		if (marketUploadInFlight) return;
+		if (Hit(marketUpPickRect, point)) { PickMarketUploadFile(); return; }
+		if (Hit(marketUpSubmitRect, point)) { SubmitMarketUpload(); return; }
+		if (Hit(marketUpCancelRect, point)) { CloseMarketUploadDialog(); return; }
+	}
 }
 
 void MainWindow::ScrollMarket(int notches)
@@ -14757,13 +15598,88 @@ void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
 	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
 	const Color errorColor = C(d, 155, 45, 36, 244, 178, 165);
 	const Color surface = C(d, 255, 255, 255, 33, 40, 37);
+	const Color fieldFill = C(d, 243, 247, 245, 38, 45, 42);
+	const Color fieldLine = C(d, 210, 220, 214, 52, 62, 57);
 
 	marketVisibleCards = 0;
 	marketRefreshRect = {};
+	marketUploadButtonRect = {};
+	marketAuthAllowRect = {};
 	for (RECT& rect : marketPrimaryRects) rect = {};
 	for (RECT& rect : marketDeleteRects) rect = {};
 	for (int& slot : marketPrimaryApp) slot = -1;
 	for (int& slot : marketDeleteApp) slot = -1;
+
+	if (!chatLoggedIn) {
+		// 市场登录卡片：与聊天室共用昵称/密码 EDIT，登录成功后弹授权窗口。
+		const float cardW = 460.0f;
+		const float cardH = 372.0f;
+		const float cx = x + (w - cardW) * 0.5f;
+		const float availH = static_cast<float>(height) - y;
+		const float cy = y + (std::max)(8.0f, (availH - cardH) * 0.5f - 8.0f);
+		SoftShadow(g, RectF(cx, cy, cardW, cardH), 14, d);
+		FillRound(g, RectF(cx, cy, cardW, cardH), 14, surface);
+		DrawIcon(g, 18, cx + 30, cy + 26, primary, 26);
+		Text(g, L"应用市场", cx + 68, cy + 22, 240, 30, 20, FontStyleBold, titleColor);
+		TextSingleLine(g, L"登录 Dzjs 账号（与聊天室通用）后授权，即可浏览、下载和上传应用。",
+			cx + 30, cy + 58, cardW - 60, 18, 10, FontStyleRegular, mutedColor);
+
+		Text(g, L"昵称", cx + 30, cy + 92, 120, 16, 10, FontStyleBold, bodyColor);
+		chatNameRect = ToRect(RectF(cx + 30, cy + 112, cardW - 60, 42));
+		FillRound(g, RectF(cx + 30, cy + 112, cardW - 60, 42), 12, fieldFill);
+		StrokeRound(g, RectF(cx + 30, cy + 112, cardW - 60, 42), 12,
+			GetFocus() == chatNameEdit ? primary : fieldLine, GetFocus() == chatNameEdit ? 1.6f : 1.0f);
+
+		Text(g, L"密码", cx + 30, cy + 168, 120, 16, 10, FontStyleBold, bodyColor);
+		chatPassRect = ToRect(RectF(cx + 30, cy + 188, cardW - 60, 42));
+		FillRound(g, RectF(cx + 30, cy + 188, cardW - 60, 42), 12, fieldFill);
+		StrokeRound(g, RectF(cx + 30, cy + 188, cardW - 60, 42), 12,
+			GetFocus() == chatPassEdit ? primary : fieldLine, GetFocus() == chatPassEdit ? 1.6f : 1.0f);
+
+		TextSingleLine(g, L"昵称 2-16 位；密码至少 6 位。同一网络每天最多注册 2 个账号。",
+			cx + 30, cy + 240, cardW - 60, 18, 10, FontStyleRegular, mutedColor);
+
+		const bool loginPending = chatAuthPending && chatAuthSurface == 1 && chatAuthKind == kChatOpLogin;
+		const bool registerPending = chatAuthPending && chatAuthSurface == 1 && chatAuthKind == kChatOpRegister;
+		chatLoginRect = ToRect(RectF(cx + 30, cy + 272, 150, 40));
+		chatRegisterRect = ToRect(RectF(cx + 192, cy + 272, 112, 40));
+		PaintButton(g, RectF(cx + 30, cy + 272, 150, 40),
+			loginPending ? L"登录中…" : L"登录", kChatLogin, ButtonStyle::Primary, 20, -1, !chatAuthPending);
+		PaintButton(g, RectF(cx + 192, cy + 272, 112, 40),
+			registerPending ? L"注册中…" : L"注册", kChatRegister, ButtonStyle::Tonal, 20, -1, !chatAuthPending);
+
+		if (!marketAuthStatus.empty()) {
+			Text(g, marketAuthStatus.c_str(), cx + 30, cy + 322, cardW - 60, 40, 10,
+				marketAuthStatusError ? FontStyleBold : FontStyleRegular,
+				marketAuthStatusError ? errorColor : primary);
+		}
+		PositionChatEdits();
+		return;
+	}
+
+	if (!MarketAccessGranted()) {
+		// 授权被拒绝或尚未授权：阻断页，点按钮重新弹授权窗口。
+		if (!marketAuthOpen) {
+			const float cardW = 460.0f;
+			const float cardH = 236.0f;
+			const float cx = x + (w - cardW) * 0.5f;
+			const float availH = static_cast<float>(height) - y;
+			const float cy = y + (std::max)(8.0f, (availH - cardH) * 0.5f - 8.0f);
+			SoftShadow(g, RectF(cx, cy, cardW, cardH), 14, d);
+			FillRound(g, RectF(cx, cy, cardW, cardH), 14, surface);
+			DrawIcon(g, 18, cx + 30, cy + 26, primary, 26);
+			Text(g, L"授权使用应用市场", cx + 68, cy + 22, cardW - 100, 30, 18, FontStyleBold, titleColor);
+			Text(g, L"应用市场需要你的授权，才能使用 Dzjs 账号访问服务器上的应用列表、下载和上传应用。",
+				cx + 30, cy + 68, cardW - 60, 44, 11, FontStyleRegular, bodyColor);
+			TextSingleLine(g, L"授权只在本次登录期间有效，退出登录后需要重新授权。",
+				cx + 30, cy + 118, cardW - 60, 18, 10, FontStyleRegular, mutedColor);
+			marketAuthAllowRect = ToRect(RectF(cx + (cardW - 170.0f) * 0.5f, cy + 166, 170, 40));
+			PaintButton(g, RectF(cx + (cardW - 170.0f) * 0.5f, cy + 166, 170, 40),
+				L"授权并进入", kMarketAuthAllow, ButtonStyle::Primary, 20, -1);
+		}
+		PositionChatEdits();
+		return;
+	}
 
 	const float headH = 76.0f;
 	SoftShadow(g, RectF(x, y, w, headH), 12, d);
@@ -14772,16 +15688,53 @@ void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
 	Text(g, L"应用市场", x + 66, y + 12, 200, 26, 16, FontStyleBold, titleColor);
 	const std::wstring headLine = !marketStatus.empty() ? marketStatus
 		: (marketNotice.empty()
-			? std::wstring(L"清单由服务器加密下发；下载后校验 SHA-256 并解压到本机目录，不写注册表。")
+			? std::wstring(L"登录后可用 · 每个账号最多上传一个应用 · 上传后需审核通过才会出现在列表里")
 			: marketNotice);
-	TextSingleLine(g, headLine.c_str(), x + 66, y + 42, w - 66 - 140, 18, 10,
+	TextSingleLine(g, headLine.c_str(), x + 66, y + 42, w - 66 - 248, 18, 10,
 		(!marketStatus.empty() && marketStatusError) ? FontStyleBold : FontStyleRegular,
 		(!marketStatus.empty() && marketStatusError) ? errorColor : mutedColor);
 	marketRefreshRect = ToRect(RectF(x + w - 116, y + 20, 96, 36));
 	PaintButton(g, RectF(x + w - 116, y + 20, 96, 36),
 		marketLoading ? L"刷新中…" : L"刷新", kMarketRefresh, ButtonStyle::Tonal, 18, -1, !marketLoading);
+	std::wstring uploadLabel = L"上传应用";
+	bool uploadEnabled = true;
+	if (marketHasMy) {
+		if (marketMyStatus == L"pending") { uploadLabel = L"审核中…"; uploadEnabled = false; }
+		else if (marketMyStatus == L"approved") { uploadLabel = L"已上架"; uploadEnabled = false; }
+		else { uploadLabel = L"重新上传"; uploadEnabled = true; }
+	}
+	if (marketUploadInFlight) { uploadLabel = L"上传中…"; uploadEnabled = false; }
+	marketUploadButtonRect = ToRect(RectF(x + w - 220, y + 20, 96, 36));
+	PaintButton(g, RectF(x + w - 220, y + 20, 96, 36), uploadLabel.c_str(), kMarketUpload,
+		ButtonStyle::Tonal, 18, -1, uploadEnabled);
 
-	const float listY = y + headH + 12.0f;
+	float listY = y + headH + 12.0f;
+	if (marketHasMy) {
+		const float bannerH = 44.0f;
+		SoftShadow(g, RectF(x, listY, w, bannerH), 10, d);
+		FillRound(g, RectF(x, listY, w, bannerH), 12, surface);
+		int bannerIcon = 10;
+		Color bannerColor = primary;
+		std::wstring line = L"我的上传：「" + marketMyName + L"」";
+		if (marketMyStatus == L"pending") {
+			line += L" · 等待审核，通过后所有人可见";
+		}
+		else if (marketMyStatus == L"approved") {
+			line += L" · 已通过审核并上架";
+			bannerIcon = 11;
+		}
+		else {
+			line += L" · 未通过";
+			if (!marketMyNote.empty()) line += L"：" + marketMyNote;
+			line += L"，可点右上角「重新上传」";
+			bannerIcon = 3;
+			bannerColor = errorColor;
+		}
+		DrawIcon(g, bannerIcon, x + 20, listY + 12, bannerColor, 20);
+		TextSingleLine(g, line.c_str(), x + 52, listY + 12, w - 72, 20, 11, FontStyleBold, bannerColor);
+		listY += bannerH + 10.0f;
+	}
+
 	const float listBottom = static_cast<float>(height) - 20.0f;
 	const float cardH = 112.0f;
 	const float gap = 10.0f;
@@ -14875,5 +15828,151 @@ void MainWindow::PaintMarket(Graphics& g, int width, int height, int offsetY)
 		const float thumbY = trackY + (trackH - thumbH) * fraction;
 		FillRound(g, RectF(trackX, trackY, 4.0f, trackH), 2, C(d, 212, 220, 216, 69, 78, 74));
 		FillRound(g, RectF(trackX, thumbY, 4.0f, thumbH), 2, primary);
+	}
+}
+
+void MainWindow::PaintMarketDialog(Graphics& g, int width, int height)
+{
+	if (!MarketDialogVisible()) return;
+	const bool d = darkMode;
+	const float appear = (std::max)(0.0f, (std::min)(1.0f, marketDialogAppear));
+	auto fade = [appear](const Color& color) {
+		return Color(static_cast<BYTE>(color.GetA() * appear), color.GetR(), color.GetG(), color.GetB());
+	};
+	const Color onSurface = C(d, 26, 30, 28, 232, 238, 235);
+	const Color onSurfaceVariant = C(d, 96, 104, 100, 168, 179, 174);
+	const Color outline = C(d, 130, 139, 134, 138, 149, 144);
+	const Color primary = C(d, 0, 107, 95, 130, 213, 199);
+	const Color container = C(d, 243, 247, 245, 38, 45, 42);
+	const Color errorColor = C(d, 155, 45, 36, 244, 178, 165);
+
+	{
+		SolidBrush veil(Color(static_cast<BYTE>((d ? 115.0f : 82.0f) * appear), 0, 0, 0));
+		g.FillRectangle(&veil, 0, 0, width, height);
+	}
+
+	auto ring = [&](const RECT& source) {
+		if (IsRectEmpty(&source)) return;
+		StrokeRound(g, RectF(static_cast<REAL>(source.left) - 3.0f, static_cast<REAL>(source.top) - 3.0f,
+			static_cast<REAL>(source.right - source.left) + 6.0f,
+			static_cast<REAL>(source.bottom - source.top) + 6.0f), 23.0f, fade(primary), 2.0f);
+	};
+
+	if (marketAuthOpen) {
+		const float cardW = 448.0f;
+		const float cardH = 292.0f;
+		const float cx = (width - cardW) * 0.5f;
+		const float cy = (height - cardH) * 0.5f + 4.0f;
+		SoftShadow(g, RectF(cx, cy, cardW, cardH), 28.0f, d, 1.6f * appear);
+		FillRound(g, RectF(cx, cy, cardW, cardH), 24.0f, fade(container));
+		DrawIcon(g, 18, cx + 24, cy + 24, fade(primary), 24);
+		Text(g, L"授权使用应用市场", cx + 60, cy + 22, cardW - 84, 28, 19, FontStyleBold, fade(onSurface));
+		const std::wstring lead = L"应用市场将使用你的 Dzjs 账号「" + chatName + L"」：";
+		TextSingleLine(g, lead.c_str(), cx + 26, cy + 66, cardW - 52, 20, 11, FontStyleBold, fade(onSurface));
+		TextSingleLine(g, L"· 查看应用列表并下载应用", cx + 26, cy + 96, cardW - 52, 18, 10,
+			FontStyleRegular, fade(onSurfaceVariant));
+		TextSingleLine(g, L"· 上传一个应用到市场（提交后需人工审核）", cx + 26, cy + 118, cardW - 52, 18, 10,
+			FontStyleRegular, fade(onSurfaceVariant));
+		TextSingleLine(g, L"· 查看自己上传的应用及其审核状态", cx + 26, cy + 140, cardW - 52, 18, 10,
+			FontStyleRegular, fade(onSurfaceVariant));
+		Text(g, L"授权只在本次登录期间有效；退出登录或切换账号后需要重新授权。",
+			cx + 26, cy + 170, cardW - 52, 34, 10, FontStyleRegular, fade(onSurfaceVariant));
+		const float buttonY = cy + cardH - 24.0f - 40.0f;
+		const float allowW = 120.0f;
+		const float denyW = 96.0f;
+		const float allowX = cx + cardW - 24.0f - allowW;
+		const float denyX = allowX - 10.0f - denyW;
+		marketAuthDenyRect = ToRect(RectF(denyX, buttonY, denyW, 40.0f));
+		marketAuthAllowRect = ToRect(RectF(allowX, buttonY, allowW, 40.0f));
+		PaintButton(g, RectF(denyX, buttonY, denyW, 40.0f), L"拒绝", kMarketAuthDeny,
+			ButtonStyle::Ghost, 20.0f, -1);
+		PaintButton(g, RectF(allowX, buttonY, allowW, 40.0f), L"允许", kMarketAuthAllow,
+			ButtonStyle::Primary, 20.0f, -1);
+		if (focusTarget == kMarketAuthAllow) ring(marketAuthAllowRect);
+		else if (focusTarget == kMarketAuthDeny) ring(marketAuthDenyRect);
+		return;
+	}
+
+	if (marketUploadOpen) {
+		const float cardW = 540.0f;
+		const float cardH = 566.0f;
+		const float cx = (width - cardW) * 0.5f;
+		const float cy = (height - cardH) * 0.5f + 6.0f;
+		SoftShadow(g, RectF(cx, cy, cardW, cardH), 28.0f, d, 1.6f * appear);
+		FillRound(g, RectF(cx, cy, cardW, cardH), 24.0f, fade(container));
+		DrawIcon(g, 18, cx + 24, cy + 24, fade(primary), 24);
+		Text(g, L"上传应用", cx + 60, cy + 22, cardW - 84, 28, 19, FontStyleBold, fade(onSurface));
+		TextSingleLine(g, L"每个账号只能上传一个应用；提交后需人工审核，通过后才会出现在应用市场。",
+			cx + 24, cy + 60, cardW - 48, 18, 10, FontStyleRegular, fade(onSurfaceVariant));
+		{
+			Pen pen(fade(outline), 1.0f);
+			g.DrawLine(&pen, cx + 24, cy + 88, cx + cardW - 24, cy + 88);
+		}
+		auto label = [&](const wchar_t* text, float lx, float ly, float lw) {
+			TextSingleLine(g, text, lx, ly, lw, 16, 10, FontStyleBold, fade(onSurfaceVariant));
+		};
+		auto field = [&](const RECT& box, bool focused) {
+			FillRound(g, RectF(static_cast<REAL>(box.left), static_cast<REAL>(box.top),
+				static_cast<REAL>(box.right - box.left), static_cast<REAL>(box.bottom - box.top)),
+				11.0f, fade(C(d, 243, 247, 245, 38, 45, 42)));
+			StrokeRound(g, RectF(static_cast<REAL>(box.left), static_cast<REAL>(box.top),
+				static_cast<REAL>(box.right - box.left), static_cast<REAL>(box.bottom - box.top)),
+				11.0f, focused ? fade(primary) : fade(outline), focused ? 1.6f : 1.0f);
+		};
+		label(L"应用名称（必填，最多 32 字）", cx + 24, cy + 98, cardW - 48);
+		upNameRect = ToRect(RectF(cx + 24, cy + 118, cardW - 48, 38));
+		field(upNameRect, GetFocus() == upNameEdit);
+		label(L"版本", cx + 24, cy + 166, 150);
+		upVersionRect = ToRect(RectF(cx + 24, cy + 186, 150, 38));
+		field(upVersionRect, GetFocus() == upVersionEdit);
+		label(L"启动程序（zip 内，可留空）", cx + 190, cy + 166, cardW - 214);
+		upExeRect = ToRect(RectF(cx + 190, cy + 186, cardW - 214, 38));
+		field(upExeRect, GetFocus() == upExeEdit);
+		label(L"一句话简介（必填，最多 80 字）", cx + 24, cy + 234, cardW - 48);
+		upSummaryRect = ToRect(RectF(cx + 24, cy + 254, cardW - 48, 38));
+		field(upSummaryRect, GetFocus() == upSummaryEdit);
+		label(L"详细说明（可选，最多 500 字）", cx + 24, cy + 302, cardW - 48);
+		upDescRect = ToRect(RectF(cx + 24, cy + 322, cardW - 48, 38));
+		field(upDescRect, GetFocus() == upDescEdit);
+		label(L"安装包（ZIP，最大 5 MB）", cx + 24, cy + 370, cardW - 48);
+		{
+			const RECT pickRect = ToRect(RectF(cx + 24, cy + 390, 120, 38));
+			marketUpPickRect = pickRect;
+			PaintButton(g, RectF(cx + 24, cy + 390, 120, 38),
+				marketUploadZipPath.empty() ? L"选择 ZIP…" : L"更换 ZIP…", kMarketUpPick,
+				ButtonStyle::Tonal, 18, -1, !marketUploadInFlight);
+			std::wstring fileText = L"还没有选择文件";
+			Color fileColor = fade(onSurfaceVariant);
+			if (!marketUploadZipPath.empty()) {
+				const size_t slash = marketUploadZipPath.find_last_of(L"\\/");
+				fileText = slash == std::wstring::npos ? marketUploadZipPath : marketUploadZipPath.substr(slash + 1);
+				fileColor = fade(onSurface);
+			}
+			TextSingleLine(g, fileText.c_str(), cx + 156, cy + 400, cardW - 180, 20, 11,
+				FontStyleRegular, fileColor);
+		}
+		if (!marketUploadStatus.empty()) {
+			TextSingleLine(g, marketUploadStatus.c_str(), cx + 24, cy + 438, cardW - 48, 20, 11,
+				marketUploadStatusError ? FontStyleBold : FontStyleRegular,
+				marketUploadStatusError ? fade(errorColor) : fade(primary));
+		}
+		TextSingleLine(g, L"审核通过后才会出现在市场列表；被驳回可在「我的上传」看到原因并重新上传。",
+			cx + 24, cy + 464, cardW - 48, 16, 9, FontStyleRegular, fade(onSurfaceVariant));
+		const float buttonY = cy + cardH - 24.0f - 40.0f;
+		const float submitW = 120.0f;
+		const float cancelW = 88.0f;
+		const float submitX = cx + cardW - 24.0f - submitW;
+		const float cancelX = submitX - 10.0f - cancelW;
+		marketUpSubmitRect = ToRect(RectF(submitX, buttonY, submitW, 40.0f));
+		marketUpCancelRect = ToRect(RectF(cancelX, buttonY, cancelW, 40.0f));
+		PaintButton(g, RectF(submitX, buttonY, submitW, 40.0f),
+			marketUploadInFlight ? L"上传中…" : L"提交上传", kMarketUpSubmit,
+			ButtonStyle::Primary, 20.0f, -1, !marketUploadInFlight);
+		PaintButton(g, RectF(cancelX, buttonY, cancelW, 40.0f), L"取消", kMarketUpCancel,
+			ButtonStyle::Ghost, 20.0f, -1, !marketUploadInFlight);
+		if (focusTarget == kMarketUpSubmit) ring(marketUpSubmitRect);
+		else if (focusTarget == kMarketUpCancel) ring(marketUpCancelRect);
+		else if (focusTarget == kMarketUpPick) ring(marketUpPickRect);
+		PositionMarketEdits();
 	}
 }

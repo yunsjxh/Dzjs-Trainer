@@ -308,7 +308,7 @@ private:
 	// 交互元素比早期多得多（导航 13 + 页面按钮 + 诊断列表行 + 系统修复的 24 格），
 	// 原来 80 个槽，后来 152 也不够，2026-12-06 扩到 200，驱动管理页再扩到 220。
 	// 弹窗越来越多，槽位跟着扩；索引不做边界检查，加 id 时记得同步这里。
-	std::array<float, 252> hoverProgress{};
+	std::array<float, 280> hoverProgress{};
 	// 开关滑块的插值位置（0=关，1=开）。防护策略 7 个、高级配置 6 个，
 	// 两页分槽（0-7 / 8-15），否则翻页时滑块会串味。
 	std::array<float, 24> toggleMotion{};
@@ -505,7 +505,7 @@ private:
 	bool ProtectDialogVisible() const { return protectDialogVisible; }
 	bool ModalDialogVisible() const {
 		return UpdateDialogVisible() || ProcessPickerVisible() || ProtectDialogVisible() ||
-			FeedbackDialogVisible();
+			FeedbackDialogVisible() || MarketDialogVisible();
 	}
 	void PaintProtectDialog(Gdiplus::Graphics& g, int width, int height);
 	void OpenProtectDialog();
@@ -575,6 +575,7 @@ private:
 		std::wstring name;
 		std::wstring text;
 		std::wstring when;
+		std::wstring to;      // 非空 = 私聊消息的收件人
 		bool mine = false;
 	};
 	bool chatLoggedIn = false;
@@ -582,16 +583,22 @@ private:
 	bool chatSending = false;
 	bool chatPolling = false;
 	int chatAuthKind = 0;
+	int chatAuthSurface = 0; // 0 = 聊天室登录卡片，1 = 应用市场登录卡片
+	int chatAuthRequestSurface = 0; // 在途 login/register/me 是从哪个界面发起的（完成时按它落状态）
 	unsigned int chatEpoch = 0;
 	std::wstring chatName;
 	std::wstring chatToken;
 	std::wstring chatStatus;
 	bool chatStatusError = false;
+	std::wstring chatTarget;                 // 空 = 公共大厅；否则私聊对象昵称
+	std::vector<std::wstring> chatOnline;
+	int chatOnlineCount = 0;
 	std::vector<ChatMessage> chatMessages;
 	long long chatLastId = 0;
 	unsigned long long chatLastPollAt = 0;
 	int chatScrollRows = 0;
 	int chatVisibleRows = 0;
+	int chatVisibleCount = 0;
 	RECT chatListRect{};
 	RECT chatNameRect{};
 	RECT chatPassRect{};
@@ -600,6 +607,10 @@ private:
 	RECT chatRegisterRect{};
 	RECT chatSendRect{};
 	RECT chatLogoutRect{};
+	RECT chatBackPublicRect{};
+	RECT chatOnlineRect{};
+	std::array<RECT, 16> chatOnlineRowRects{};
+	std::vector<std::wstring> chatOnlineRowNames;
 	HWND chatNameEdit = nullptr;
 	HWND chatPassEdit = nullptr;
 	HWND chatInputEdit = nullptr;
@@ -643,6 +654,43 @@ private:
 	bool marketStatusError = false;
 	std::wstring marketNotice;
 	std::vector<MarketApp> marketApps;
+	// 授权：进入市场必须登录并同意授权；授权只在本次登录期间有效。
+	bool marketAuthorized = false;
+	std::wstring marketAuthName;
+	bool marketAuthOpen = false;
+	float marketDialogAppear = 0.0f;
+	std::wstring marketAuthStatus;
+	bool marketAuthStatusError = false;
+	RECT marketAuthAllowRect{};
+	RECT marketAuthDenyRect{};
+	// 我的上传记录：一个账号只能上传一个应用，被驳回后可重新上传。
+	bool marketHasMy = false;
+	std::wstring marketMyId;
+	std::wstring marketMyName;
+	std::wstring marketMyVersion;
+	std::wstring marketMyStatus;
+	std::wstring marketMyNote;
+	// 上传应用弹窗（表单 + 原生 EDIT）。
+	bool marketUploadOpen = false;
+	bool marketUploadInFlight = false;
+	std::wstring marketUploadStatus;
+	bool marketUploadStatusError = false;
+	std::wstring marketUploadZipPath;
+	RECT marketUploadButtonRect{};
+	RECT marketUpPickRect{};
+	RECT marketUpSubmitRect{};
+	RECT marketUpCancelRect{};
+	RECT upNameRect{};
+	RECT upVersionRect{};
+	RECT upSummaryRect{};
+	RECT upDescRect{};
+	RECT upExeRect{};
+	HWND upNameEdit = nullptr;
+	HWND upVersionEdit = nullptr;
+	HWND upSummaryEdit = nullptr;
+	HWND upDescEdit = nullptr;
+	HWND upExeEdit = nullptr;
+	WNDPROC marketEditProc = nullptr;
 	int marketTop = 0;
 	int marketVisibleCards = 0;
 	RECT marketListRect{};
@@ -651,6 +699,29 @@ private:
 	std::array<int, 8> marketPrimaryApp{};
 	std::array<RECT, 8> marketDeleteRects{};
 	std::array<int, 8> marketDeleteApp{};
+	bool MarketAccessGranted() const {
+		return chatLoggedIn && marketAuthorized &&
+			lstrcmpiW(marketAuthName.c_str(), chatName.c_str()) == 0;
+	}
+	bool MarketDialogVisible() const { return marketAuthOpen || marketUploadOpen; }
+	void EnterMarketPage();
+	void OpenMarketAuthDialog();
+	void AllowMarketAuth();
+	void DenyMarketAuth();
+	void SetMarketMy(bool has, const std::wstring& id, const std::wstring& name,
+		const std::wstring& version, const std::wstring& status, const std::wstring& note);
+	void EnsureMarketEdits();
+	void PositionMarketEdits();
+	void OpenMarketUploadDialog();
+	void CloseMarketUploadDialog();
+	void PickMarketUploadFile();
+	void SubmitMarketUpload();
+	void FinishMarketUpload(bool ok, const std::string& body, const std::wstring& error);
+	bool StartMarketApi(int op, std::string&& request);
+	void PaintMarketDialog(Gdiplus::Graphics& g, int width, int height);
+	int HitMarketDialogAt(POINT point) const;
+	void HandleMarketDialogClick(POINT point);
+	static LRESULT CALLBACK MarketEditProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 	void StartMarketFetch(bool userInitiated);
 	void FinishMarketFetch(bool ok, const std::string& body, const std::wstring& error);
 	void PaintMarket(Gdiplus::Graphics& g, int width, int height, int offsetY);

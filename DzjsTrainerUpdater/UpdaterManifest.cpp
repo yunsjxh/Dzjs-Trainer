@@ -222,7 +222,7 @@ void DiagnoseSspi()
 // ERROR_INTERNET_CANNOT_CONNECT，历史上就是为了绕开它才把探测工作推给独立的
 // 更新器进程；那个进程又会 AllocConsole 弹一个黑窗口。换成 WinHTTP 后探测可以
 // 在本进程里完成，既不依赖子进程，也不会再闪黑框。
-static HINTERNET OpenWinHttpSession(bool directOnly)
+static HINTERNET OpenWinHttpSession(bool directOnly, DWORD timeoutMs = 6000)
 {
 	// directOnly 用于重试：第一次按系统配置走，失败后绕开代理直连一次。
 	// 之前两次都用 DEFAULT_PROXY，等于同一个可能坏掉的配置试两遍，
@@ -240,7 +240,7 @@ static HINTERNET OpenWinHttpSession(bool directOnly)
 
 	// 每个阶段 6 秒：两个端点各试两次，最坏 24 秒，仍在主程序 60 秒的等待窗口内。
 	// 原来 8 秒的配置下最坏要 48 秒，第一个端点只要卡住，整轮必然失败。
-	WinHttpSetTimeouts(session, 6000, 6000, 6000, 6000);
+	WinHttpSetTimeouts(session, 6000, 6000, timeoutMs, timeoutMs);
 	return session;
 }
 
@@ -452,11 +452,12 @@ static std::vector<std::wstring> ApiEndpoints(const std::string& purpose)
 }
 
 static bool HttpPostOnce(const std::wstring& url, const std::wstring& headers,
-	const std::string& requestBody, std::string& body, std::string& ticket, bool directOnly)
+	const std::string& requestBody, std::string& body, std::string& ticket, bool directOnly,
+	DWORD timeoutMs)
 {
 	body.clear();
 	ticket.clear();
-	HINTERNET session = OpenWinHttpSession(directOnly);
+	HINTERNET session = OpenWinHttpSession(directOnly, timeoutMs);
 	if (!session) {
 		LogTrace(L"API请求：WinHttpOpen 失败 err=%lu", GetLastError());
 		return false;
@@ -546,12 +547,13 @@ static bool HttpPostOnce(const std::wstring& url, const std::wstring& headers,
 }
 
 static bool HttpPostW(const std::wstring& url, const std::wstring& headers,
-	const std::string& requestBody, std::string& body, std::string& ticket)
+	const std::string& requestBody, std::string& body, std::string& ticket,
+	DWORD timeoutMs = 6000)
 {
-	if (HttpPostOnce(url, headers, requestBody, body, ticket, false)) return true;
+	if (HttpPostOnce(url, headers, requestBody, body, ticket, false, timeoutMs)) return true;
 	// 保留第一次的错误正文（服务端 4xx 的说明文本），供上层展示。
 	const std::string firstBody = body;
-	if (!HttpPostOnce(url, headers, requestBody, body, ticket, true) && body.empty()) {
+	if (!HttpPostOnce(url, headers, requestBody, body, ticket, true, timeoutMs) && body.empty()) {
 		body = firstBody;
 	}
 	return false;
@@ -829,13 +831,22 @@ bool ApiCall(const std::string& purpose, const std::string& requestJson,
 		WideFromUtf8(signature) + L"\r\n";
 
 	// 4. 依次尝试端点，每个都要过票据、MAC 与解密三道校验。
+	// 上传 zip 时请求体有几 MB，发送/接收超时放宽；普通小请求保持 6 秒。
+	const bool isMarketUpload = purpose == "market" && requestJson.find("\"op\":\"upload\"") != std::string::npos;
+	const DWORD postTimeoutMs = isMarketUpload ? 60000 : 6000;
 	int index = 0;
 	for (const std::wstring& endpoint : ApiEndpoints(purpose)) {
 		++index;
 		std::string response, ticket;
-		if (!HttpPostW(endpoint, headers, body, response, ticket)) {
-			error = response.empty() ? L"无法连接服务器，或服务器拒绝了本次请求"
-				: L"服务器返回错误：" + WideFromUtf8(response);
+		if (!HttpPostW(endpoint, headers, body, response, ticket, postTimeoutMs)) {
+			if (response == "replayed request") {
+				// 上一次尝试其实已经送达（只是回包超时），重试被服务端按重放挡下。
+				error = L"网络超时：请求可能已送达，请稍后刷新确认";
+			}
+			else {
+				error = response.empty() ? L"无法连接服务器，或服务器拒绝了本次请求"
+					: L"服务器返回错误：" + WideFromUtf8(response);
+			}
 			LogTrace(L"API[%S]：端点 %d 请求失败 —— %s", purpose.c_str(), index, error.c_str());
 			continue;
 		}
