@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>极宇训练器 · 启动动画</title>
+<link rel="stylesheet" href="../../website/assets/fonts/fonts.css">
+<style>
+  :root{
+    --ink:#eef8f5; --muted:#82a49d;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;min-height:100%;overflow:hidden;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:30px;
+    font-family:'Manrope','Noto Sans SC',system-ui,sans-serif;color:var(--ink);
+    background:
+      radial-gradient(58vmax 44vmax at 50% 35%, rgba(49,215,125,.17), transparent 62%),
+      radial-gradient(44vmax 36vmax at 80% 84%, rgba(255,153,0,.12), transparent 62%),
+      radial-gradient(38vmax 32vmax at 14% 82%, rgba(49,215,125,.09), transparent 60%),
+      #0b1a18;
+  }
+
+  .stage{position:relative;width:min(56vmin,380px);aspect-ratio:1/1}
+  .scaler{
+    position:absolute;left:50%;top:50%;width:256px;height:256px;margin:-128px 0 0 -128px;
+    transform:scale(var(--s,1.4));
+  }
+  .icon{position:absolute;inset:0;transform-origin:50% 50%}
+
+  .layer{position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none;user-select:none}
+  .card,.flower,.hand{opacity:0}
+  .card-clip{
+    position:absolute;inset:0;
+    -webkit-mask-image:url(assets/card.png);mask-image:url(assets/card.png);
+    -webkit-mask-size:100% 100%;mask-size:100% 100%;
+    -webkit-mask-repeat:no-repeat;mask-repeat:no-repeat;
+  }
+
+  /* 斜带容器：内区圆角矩形（PSD 里白色卡片向内收 9px 的彩色窗口） */
+  .clip{
+    position:absolute;left:12px;top:12px;width:232px;height:232px;
+    border-radius:72px;overflow:hidden;isolation:isolate;
+  }
+  .band{
+    position:absolute;opacity:0;
+    left:calc(var(--cx) - var(--l) / 2);top:calc(var(--cy) - var(--w) / 2);
+    width:var(--l);height:var(--w);background:var(--c);
+    transform-origin:50% 50%;transform:rotate(var(--a));
+  }
+  .sheen{
+    position:absolute;inset:-30%;opacity:0;pointer-events:none;
+    background:linear-gradient(114deg, transparent 41%, rgba(255,255,255,.62) 50%, transparent 59%);
+  }
+
+  .ripple{
+    position:absolute;inset:0;border-radius:78px;opacity:0;pointer-events:none;
+    border:3px solid rgba(255,255,255,.9);
+  }
+
+  .brand{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center}
+  .brand-name{font-size:25px;font-weight:700;letter-spacing:.14em;opacity:0;transform:translateY(14px)}
+  .brand-sub{
+    font-family:'DM Mono',ui-monospace,monospace;font-size:11px;letter-spacing:.44em;
+    color:var(--muted);text-transform:uppercase;opacity:0;transform:translateY(14px);
+  }
+
+  .replay{
+    position:fixed;left:50%;bottom:34px;transform:translateX(-50%);
+    appearance:none;-webkit-appearance:none;border:1px solid rgba(255,255,255,.16);
+    background:rgba(255,255,255,.06);color:#d9ece7;padding:9px 20px;border-radius:999px;
+    font:inherit;font-size:13px;letter-spacing:.1em;cursor:pointer;transition:background .18s,border-color .18s;
+  }
+  .replay:hover{background:rgba(255,255,255,.13);border-color:rgba(255,255,255,.28)}
+  .replay:active{transform:translateX(-50%) scale(.97)}
+  body.no-ui .replay{display:none}
+</style>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <div class="scaler">
+      <div class="icon" id="icon">
+        <img class="layer card" id="card" src="assets/card.png" alt="" draggable="false">
+        <div class="clip">
+          <div class="band" style="--cx:53px;--cy:43px;--l:211.2px;--w:71.9px;--a:140.34deg;--c:#32b16c"></div>
+          <div class="band" style="--cx:86.5px;--cy:121.5px;--l:338.7px;--w:115.3px;--a:140.24deg;--c:#31d77d"></div>
+          <div class="band" style="--cx:141.5px;--cy:158.5px;--l:338.7px;--w:115.3px;--a:140.24deg;--c:#54d731"></div>
+          <div class="band" style="--cx:176.5px;--cy:215.5px;--l:338.7px;--w:115.3px;--a:140.24deg;--c:#ccc333"></div>
+          <div class="band" style="--cx:224px;--cy:269.5px;--l:412.5px;--w:140.3px;--a:140.33deg;--c:#ff9900"></div>
+          <div class="sheen" id="sheen"></div>
+        </div>
+        <!-- 花和手用卡片 alpha 做遮罩：滑入途中不会探出白色卡片轮廓 -->
+        <div class="card-clip">
+          <img class="layer flower" id="flower" src="assets/flower.png" alt="" draggable="false">
+          <img class="layer hand" id="hand" src="assets/hand.png" alt="" draggable="false">
+        </div>
+        <div class="ripple" id="ripple"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="brand">
+    <div class="brand-name" id="brandName">极宇训练器</div>
+    <div class="brand-sub" id="brandSub">DZJS TRAINER</div>
+  </div>
+
+  <button class="replay" id="replay" type="button">重播动画</button>
+
+<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  const freeze = params.has('freeze') ? Number(params.get('freeze')) : null;
+  if (params.get('ui') === '0') document.body.classList.add('no-ui');
+
+  const stage = document.getElementById('stage');
+  const scaler = document.querySelector('.scaler');
+  const fit = () => scaler.style.setProperty('--s', (stage.clientWidth / 256).toFixed(4));
+  new ResizeObserver(fit).observe(stage);
+  fit();
+
+  const card = document.getElementById('card');
+  const flower = document.getElementById('flower');
+  const hand = document.getElementById('hand');
+  const icon = document.getElementById('icon');
+  const ripple = document.getElementById('ripple');
+  const sheen = document.getElementById('sheen');
+  const brandName = document.getElementById('brandName');
+  const brandSub = document.getElementById('brandSub');
+  const bands = [...document.querySelectorAll('.band')];
+
+  // 斜带垂直于长轴的方向 (0.6397, 0.7686)。
+  // 每条带从离自己最近的那一侧滑进来（负偏移走左上、正偏移走右下），位移统一 240，
+  // 起点都在卡片窗口外，不会横穿整张卡片。
+  const PX = 0.6397, PY = 0.7686, DIST = 240;
+  let anims = [];
+
+  function make(el, frames, timing) {
+    // 用 forwards：delay 期间保持 CSS 里的初始隐藏态，不然首帧（比如描边环）会提前露出来
+    const a = el.animate(frames, Object.assign({ fill: 'forwards', easing: 'linear' }, timing));
+    anims.push(a);
+    return a;
+  }
+
+  function play() {
+    anims.forEach(a => a.cancel());
+    anims = [];
+
+    // 1. 白色卡片从上方落下
+    make(card, [
+      { offset: 0, opacity: 0, transform: 'translateY(-58px) scale(.8) rotate(-7deg)', easing: 'cubic-bezier(.18,.86,.24,1.04)' },
+      { offset: .5, opacity: 1 },
+      { offset: 1, opacity: 1, transform: 'translateY(0) scale(1) rotate(0deg)' }
+    ], { duration: 620 });
+
+    // 2. 五条斜带从自己那一侧滑入，按从底到顶的叠放顺序依次铺满卡片内区
+    bands.forEach((band, i) => {
+      const cs = getComputedStyle(band);
+      const cx = parseFloat(cs.getPropertyValue('--cx'));
+      const cy = parseFloat(cs.getPropertyValue('--cy'));
+      const ang = cs.getPropertyValue('--a').trim();
+      const off = (cx - 128) * PX + (cy - 128) * PY;
+      const dir = off < 0 ? -1 : 1;
+      make(band, [
+        { offset: 0, opacity: 1, transform: `translate(${dir * PX * DIST}px, ${dir * PY * DIST}px) rotate(${ang})`, easing: 'cubic-bezier(.2,.82,.22,1)' },
+        { offset: 1, opacity: 1, transform: `translate(0px, 0px) rotate(${ang})` }
+      ], { duration: 640, delay: 230 + i * 88 });
+    });
+
+    // 3. 橙花从上方弹出，带一点回弹
+    make(flower, [
+      { offset: 0, opacity: 0, transform: 'translateY(-72px) rotate(-30deg) scale(.36)', easing: 'cubic-bezier(.2,.9,.3,1)' },
+      { offset: .62, opacity: 1, transform: 'translateY(3px) rotate(4deg) scale(1.04)', easing: 'ease-out' },
+      { offset: 1, opacity: 1, transform: 'translateY(0) rotate(0deg) scale(1)' }
+    ], { duration: 700, delay: 1120 });
+
+    // 4. 手型从下方滑入，落到指花的位置
+    make(hand, [
+      { offset: 0, opacity: 0, transform: 'translateY(92px) scale(.86)', easing: 'cubic-bezier(.16,.86,.24,1)' },
+      { offset: .66, opacity: 1, transform: 'translateY(-5px) scale(1.025)', easing: 'ease-out' },
+      { offset: 1, opacity: 1, transform: 'translateY(0) scale(1)' }
+    ], { duration: 720, delay: 1320 });
+
+    // 5. 高光扫过斜带
+    make(sheen, [
+      { offset: 0, opacity: 1, transform: 'translateX(-125%)' },
+      { offset: 1, opacity: 1, transform: 'translateX(125%)' }
+    ], { duration: 760, delay: 1640, easing: 'cubic-bezier(.3,.1,.3,1)' });
+
+    // 6. 品牌文字浮现
+    make(brandName, [
+      { offset: 0, opacity: 0, transform: 'translateY(14px)' },
+      { offset: 1, opacity: 1, transform: 'translateY(0)' }
+    ], { duration: 520, delay: 1860, easing: 'cubic-bezier(.2,.8,.2,1)' });
+    make(brandSub, [
+      { offset: 0, opacity: 0, transform: 'translateY(14px)' },
+      { offset: 1, opacity: 1, transform: 'translateY(0)' }
+    ], { duration: 520, delay: 1940, easing: 'cubic-bezier(.2,.8,.2,1)' });
+
+    // 7. 收尾：整体点一下（轻微压缩再回弹）+ 一圈轮廓扩散
+    make(icon, [
+      { offset: 0, transform: 'scale(1)', easing: 'ease-in' },
+      { offset: .3, transform: 'scale(.955)', easing: 'cubic-bezier(.3,.1,.3,1)' },
+      { offset: .68, transform: 'scale(1.04)', easing: 'ease-out' },
+      { offset: 1, transform: 'scale(1)' }
+    ], { duration: 560, delay: 2010 });
+    make(ripple, [
+      { offset: 0, opacity: .75, transform: 'scale(.94)' },
+      { offset: 1, opacity: 0, transform: 'scale(1.34)' }
+    ], { duration: 640, delay: 2040, easing: 'cubic-bezier(.2,.7,.3,1)' });
+
+    if (freeze !== null) {
+      anims.forEach(a => { a.pause(); a.currentTime = freeze; });
+    }
+  }
+
+  document.getElementById('replay').addEventListener('click', play);
+  window.addEventListener('keydown', e => { if (e.key === 'r' || e.key === 'R') play(); });
+  play();
+})();
+</script>
+</body>
+</html>
